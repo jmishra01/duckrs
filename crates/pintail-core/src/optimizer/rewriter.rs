@@ -3214,6 +3214,7 @@ mod tests {
             BoundExprKind::Cast {
                 child: Box::new(BoundExpr::constant(Value::varchar("abc"))),
                 try_cast: false,
+                location: Default::default(),
             },
             LogicalType::INTEGER,
         );

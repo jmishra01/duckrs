@@ -977,7 +977,7 @@ fn rename_in_checks(constraints: &mut [TableConstraint], rename: impl Fn(&mut Ve
                     rename(names);
                 }
             });
-            *text = Constraint::Check(Box::new(parsed.clone())).to_string();
+            *text = Constraint::Check(parsed.clone()).to_string();
         }
     }
 }
