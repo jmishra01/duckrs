@@ -1520,6 +1520,25 @@ fn error_as_json(error: &Error) -> Error {
         format!("{}:{}", text("exception_type"), text(error.kind.name())),
         format!("{}:{}", text("exception_message"), text(&error.message)),
     ];
+    // `Exception::InitializeExtraInfo`: the subtype of the exceptions that set one; each of these messages comes from
+    // the one constructor of C++ that sets its subtype
+    let message = error.message.as_str();
+    let subtype = match error.kind {
+        ErrorKind::Parser if message.starts_with("syntax error at") => Some("SYNTAX_ERROR"),
+        ErrorKind::Binder if message.starts_with("Referenced column ") && message.contains(" not found") => {
+            Some("COLUMN_NOT_FOUND")
+        }
+        ErrorKind::Binder if message.starts_with("No function matches the given name and argument types") => {
+            Some("NO_MATCHING_FUNCTION")
+        }
+        ErrorKind::Catalog if message.contains(" with name ") && message.contains(" does not exist") => {
+            Some("MISSING_ENTRY")
+        }
+        _ => None,
+    };
+    if let Some(subtype) = subtype {
+        fields.push(format!("{}:{}", text("error_subtype"), text(subtype)));
+    }
     if let Some(position) = error.position {
         fields.push(format!("{}:{}", text("position"), text(&position.to_string())));
     }

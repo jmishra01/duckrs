@@ -1966,6 +1966,30 @@ impl Binder<'_> {
                                         "Candidate bindings"
                                     )
                                 )),
+                                // `CombineMissingColumns`: the candidates of this query and of those around it,
+                                // ranked again together
+                                Some(_) if error.message.starts_with("Referenced column") => {
+                                    use pintail_common::string_util::{similarity_rating, top_n_strings};
+                                    let mut seen = std::collections::HashSet::new();
+                                    let scores: Vec<(String, f64)> = std::iter::once(&self.bind_context)
+                                        .chain(self.outer_contexts.iter().rev())
+                                        .filter(|context| !context.bindings.is_empty())
+                                        .flat_map(|context| context.similar_bindings(column))
+                                        .filter(|candidate| seen.insert(candidate.clone()))
+                                        .map(|candidate| {
+                                            let name = candidate.rsplit('.').next().unwrap_or(&candidate).to_string();
+                                            let score = similarity_rating(&name, column);
+                                            (candidate, score)
+                                        })
+                                        .collect();
+                                    binder_error(format!(
+                                        "Referenced column \"{column}\" not found in FROM clause!{}",
+                                        pintail_common::string_util::candidates_message(
+                                            &top_n_strings(scores),
+                                            "Candidate bindings"
+                                        )
+                                    ))
+                                }
                                 _ => error,
                             };
                             return Err(self.lateral_error(names, error));
