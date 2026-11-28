@@ -1290,6 +1290,7 @@ test/sql/binder/alias_qualification_qualify.test
 test/sql/binder/alias_qualification_select_projection.test
 test/sql/binder/alias_qualification_where.test
 test/sql/binder/alias_where_side_effects.test
+test/sql/binder/column_ref_as_alias.test
 test/sql/binder/column_value_alias_group.test
 test/sql/binder/default_expression_errors.test
 test/sql/binder/duplicate_alias.test
@@ -1322,6 +1323,7 @@ test/sql/binder/test_string_alias.test
 test/sql/cast/array_to_varchar_quoting.test
 test/sql/cast/boolean_autocast.test
 test/sql/cast/boolean_to_decimal_cast.test
+test/sql/cast/cast_error_location.test
 test/sql/cast/cast_error_logical_types.test
 test/sql/cast/cast_sign_only_whitespace.test
 test/sql/cast/common_operator_coverage.test
@@ -2335,11 +2337,14 @@ test/sql/delete/test_using_delete.test
 test/sql/delete/test_using_delete_duplicates.test
 test/sql/detailed_profiler/test_detailed_profiler.test
 test/sql/error/aggregate_order_by.test
+test/sql/error/error_location_copied_query.test
+test/sql/error/error_location_multicaret.test
 test/sql/error/error_location_not_duplicated.test
 test/sql/error/error_position.test
 test/sql/error/error_position_json_execute.test
 test/sql/error/escape_percent_sign.test
 test/sql/error/incorrect_sql.test
+test/sql/error/lineitem_errors.test
 test/sql/error/missing_type.test
 test/sql/error/mix_aggregate_and_non_aggregate.test
 test/sql/error/subquery_single_column.test
@@ -3936,6 +3941,7 @@ test/sql/settings/deprecated_settings.test
 test/sql/settings/dialect_compatibility_mode.test
 test/sql/settings/drop_set_schema.test
 test/sql/settings/enable_block_allocator.test
+test/sql/settings/errors_as_json.test
 test/sql/settings/http_client_pool_capacity.test
 test/sql/settings/integer_division_setting.test
 test/sql/settings/lock_configuration_pragmas.test
@@ -4684,6 +4690,7 @@ test/sql/subquery/scalar/array_subquery.test
 test/sql/subquery/scalar/coalesce_subquery.test
 test/sql/subquery/scalar/correlated_cte_definition_subquery.test
 test/sql/subquery/scalar/correlated_grouped_expression.test
+test/sql/subquery/scalar/correlated_missing_columns.test
 test/sql/subquery/scalar/correlated_pivot.test
 test/sql/subquery/scalar/correlated_pivot_error.test
 test/sql/subquery/scalar/correlated_scope_resolution.test
@@ -5358,6 +5365,7 @@ test/sql/types/timestamp/timestamp_try_cast.test
 test/sql/types/timestamp/timestamptz_ns_casts.test
 test/sql/types/type/test_make_get_type.test
 test/sql/types/type/test_type_storage.test
+test/sql/types/type_constructor_error_location.test
 test/sql/types/type_constructors.test
 test/sql/types/type_expression_roundtrip.test
 test/sql/types/type_literal.test
