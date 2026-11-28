@@ -73,7 +73,10 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
             && matches!(op.children[0].kind, K::Get { .. })
         {
             let scan = op.children[0].column_bindings();
-            kept_in_scan = expressions.iter().map(|e| is_scan_not_in(e, &scan)).collect();
+            kept_in_scan = expressions
+                .iter()
+                .map(|e| is_scan_not_in(e, &scan) || is_scan_expression_in(e, &scan))
+                .collect();
             // and `col IN (...)` there as an optional filter, as well as here; the shorter lists
             // `push_into_scans` sees as the ORs [`lower_remaining`] makes of them
             let optional: Vec<BoundExpr> = expressions
@@ -136,6 +139,21 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
         let filter = std::mem::replace(op, LogicalOperator::new(K::CrossProduct, Vec::new()));
         *op = LogicalOperator::new(K::ColumnSelect { keep }, vec![filter]);
     }
+}
+
+/// An IN of one column of the scan that is no `col IN (constants)`, such as `substring(col, 1, 2) IN (...)`:
+/// `TryPushdownInFilter` takes only those, so `TryPushdownGenericExpression` moves this into the scan as an
+/// expression filter, before the rewriter could see it.
+fn is_scan_expression_in(expr: &BoundExpr, scan: &[ColumnBinding]) -> bool {
+    matches!(
+        &expr.kind,
+        BoundExprKind::Operator {
+            op: BoundOperator::In,
+            ..
+        }
+    ) && !is_constant_column_in(expr, scan)
+        && !super::rewriter::contains_barrier(expr)
+        && super::scan_filters::can_move_into_scan(expr, scan)
 }
 
 /// `col IN (c1, ...)` of non-NULL constants on a column of the scan.

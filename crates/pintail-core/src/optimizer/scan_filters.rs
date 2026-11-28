@@ -27,7 +27,7 @@ fn columns_of(expr: &BoundExpr, columns: &mut Vec<ColumnBinding>, outer: &mut bo
 }
 
 /// `TryPushdownGenericExpression`, for a filter on the output of a scan.
-fn can_move_into_scan(expr: &BoundExpr, scan: &[ColumnBinding]) -> bool {
+pub(super) fn can_move_into_scan(expr: &BoundExpr, scan: &[ColumnBinding]) -> bool {
     let mut columns = Vec::new();
     let mut outer = false;
     columns_of(expr, &mut columns, &mut outer);
