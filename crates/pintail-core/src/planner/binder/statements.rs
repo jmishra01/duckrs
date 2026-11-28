@@ -2871,15 +2871,27 @@ impl Binder<'_> {
         let bound = self.bind_unsampled_table_ref_kind(table_ref);
         // `Binder::Bind(BaseTableRef)`: a table that does not exist is reported at the reference
         match (&table_ref.kind, table_ref.query_location.0, bound) {
-            (TableRefKind::BaseTable { name, .. }, Some(location), Err(mut error))
+            (TableRefKind::BaseTable { name, .. }, Some(_), Err(error))
                 if error.position.is_none()
                     && error.kind == ErrorKind::Catalog
                     && error
                         .message
                         .starts_with(&format!("Table with name {} does not exist", name.name)) =>
             {
-                error.position = Some(location);
-                Err(error)
+                Err(table_ref.query_location.apply(error))
+            }
+            // `BinderException(ref, ...)` of `Binder::Bind(PivotRef)`
+            (TableRefKind::Pivot(_), Some(_), Err(error))
+                if error.position.is_none() && error.kind == ErrorKind::Binder =>
+            {
+                Err(table_ref.query_location.apply(error))
+            }
+            // `BinderException(ref, ...)` of `Binder::Bind(JoinRef)`
+            (TableRefKind::Join(_), Some(_), Err(error))
+                if error.position.is_none()
+                    && error.message.starts_with("No columns found to join on in NATURAL JOIN") =>
+            {
+                Err(table_ref.query_location.apply(error))
             }
             (_, _, bound) => bound,
         }

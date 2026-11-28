@@ -2741,6 +2741,8 @@ impl<'g> Transformer<'g> {
             };
             j.left = Box::new(table);
             table = TableRefKind::Join(j).into();
+            // `SetResultLocation`: the join is where its clause is
+            table.query_location = self.location(clause);
         }
         Ok(table)
     }
