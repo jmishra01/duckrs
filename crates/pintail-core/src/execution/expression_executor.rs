@@ -957,11 +957,28 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             sequence,
             arguments,
         } => execute_sequence(*op, sequence, arguments, input),
-        BoundExprKind::Cast { child, try_cast } => {
+        BoundExprKind::Cast {
+            child,
+            try_cast,
+            location,
+        } => {
             let source = execute(child, input)?;
             let mut result = Vector::new(expr.return_type.clone(), count.max(1));
             let mode = if *try_cast { CastMode::Try } else { CastMode::Strict };
-            cast_vector(&source, &mut result, count, mode)?;
+            // `HandleCastError::AssignError`: a cast that fails names the column it casts (`cast_source`), and says
+            // where it is (`CastParameters::query_location`)
+            cast_vector(&source, &mut result, count, mode).map_err(|mut error| {
+                if !cast_error_has_parameters(source.logical_type(), &expr.return_type) {
+                    return error;
+                }
+                if error.kind == ErrorKind::Conversion && !child.alias.is_empty() {
+                    error.message = format!("{} when casting from source column {}", error.message, child.alias);
+                }
+                match error.position {
+                    None => location.apply(error),
+                    Some(_) => error,
+                }
+            })?;
             Ok(result)
         }
         BoundExprKind::Comparison { op, left, right } => {
@@ -1364,4 +1381,14 @@ pub fn evaluate_scalar(expr: &BoundExpr) -> Result<Value> {
     let input = DataChunk::from_columns(Vec::new(), 1);
     let result = execute(expr, &input)?;
     Ok(result.get_value(0))
+}
+
+/// Whether C++ raises the errors of a cast from `source` to `target` with its `CastParameters`, which carry the
+/// cast's location and source column. Casts out of a VARIANT throw from `FinalizeErrorMessage`, and casts of strings
+/// to BIT from `HandleCastError::AssignError(message, error_message)`, without them, and so say neither where the
+/// cast is nor what it casts.
+fn cast_error_has_parameters(source: &LogicalType, target: &LogicalType) -> bool {
+    let from_variant = source.id() == LogicalTypeId::Variant;
+    let string_to_bit = source.id() == LogicalTypeId::Varchar && target.id() == LogicalTypeId::Bit;
+    !(from_variant || string_to_bit)
 }

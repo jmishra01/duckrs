@@ -296,7 +296,7 @@ impl Binder<'_> {
                 Constraint::Check(check) => {
                     slots[slot] = Some(TableConstraint::Check {
                         expression: self.bind_check(table, columns, check)?,
-                        parsed: (**check).clone(),
+                        parsed: check.clone(),
                         text: constraint.to_string(),
                     });
                 }

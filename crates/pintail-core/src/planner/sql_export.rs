@@ -2765,8 +2765,10 @@ impl Exporter<'_> {
                 return Ok(expr.clone());
             }
             // `TryExportCompressedMaterialization`: what compressed materialization casts to is the value as it was
-            BoundExprKind::Cast { child, try_cast: false } if e.is_compressed_cast() => self.expr(scope, child)?,
-            BoundExprKind::Cast { child, try_cast } => {
+            BoundExprKind::Cast {
+                child, try_cast: false, ..
+            } if e.is_compressed_cast() => self.expr(scope, child)?,
+            BoundExprKind::Cast { child, try_cast, .. } => {
                 if !representable(&e.return_type) || !representable(&child.return_type) {
                     return Err("The cast type has no SQL type representation".into());
                 }

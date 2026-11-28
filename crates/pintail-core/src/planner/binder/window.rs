@@ -479,12 +479,22 @@ fn window_arguments(
     }
     // the BIGINT parameters take what casts to BIGINT implicitly (`FunctionBinder::BindFunction`)
     let all_arguments = arguments.clone();
-    let bigint = |argument: &mut BoundExpr| -> Result<()> {
+    // `AddCastToType` keeps the argument's `query_location` on the cast; positional arguments are in parameter order
+    let positional = window.args.iter().all(|a| a.name.is_empty());
+    let bigint = |arguments: &mut [BoundExpr], index: usize| -> Result<()> {
+        let argument = &mut arguments[index];
         let from = crate::function::binder::expression_return_type(argument);
         if crate::function::cast_rules::implicit_cast(&from, &LogicalType::BIGINT) < 0 {
             return Err(no_match(&all_arguments));
         }
         *argument = checked_cast(argument.clone(), &LogicalType::BIGINT)?;
+        if let crate::planner::expression::BoundExprKind::Cast { location, .. } = &mut argument.kind
+            && location.0.is_none()
+            && positional
+            && let Some(parsed) = window.args.get(index)
+        {
+            *location = parsed.expr.location;
+        }
         Ok(())
     };
     Ok(match function {
@@ -503,7 +513,7 @@ fn window_arguments(
             if arguments.len() != 1 {
                 return Err(no_match(&arguments));
             }
-            bigint(&mut arguments[0])?;
+            bigint(&mut arguments, 0)?;
             (LogicalType::BIGINT, arguments)
         }
         Lag | Lead => {
@@ -512,7 +522,7 @@ fn window_arguments(
             }
             let ty = arguments[0].return_type.clone();
             if arguments.len() > 1 {
-                bigint(&mut arguments[1])?;
+                bigint(&mut arguments, 1)?;
             }
             if arguments.len() > 2 {
                 arguments[2] = arguments[2].clone().cast_to(&ty, false);
@@ -529,7 +539,7 @@ fn window_arguments(
             if arguments.len() != 2 {
                 return Err(no_match(&arguments));
             }
-            bigint(&mut arguments[1])?;
+            bigint(&mut arguments, 1)?;
             (arguments[0].return_type.clone(), arguments)
         }
         Fill => {

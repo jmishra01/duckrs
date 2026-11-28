@@ -110,6 +110,9 @@ pub struct Error {
     pub message: String,
     /// The byte offset in the query that the error is at (the `position` extra info of C++).
     pub position: Option<usize>,
+    /// How many bytes from `position` the error covers (the length of the `location` extra info), which the carets
+    /// under the query span; 0 for a point.
+    pub length: usize,
 }
 
 impl Error {
@@ -118,11 +121,19 @@ impl Error {
             kind,
             message: message.into(),
             position: None,
+            length: 0,
         }
     }
 
     pub fn with_position(mut self, position: usize) -> Self {
         self.position = Some(position);
+        self
+    }
+
+    /// `Exception::SetQueryLocation`: at `position`, spanning `length` bytes.
+    pub fn with_location(mut self, position: usize, length: usize) -> Self {
+        self.position = Some(position);
+        self.length = length;
         self
     }
 

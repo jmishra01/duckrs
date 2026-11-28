@@ -574,7 +574,9 @@ struct LateMaterialization {
 fn recreatable(expr: &BoundExpr) -> Option<(ColumnBinding, bool)> {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } => Some((*binding, false)),
-        BoundExprKind::Cast { child, try_cast: false } => column_of(child).map(|b| (b, true)),
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } => column_of(child).map(|b| (b, true)),
         _ => None,
     }
 }

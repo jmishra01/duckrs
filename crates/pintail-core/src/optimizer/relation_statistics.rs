@@ -322,11 +322,9 @@ pub(super) fn apply_direct_filter_domain(column: &mut ColumnStats, expr: &BoundE
 pub(super) fn equivalence_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } => Some(*binding),
-        BoundExprKind::Cast { child, try_cast: false }
-            if super::rewriter::cast_is_invertible(&child.return_type, &expr.return_type) =>
-        {
-            equivalence_binding(child)
-        }
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } if super::rewriter::cast_is_invertible(&child.return_type, &expr.return_type) => equivalence_binding(child),
         _ => None,
     }
 }

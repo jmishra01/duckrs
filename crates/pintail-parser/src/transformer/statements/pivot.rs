@@ -144,12 +144,14 @@ impl Transformer<'_> {
                     column.pivot_expressions.push(Expr {
                         kind: ExprKind::Function(f),
                         alias: header.alias,
+                        location: header.location,
                     });
                 }
             }
             kind => column.pivot_expressions.push(Expr {
                 kind,
                 alias: header.alias,
+                location: header.location,
             }),
         }
         Ok(column)
@@ -222,6 +224,13 @@ impl Transformer<'_> {
             }
         }
         let mut table = TableRef::from(TableRefKind::Pivot(pivot));
+        // `SetResultLocation` of the body inside the parentheses, which makes the `PivotRef`
+        let body = self
+            .sub(node, "TablePivotClauseBody")
+            .or_else(|| self.sub(node, "TableUnpivotClauseBody"));
+        if let Some(body) = body {
+            table.query_location = self.location(body);
+        }
         if let Some((alias, columns)) = self.table_alias(node)? {
             table.alias = alias;
             table.column_name_alias = columns;

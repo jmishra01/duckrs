@@ -300,7 +300,9 @@ fn column_of(expr: &BoundExpr) -> Option<Column> {
             input_type: expr.return_type.clone(),
             result_type: expr.return_type.clone(),
         }),
-        BoundExprKind::Cast { child, try_cast: false } => {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } => {
             let BoundExprKind::ColumnRef { binding, depth: 0 } = &child.kind else {
                 return None;
             };

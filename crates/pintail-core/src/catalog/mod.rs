@@ -903,7 +903,7 @@ pub enum TableConstraint {
     /// The expression reads the columns of the table by index.
     Check {
         expression: BoundExpr,
-        parsed: Expr,
+        parsed: Box<Expr>,
         text: String,
     },
     Unique {

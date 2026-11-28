@@ -432,7 +432,7 @@ fn cast_can_fail(source: &LogicalType, target: &LogicalType) -> bool {
 fn peel_casts(expr: &BoundExpr) -> Option<(usize, Vec<(LogicalType, bool)>)> {
     match &expr.kind {
         BoundExprKind::Reference(column) => Some((*column, Vec::new())),
-        BoundExprKind::Cast { child, try_cast }
+        BoundExprKind::Cast { child, try_cast, .. }
             if (integral(&child.return_type).is_some() || child.return_type.id() == LogicalTypeId::Variant)
                 && integral(&expr.return_type).is_some() =>
         {

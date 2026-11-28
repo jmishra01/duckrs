@@ -276,9 +276,10 @@ fn type_parameter_type(expr: &Expr) -> String {
 fn null_type_parameter(type_name: &str, names: &[&str], children: &[Expr]) -> Result<()> {
     for (child, name) in children.iter().zip(names) {
         if matches!(&child.kind, ExprKind::Constant(literal) if literal.kind == LiteralKind::Null) {
-            return Err(binder_error(format!(
+            // at the parameter
+            return Err(child.location.apply(binder_error(format!(
                 "Type parameter \"{name}\" for type \"{type_name}\" cannot be NULL"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -407,7 +408,16 @@ impl Binder<'_> {
         std::mem::take(&mut *self.used_types.lock().expect("not poisoned"))
     }
 
+    /// `TypeExpression` binding: an error about the type, unless it says which part, is at the type.
     pub fn bind_type(&self, target: &CastType) -> Result<LogicalType> {
+        let bound = self.bind_type_located(target);
+        match (bound, target) {
+            (Err(error), CastType::Parsed(expr)) if error.position.is_none() => Err(expr.location.apply(error)),
+            (bound, _) => bound,
+        }
+    }
+
+    fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
         let (original, children): (&str, &[Expr]) =
             match target {
                 CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
@@ -571,7 +581,11 @@ impl Binder<'_> {
                     )));
                 }
                 if !(0..=width).contains(&scale) {
-                    return Err(binder_error("DECIMAL type scale cannot be greater than width"));
+                    // at the scale
+                    let error = binder_error("DECIMAL type scale cannot be greater than width");
+                    return Err(children
+                        .get(1)
+                        .map_or(error.clone(), |scale| scale.location.apply(error)));
                 }
                 Ok(LogicalType::decimal(width as u8, scale as u8))
             }
@@ -1185,8 +1199,40 @@ impl Binder<'_> {
         })
     }
 
-    /// `ExpressionBinder::Bind`.
+    /// `ExpressionBinder::Bind`. An error binding a column reference that `BindContext::BindColumn` raises is at the
+    /// reference (`BindColumnRef`'s `AddQueryLocation`), unless something inside it said where.
     pub(super) fn bind_expression(&mut self, expr: &Expr) -> Result<BoundExpr> {
+        let result = self.bind_expression_located(expr);
+        match result {
+            // the errors of `BindContext::BindColumn`: a column or table that isn't there, or a name that isn't one
+            Err(error)
+                if error.position.is_none()
+                    && matches!(expr.kind, ExprKind::ColumnRef(_))
+                    && (error.message.starts_with("Referenced column ")
+                        || error.message.starts_with("Referenced table ")
+                        || error.message.starts_with("Ambiguous reference to column name")) =>
+            {
+                Err(expr.location.apply(error))
+            }
+            // `BindFunction`: a call that no overload takes is at the call (`AddQueryLocation(function)`)
+            Err(error)
+                if error.position.is_none()
+                    && matches!(expr.kind, ExprKind::Function(_))
+                    && error
+                        .message
+                        .starts_with("No function matches the given name and argument types") =>
+            {
+                Err(expr.location.apply(error))
+            }
+            Ok(mut bound) => {
+                locate_argument_casts(expr, &mut bound);
+                Ok(bound)
+            }
+            result => result,
+        }
+    }
+
+    fn bind_expression_located(&mut self, expr: &Expr) -> Result<BoundExpr> {
         // `TryRewriteQualifiedCountStar`, wherever an aggregate can be
         if super::star::is_qualified_count_star(expr) {
             let mut rewritten = expr.clone();
@@ -1927,6 +1973,30 @@ impl Binder<'_> {
                                         "Candidate bindings"
                                     )
                                 )),
+                                // `CombineMissingColumns`: the candidates of this query and of those around it,
+                                // ranked again together
+                                Some(_) if error.message.starts_with("Referenced column") => {
+                                    use pintail_common::string_util::{similarity_rating, top_n_strings};
+                                    let mut seen = std::collections::HashSet::new();
+                                    let scores: Vec<(String, f64)> = std::iter::once(&self.bind_context)
+                                        .chain(self.outer_contexts.iter().rev())
+                                        .filter(|context| !context.bindings.is_empty())
+                                        .flat_map(|context| context.similar_bindings(column))
+                                        .filter(|candidate| seen.insert(candidate.clone()))
+                                        .map(|candidate| {
+                                            let name = candidate.rsplit('.').next().unwrap_or(&candidate).to_string();
+                                            let score = similarity_rating(&name, column);
+                                            (candidate, score)
+                                        })
+                                        .collect();
+                                    binder_error(format!(
+                                        "Referenced column \"{column}\" not found in FROM clause!{}",
+                                        pintail_common::string_util::candidates_message(
+                                            &top_n_strings(scores),
+                                            "Candidate bindings"
+                                        )
+                                    ))
+                                }
                                 _ => error,
                             };
                             return Err(self.lateral_error(names, error));
@@ -2162,6 +2232,7 @@ impl Binder<'_> {
                     BoundExprKind::Cast {
                         child: Box::new(child),
                         try_cast: *try_cast,
+                        location: expr.location,
                     },
                     target,
                 )
@@ -2984,6 +3055,7 @@ impl Binder<'_> {
                         kind: BoundExprKind::Cast {
                             child: Box::new(constant),
                             try_cast: false,
+                            location: Default::default(),
                         },
                         return_type,
                         alias: String::new(),
@@ -4423,6 +4495,31 @@ fn alias_function(args: &pintail_common::vector::DataChunk, result: &mut pintail
         result.set_value(row, &name)?;
     }
     Ok(())
+}
+
+/// `BoundCastExpression::AddCastToType` keeps the `query_location` of what it casts: the casts that binding a call
+/// or a comparison put on its arguments are where those arguments are, matched by position.
+fn locate_argument_casts(expr: &Expr, bound: &mut BoundExpr) {
+    let parsed: Vec<&Expr> = match &expr.kind {
+        ExprKind::Function(function) => function.args.iter().map(|argument| &argument.expr).collect(),
+        ExprKind::Comparison { left, right, .. } => vec![left, right],
+        _ => return,
+    };
+    let children: Vec<&mut BoundExpr> = match &mut bound.kind {
+        BoundExprKind::Function { children, .. } => children.iter_mut().collect(),
+        BoundExprKind::Comparison { left, right, .. } => vec![&mut **left, &mut **right],
+        _ => return,
+    };
+    if children.len() != parsed.len() {
+        return;
+    }
+    for (child, argument) in children.into_iter().zip(parsed) {
+        if let BoundExprKind::Cast { location, .. } = &mut child.kind
+            && location.0.is_none()
+        {
+            *location = argument.location;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -144,9 +144,9 @@ fn enum_probe(expr: &BoundExpr) -> Option<&BoundExpr> {
         return Some(expr);
     }
     match &expr.kind {
-        BoundExprKind::Cast { child, try_cast: false }
-            if expr.return_type.id() == LogicalTypeId::Varchar && child.return_type.id() == LogicalTypeId::Enum =>
-        {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } if expr.return_type.id() == LogicalTypeId::Varchar && child.return_type.id() == LogicalTypeId::Enum => {
             Some(child)
         }
         _ => None,
@@ -175,7 +175,10 @@ fn enum_compare_simplification(expr: &mut BoundExpr) -> bool {
     }
     let cast_left = matches!(left.kind, BoundExprKind::Cast { .. });
     let (cast, constant) = if cast_left { (left, right) } else { (right, left) };
-    let BoundExprKind::Cast { child, try_cast: false } = &cast.kind else {
+    let BoundExprKind::Cast {
+        child, try_cast: false, ..
+    } = &cast.kind
+    else {
         return false;
     };
     if cast.return_type.id() != LogicalTypeId::Varchar || child.return_type.id() != LogicalTypeId::Enum {
@@ -367,7 +370,9 @@ fn enum_full_domain(expr: &mut BoundExpr) -> bool {
 fn extracts_field(expr: &BoundExpr, name: &str, boolean_cast: bool) -> bool {
     let mut base = expr;
     if boolean_cast
-        && let BoundExprKind::Cast { child, try_cast: false } = &base.kind
+        && let BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } = &base.kind
         && base.return_type == LogicalType::BOOLEAN
     {
         base = child;
@@ -1434,7 +1439,12 @@ fn cast_comparison_simplification(expr: &mut BoundExpr) -> bool {
     } else {
         (&mut *right, &mut *left)
     };
-    let (BoundExprKind::Cast { child, try_cast: false }, BoundExprKind::Constant(value)) = (&cast.kind, &constant.kind)
+    let (
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        },
+        BoundExprKind::Constant(value),
+    ) = (&cast.kind, &constant.kind)
     else {
         return false;
     };
@@ -1667,7 +1677,14 @@ pub(crate) fn expressions_equal(a: &BoundExpr, b: &BoundExpr) -> bool {
         (K::Constant(x), K::Constant(y)) => x == y,
         (K::ColumnRef { binding: x, depth: d }, K::ColumnRef { binding: y, depth: e }) => x == y && d == e,
         (K::Reference(x), K::Reference(y)) => x == y,
-        (K::Cast { child: x, try_cast: p }, K::Cast { child: y, try_cast: q }) => p == q && expressions_equal(x, y),
+        (
+            K::Cast {
+                child: x, try_cast: p, ..
+            },
+            K::Cast {
+                child: y, try_cast: q, ..
+            },
+        ) => p == q && expressions_equal(x, y),
         (
             K::Comparison {
                 op: o,
@@ -2117,7 +2134,9 @@ pub(crate) fn contains_barrier(expr: &BoundExpr) -> bool {
 pub fn can_throw(expr: &BoundExpr) -> bool {
     let own = match &expr.kind {
         BoundExprKind::Subquery { .. } | BoundExprKind::ListLambda { .. } | BoundExprKind::Sequence { .. } => true,
-        BoundExprKind::Cast { child, try_cast } => cast_can_throw_of(&child.return_type, &expr.return_type, *try_cast),
+        BoundExprKind::Cast { child, try_cast, .. } => {
+            cast_can_throw_of(&child.return_type, &expr.return_type, *try_cast)
+        }
         BoundExprKind::Function { function, children, .. } => function_can_throw(function, children, &expr.return_type),
         _ => false,
     };
@@ -3075,6 +3094,7 @@ fn least_greatest_simplification(expr: &mut BoundExpr) -> bool {
             BoundExprKind::Cast {
                 child: Box::new(child),
                 try_cast: false,
+                location: Default::default(),
             },
             expr.return_type.clone(),
         );
@@ -3194,6 +3214,7 @@ mod tests {
             BoundExprKind::Cast {
                 child: Box::new(BoundExpr::constant(Value::varchar("abc"))),
                 try_cast: false,
+                location: Default::default(),
             },
             LogicalType::INTEGER,
         );

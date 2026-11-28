@@ -567,6 +567,8 @@ pub enum ExprKind {
 pub struct Expr {
     pub kind: ExprKind,
     pub alias: String,
+    /// `ParsedExpression::query_location`: where in the query the expression is
+    pub location: QueryLocation,
 }
 
 impl From<ExprKind> for Expr {
@@ -574,6 +576,7 @@ impl From<ExprKind> for Expr {
         Self {
             kind,
             alias: String::new(),
+            location: QueryLocation::default(),
         }
     }
 }
@@ -840,6 +843,7 @@ impl Display for TypeExpr {
             && let Some(Expr {
                 kind: ExprKind::Constant(collation),
                 alias,
+                ..
             }) = params.last()
             && alias == "collation"
         {
@@ -1259,10 +1263,27 @@ pub enum TableRefKind {
     MatchRecognize(MatchRecognizeRef),
 }
 
-/// `QueryLocation`: the byte offset in the query that a node starts at, for error positions. Two nodes are equal
-/// whatever their locations are (`TableRef::Equals` leaves it out).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QueryLocation(pub Option<usize>);
+/// `QueryLocation`: the byte offset in the query that a node starts at, and how many bytes it spans, for error
+/// positions. Two nodes are equal whatever their locations are (`TableRef::Equals` leaves it out), and their debug
+/// text leaves it out too, as code compares expressions by it.
+#[derive(Clone, Copy, Default)]
+pub struct QueryLocation(pub Option<usize>, pub usize);
+
+impl fmt::Debug for QueryLocation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("QueryLocation")
+    }
+}
+
+impl QueryLocation {
+    /// An error at this location, if it has one (`Exception::SetQueryLocation`).
+    pub fn apply(self, error: pintail_common::Error) -> pintail_common::Error {
+        match self.0 {
+            Some(offset) => error.with_location(offset, self.1),
+            None => error,
+        }
+    }
+}
 
 impl PartialEq for QueryLocation {
     fn eq(&self, _: &Self) -> bool {
