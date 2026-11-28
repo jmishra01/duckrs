@@ -1199,12 +1199,19 @@ impl Binder<'_> {
         })
     }
 
-    /// `ExpressionBinder::Bind`. An error binding a column reference is at the reference
-    /// (`BindColumnRef`'s `AddQueryLocation`), unless something inside it said where.
+    /// `ExpressionBinder::Bind`. An error binding a column reference that `BindContext::BindColumn` raises is at the
+    /// reference (`BindColumnRef`'s `AddQueryLocation`), unless something inside it said where.
     pub(super) fn bind_expression(&mut self, expr: &Expr) -> Result<BoundExpr> {
         let result = self.bind_expression_located(expr);
         match result {
-            Err(error) if error.position.is_none() && matches!(expr.kind, ExprKind::ColumnRef(_)) => {
+            // the errors of `BindContext::BindColumn`: a column or table that isn't there, or a name that isn't one
+            Err(error)
+                if error.position.is_none()
+                    && matches!(expr.kind, ExprKind::ColumnRef(_))
+                    && (error.message.starts_with("Referenced column ")
+                        || error.message.starts_with("Referenced table ")
+                        || error.message.starts_with("Ambiguous reference to column name")) =>
+            {
                 Err(expr.location.apply(error))
             }
             // `BindFunction`: a call that no overload takes is at the call (`AddQueryLocation(function)`)

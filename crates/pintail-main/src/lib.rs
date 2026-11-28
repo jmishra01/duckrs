@@ -8522,19 +8522,19 @@ mod tests {
         }
         assert_eq!(
             err(&mut context, "SELECT 'nonsense'::DATE"),
-            "Conversion Error: invalid date field format: \"nonsense\", expected format is (YYYY-MM-DD)"
+            "Conversion Error: invalid date field format: \"nonsense\", expected format is (YYYY-MM-DD)\n\nLINE 1: SELECT 'nonsense'::DATE\n                         ^^^^^^"
         );
         assert_eq!(
             err(&mut context, "SELECT DATE '1992-01-01'::INTEGER"),
-            "Conversion Error: Unimplemented type for cast (DATE -> INTEGER)"
+            "Conversion Error: Unimplemented type for cast (DATE -> INTEGER)\n\nLINE 1: SELECT DATE '1992-01-01'::INTEGER\n                                ^^^^^^^^^"
         );
         assert_eq!(
             err(&mut context, "SELECT 'nonsense'::UUID"),
-            "Conversion Error: Could not convert string 'nonsense' to UUID"
+            "Conversion Error: Could not convert string 'nonsense' to UUID\n\nLINE 1: SELECT 'nonsense'::UUID\n                         ^^^^^^"
         );
         assert_eq!(
             err(&mut context, "SELECT 'infinity'::TIMESTAMP::TIME"),
-            "Conversion Error: Can't get TIME of infinite TIMESTAMP"
+            "Conversion Error: Can't get TIME of infinite TIMESTAMP\n\nLINE 1: SELECT 'infinity'::TIMESTAMP::TIME\n                                    ^^^^^^"
         );
     }
 
@@ -8576,7 +8576,7 @@ mod tests {
         assert_eq!(run(&mut context, "SELECT s.a, t.s.b, l[2] FROM t"), [["1", "x", "2"]]);
         assert_eq!(
             err(&mut context, "SELECT [1, 2]::INTEGER[3]"),
-            "Conversion Error: Cannot cast list with length 2 to array with length 3"
+            "Conversion Error: Cannot cast list with length 2 to array with length 3\n\nLINE 1: SELECT [1, 2]::INTEGER[3]\n                     ^^^^^^^^^^^^"
         );
         assert_eq!(
             err(&mut context, "SELECT map([1, 1], [2, 3])"),
@@ -8619,7 +8619,7 @@ mod tests {
         }
         assert_eq!(
             err(&mut context, "SELECT 'x'::mood"),
-            "Conversion Error: Could not convert string 'x' to ENUM('sad', 'ok', 'happy')"
+            "Conversion Error: Could not convert string 'x' to ENUM('sad', 'ok', 'happy')\n\nLINE 1: SELECT 'x'::mood\n                  ^^^^^^"
         );
         assert_eq!(
             err(&mut context, "CREATE TYPE mood AS INTEGER"),
@@ -8694,11 +8694,11 @@ mod tests {
         );
         assert_eq!(
             err(&mut context, "SELECT 300::BIGNUM::TINYINT"),
-            "Conversion Error: BIGNUM value 300 is out of range for type INT8"
+            "Conversion Error: BIGNUM value 300 is out of range for type INT8\n\nLINE 1: SELECT 300::BIGNUM::TINYINT\n                          ^^^^^^^^^"
         );
         assert_eq!(
             err(&mut context, "SELECT 'x'::BIGNUM"),
-            "Conversion Error: Could not convert string 'x' to BIGNUM"
+            "Conversion Error: Could not convert string 'x' to BIGNUM\n\nLINE 1: SELECT 'x'::BIGNUM\n                  ^^^^^^^^"
         );
     }
 
@@ -8936,7 +8936,7 @@ mod tests {
         );
         assert_eq!(
             err(&mut context, "SELECT (SELECT nope FROM b) FROM a"),
-            "Binder Error: Referenced column \"nope\" not found in FROM clause!\nCandidate bindings: \"y\""
+            "Binder Error: Referenced column \"nope\" not found in FROM clause!\nCandidate bindings: \"x\"\n\nLINE 1: SELECT (SELECT nope FROM b) FROM a\n                       ^^^^"
         );
     }
 
@@ -10210,7 +10210,7 @@ mod tests {
         let err = |context: &mut ClientContext, sql: &str| context.query(sql).unwrap_err().to_string();
         assert_eq!(
             err(&mut context, "SELECT x"),
-            "Binder Error: Referenced column \"x\" was not found because the FROM clause is missing"
+            "Binder Error: Referenced column \"x\" was not found because the FROM clause is missing\n\nLINE 1: SELECT x\n               ^"
         );
         assert_eq!(
             err(&mut context, "SELECT * FROM t"),
@@ -10219,13 +10219,13 @@ mod tests {
         run(&mut context, "SET errors_as_json = true");
         assert_eq!(
             err(&mut context, "SELECT * FROM t"),
-            "{\"exception_type\":\"Catalog\",\"exception_message\":\"Table with name t does not exist!\\nDid you mean \\\"pg_tables\\\"?\",\"position\":\"14\"}"
+            "{\"exception_type\":\"Catalog\",\"exception_message\":\"Table with name t does not exist!\\nDid you mean \\\"pg_tables\\\"?\",\"error_subtype\":\"MISSING_ENTRY\",\"position\":\"14\"}"
         );
         run(&mut context, "SET errors_as_json = false");
         run(&mut context, "CREATE TABLE t (abc INTEGER)");
         assert_eq!(
             err(&mut context, "SELECT abd FROM t"),
-            "Binder Error: Referenced column \"abd\" not found in FROM clause!\nCandidate bindings: \"abc\""
+            "Binder Error: Referenced column \"abd\" not found in FROM clause!\nCandidate bindings: \"abc\"\n\nLINE 1: SELECT abd FROM t\n               ^^^"
         );
         assert_eq!(
             err(&mut context, "INSERT INTO t VALUES (1, 2)"),
@@ -10237,7 +10237,7 @@ mod tests {
         );
         assert_eq!(
             err(&mut context, "SELECT CAST('abc' AS INTEGER)"),
-            "Conversion Error: Could not convert string 'abc' to INT32"
+            "Conversion Error: Could not convert string 'abc' to INT32\n\nLINE 1: SELECT CAST('abc' AS INTEGER)\n               ^^^^^^^^^^^^^^^^^^^^^^"
         );
     }
 
