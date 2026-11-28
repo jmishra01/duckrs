@@ -919,6 +919,29 @@ impl JoinFilter {
             return None;
         }
         let mut kept = Vec::with_capacity(count);
+        // the keys' filter alone over a flat vector without NULLs: one test a row, with no closure per row
+        if let (None, Some(keys)) = (published, keys)
+            && supported(values.logical_type())
+        {
+            let unified = values.to_unified(count);
+            if matches!(unified.sel, SelectionVector::Identity) && unified.validity.all_valid() {
+                if values.logical_type().id() == LogicalTypeId::BigInt {
+                    for (row, &value) in unified.data::<i64>()[..count].iter().enumerate() {
+                        if keys.may_contain(value) {
+                            kept.push(row as u32);
+                        }
+                    }
+                } else {
+                    for (row, &value) in unified.data::<i32>()[..count].iter().enumerate() {
+                        if keys.may_contain(i64::from(value)) {
+                            kept.push(row as u32);
+                        }
+                    }
+                }
+                selectivity(self.id, |stats| stats.update(kept.len(), count));
+                return Some(kept);
+            }
+        }
         if supported(values.logical_type()) {
             let int = |key: &Key| key.int.unwrap_or_default();
             for_each_value(values, count, |row, value| {
@@ -1117,7 +1140,9 @@ fn push_join_filters_with(op: &mut LogicalOperator, estimates: Option<&[u64]>, n
         return;
     }
     let LogicalOperatorKind::Join {
-        join_type: JoinType::Inner | JoinType::Semi | JoinType::RightSemi | JoinType::Right,
+        // a RIGHT_ANTI join gives its build rows without a match, so a probe row that matches no build key changes
+        // nothing, as for RIGHT_SEMI (C++ leaves both anti joins out)
+        join_type: JoinType::Inner | JoinType::Semi | JoinType::RightSemi | JoinType::RightAnti | JoinType::Right,
         conditions,
         ..
     } = &mut op.kind

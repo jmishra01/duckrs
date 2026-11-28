@@ -294,6 +294,19 @@ fn conjunction(children: &[Vector], and: bool, count: usize) -> Vector {
 
 /// An OR of `x = constant` with the same `x` (how `x IN (...)` binds): `x` is evaluated once and
 /// compared with each constant, instead of once per comparison (C++ evaluates `IN` with its input once).
+/// A string of at most 15 bytes as one integer: its length in the low byte and its bytes above it, so that two
+/// such strings are equal when their integers are.
+#[inline]
+fn pack_short_string(bytes: &[u8]) -> Option<u128> {
+    if bytes.len() > 15 {
+        return None;
+    }
+    let mut word = [0u8; 16];
+    word[0] = bytes.len() as u8;
+    word[1..=bytes.len()].copy_from_slice(bytes);
+    Some(u128::from_le_bytes(word))
+}
+
 fn execute_in_list(children: &[BoundExpr], input: &DataChunk, count: usize) -> Result<Option<Vector>> {
     use pintail_parser::ast::ComparisonOp;
     if children.len() < 2 {
@@ -352,12 +365,20 @@ fn execute_in_list(children: &[BoundExpr], input: &DataChunk, count: usize) -> R
         let unified = value.to_unified(rows);
         let mut result = Vector::new(LogicalType::BOOLEAN, rows.max(1));
         let mut nulls = Vec::new();
+        // constants of up to 15 bytes as their length and bytes in one integer, which a row's string of that size
+        // is compared with: no call to compare bytes for each constant of each row
+        let packed: Option<Vec<u128>> = strings.iter().map(|s| pack_short_string(s)).collect();
         {
             let out = result.data_mut::<bool>();
             for (row, slot) in out.iter_mut().enumerate().take(rows) {
                 if unified.is_valid(row) {
                     let string = unified.str_at(row);
-                    *slot = strings.iter().any(|s| s.as_slice() == string);
+                    *slot = match (&packed, pack_short_string(string)) {
+                        (Some(packed), Some(key)) => packed.contains(&key),
+                        // a longer string is none of the constants when they are all short
+                        (Some(_), None) => false,
+                        (None, _) => strings.iter().any(|s| s.as_slice() == string),
+                    };
                 } else {
                     nulls.push(row);
                 }
