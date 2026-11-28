@@ -1264,9 +1264,16 @@ pub enum TableRefKind {
 }
 
 /// `QueryLocation`: the byte offset in the query that a node starts at, and how many bytes it spans, for error
-/// positions. Two nodes are equal whatever their locations are (`TableRef::Equals` leaves it out).
-#[derive(Debug, Clone, Copy, Default)]
+/// positions. Two nodes are equal whatever their locations are (`TableRef::Equals` leaves it out), and their debug
+/// text leaves it out too, as code compares expressions by it.
+#[derive(Clone, Copy, Default)]
 pub struct QueryLocation(pub Option<usize>, pub usize);
+
+impl fmt::Debug for QueryLocation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("QueryLocation")
+    }
+}
 
 impl QueryLocation {
     /// An error at this location, if it has one (`Exception::SetQueryLocation`).
