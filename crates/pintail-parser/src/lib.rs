@@ -80,6 +80,7 @@ pub fn parse_ast_with(sql: &str, options: &ParserOptions) -> Result<Vec<ast::Sta
         let (tokens, trees) = parse_on_this_thread_with(&sql, &options)?;
         let mut transformer = transformer::Transformer::new(Grammar::duckdb());
         transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
+        transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
         transformer.max_expression_depth = options.max_expression_depth;
         transformer.integer_division = options.integer_division;
         transformer.regex_full_match = options.regex_full_match;
@@ -96,6 +97,7 @@ pub fn parse_ast_with_text(sql: &str, options: &ParserOptions) -> Result<Vec<(as
         let (text, tokens, trees, starts) = parse_statements(&sql, &options)?;
         let mut transformer = transformer::Transformer::new(Grammar::duckdb());
         transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
+        transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
         transformer.max_expression_depth = options.max_expression_depth;
         transformer.integer_division = options.integer_division;
         transformer.regex_full_match = options.regex_full_match;
@@ -233,7 +235,13 @@ fn syntax_error(tokens: &[Token], position: usize) -> Error {
         _ => "syntax error at end of input".to_string(),
     };
     let error = Error::new(ErrorKind::Parser, message);
-    match tokens.get(position) {
+    // `QueryLocation(token.offset, token.length)`; at the end of input, the last token, as the end has no text
+    let at_end = tokens
+        .get(position)
+        .is_none_or(|t| t.token_type == TokenType::EndOfInput);
+    let report = if at_end && position > 0 { position - 1 } else { position };
+    match tokens.get(report.min(tokens.len().saturating_sub(1))) {
+        Some(token) if token.token_type != TokenType::EndOfInput => error.with_location(token.offset, token.text.len()),
         Some(token) => error.with_position(token.offset),
         None => error,
     }

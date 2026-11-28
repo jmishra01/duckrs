@@ -144,12 +144,14 @@ impl Transformer<'_> {
                     column.pivot_expressions.push(Expr {
                         kind: ExprKind::Function(f),
                         alias: header.alias,
+                        location: header.location,
                     });
                 }
             }
             kind => column.pivot_expressions.push(Expr {
                 kind,
                 alias: header.alias,
+                location: header.location,
             }),
         }
         Ok(column)

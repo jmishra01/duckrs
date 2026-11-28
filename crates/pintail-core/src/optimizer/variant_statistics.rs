@@ -290,7 +290,9 @@ pub(crate) fn variant_path_statistics(
             };
             extract(&variant_path_statistics(&children[0], column)?, key)
         }
-        BoundExprKind::Cast { child, try_cast: false } if child.return_type.id() == LogicalTypeId::Variant => {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } if child.return_type.id() == LogicalTypeId::Variant => {
             cast_from_variant(&variant_path_statistics(child, column)?, &expr.return_type)
         }
         _ => None,

@@ -701,9 +701,10 @@ impl Group<'_> {
             BoundExprKind::Reference(index) => self.column_range(*index),
             BoundExprKind::Cast { child, .. } if child.return_type == expr.return_type => self.range(child),
             // a timestamp in another unit sorts the same; a value that doesn't fit leaves the range unknown
-            BoundExprKind::Cast { child, try_cast: false }
-                if (is_timestamp(&child.return_type) && is_timestamp(&expr.return_type))
-                    || (is_timestamp_tz(&child.return_type) && is_timestamp_tz(&expr.return_type)) =>
+            BoundExprKind::Cast {
+                child, try_cast: false, ..
+            } if (is_timestamp(&child.return_type) && is_timestamp(&expr.return_type))
+                || (is_timestamp_tz(&child.return_type) && is_timestamp_tz(&expr.return_type)) =>
             {
                 // the infinities sort above the smallest values, and a cast to another unit moves those: of bounds
                 // that hold one, nothing is known
@@ -855,7 +856,9 @@ impl Group<'_> {
         match &expr.kind {
             BoundExprKind::Constant(value) => value.is_null(),
             BoundExprKind::Reference(index) => self.zone(*index).is_none_or(|zone| zone.has_null),
-            BoundExprKind::Cast { child, try_cast: false } => self.may_be_null(child),
+            BoundExprKind::Cast {
+                child, try_cast: false, ..
+            } => self.may_be_null(child),
             _ => true,
         }
     }

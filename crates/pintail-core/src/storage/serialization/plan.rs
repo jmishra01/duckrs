@@ -534,7 +534,7 @@ impl PlanWriter {
                 s.write_property(200, "return_type", return_type);
                 s.write_property_with_default(201, "index", &(*index as u64));
             }
-            BoundExprKind::Cast { child, try_cast } => {
+            BoundExprKind::Cast { child, try_cast, .. } => {
                 let try_cast = *try_cast;
                 let data = move |s: &mut BinarySerializer| {
                     s.write_property(100, "try_cast", &try_cast);

@@ -957,11 +957,25 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             sequence,
             arguments,
         } => execute_sequence(*op, sequence, arguments, input),
-        BoundExprKind::Cast { child, try_cast } => {
+        BoundExprKind::Cast {
+            child,
+            try_cast,
+            location,
+        } => {
             let source = execute(child, input)?;
             let mut result = Vector::new(expr.return_type.clone(), count.max(1));
             let mode = if *try_cast { CastMode::Try } else { CastMode::Strict };
-            cast_vector(&source, &mut result, count, mode)?;
+            // `HandleCastError::AssignError`: a cast that fails names the column it casts (`cast_source`), and says
+            // where it is (`CastParameters::query_location`)
+            cast_vector(&source, &mut result, count, mode).map_err(|mut error| {
+                if error.kind == ErrorKind::Conversion && !child.alias.is_empty() {
+                    error.message = format!("{} when casting from source column {}", error.message, child.alias);
+                }
+                match error.position {
+                    None => location.apply(error),
+                    Some(_) => error,
+                }
+            })?;
             Ok(result)
         }
         BoundExprKind::Comparison { op, left, right } => {

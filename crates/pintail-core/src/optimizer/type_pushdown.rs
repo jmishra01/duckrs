@@ -252,7 +252,7 @@ impl Collect<'_> {
         let return_type = expr.return_type.clone();
         match &mut expr.kind {
             BoundExprKind::ColumnRef { binding, .. } => self.conflict(*binding),
-            BoundExprKind::Cast { child, try_cast } => {
+            BoundExprKind::Cast { child, try_cast, .. } => {
                 let BoundExprKind::ColumnRef { binding, .. } = &child.kind else {
                     self.visit_expression(child);
                     return;

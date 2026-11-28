@@ -1236,7 +1236,9 @@ fn rebind(stats: &RelationStats, from: &[ColumnBinding], to: &[ColumnBinding]) -
 /// which gives different values for different values.
 fn keeps_values_apart(expr: &BoundExpr) -> bool {
     match &expr.kind {
-        BoundExprKind::Cast { child, try_cast: false } => {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } => {
             matches!(child.kind, BoundExprKind::ColumnRef { .. })
                 && child.return_type.is_integral()
                 && expr.return_type.is_integral()

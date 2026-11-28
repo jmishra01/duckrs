@@ -418,6 +418,7 @@ impl Extraction<'_> {
                         syntax: *syntax,
                     },
                     alias,
+                    location: expr.location,
                 })
             }
             ExprKind::ColumnRef(names) => {

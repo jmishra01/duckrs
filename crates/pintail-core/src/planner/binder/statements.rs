@@ -4339,8 +4339,9 @@ impl Binder<'_> {
                     // `ResolveInputProjection`: a projection of the query is only inlined when it
                     // forwards columns; otherwise the casts go in a projection of their own
                     let plan = self.resolve_input_projection(bound.plan, &bound.types, &expected_types);
-                    // cast the query's columns to the column types
-                    self.cast_logical_operator_to_types(&bound.types, &expected_types, plan)?
+                    // cast the query's columns to the column types, each cast where its column is in the query
+                    let locations = select_list_locations(select);
+                    self.cast_logical_operator_to_types(&bound.types, &expected_types, plan, &locations)?
                 }
             },
         };
@@ -4403,12 +4404,22 @@ impl Binder<'_> {
 
     /// `Binder::CastLogicalOperatorToTypes`: casts inside a projection at the root of the plan,
     /// or else pushes a new projection to hold the casts.
+    /// `locations` are where the columns are in the query, if known, which the casts keep (`AddCastToType`).
     fn cast_logical_operator_to_types(
         &mut self,
         source_types: &[LogicalType],
         target_types: &[LogicalType],
         mut op: LogicalOperator,
+        locations: &[pintail_parser::ast::QueryLocation],
     ) -> Result<LogicalOperator> {
+        let locate = |mut cast: BoundExpr, index: usize| {
+            if let BoundExprKind::Cast { location, .. } = &mut cast.kind
+                && let Some(known) = locations.get(index)
+            {
+                *location = *known;
+            }
+            cast
+        };
         for (source, target) in source_types.iter().zip(target_types) {
             check_cast(source, target)?;
         }
@@ -4416,8 +4427,9 @@ impl Binder<'_> {
             return Ok(op);
         }
         if let LogicalOperatorKind::Projection { expressions, .. } = &mut op.kind {
-            for (expr, target) in expressions.iter_mut().zip(target_types) {
-                *expr = std::mem::replace(expr, BoundExpr::constant(Value::sql_null())).cast_to(target, false);
+            for (index, (expr, target)) in expressions.iter_mut().zip(target_types).enumerate() {
+                let cast = std::mem::replace(expr, BoundExpr::constant(Value::sql_null())).cast_to(target, false);
+                *expr = locate(cast, index);
             }
             return Ok(op);
         }
@@ -4426,8 +4438,12 @@ impl Binder<'_> {
             .column_bindings()
             .into_iter()
             .zip(source_types.iter().zip(target_types))
-            .map(|(binding, (source, target))| {
-                BoundExpr::column_ref(binding, source.clone(), String::new()).cast_to(target, false)
+            .enumerate()
+            .map(|(index, (binding, (source, target)))| {
+                locate(
+                    BoundExpr::column_ref(binding, source.clone(), String::new()).cast_to(target, false),
+                    index,
+                )
             })
             .collect();
         let table_index = self.generate_table_index();
@@ -4898,4 +4914,20 @@ fn volatile_with_subqueries(expr: &BoundExpr) -> bool {
         return true;
     }
     expr.children().into_iter().any(volatile_with_subqueries)
+}
+
+/// Where the columns of a SELECT are in the query, in order; none for a query whose columns its select list doesn't
+/// spell out one by one (a star, a set operation).
+fn select_list_locations(select: &SelectStatement) -> Vec<pintail_parser::ast::QueryLocation> {
+    match &select.node.kind {
+        pintail_parser::ast::QueryNodeKind::Select(node)
+            if !node
+                .select_list
+                .iter()
+                .any(|expr| matches!(expr.kind, ExprKind::Star(_))) =>
+        {
+            node.select_list.iter().map(|expr| expr.location).collect()
+        }
+        _ => Vec::new(),
+    }
 }

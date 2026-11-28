@@ -57,7 +57,7 @@ fn column_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
 fn null_preserving_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, .. } => Some(*binding),
-        BoundExprKind::Cast { child, try_cast } => {
+        BoundExprKind::Cast { child, try_cast, .. } => {
             if *try_cast || !cast_is_invertible(&child.return_type, &expr.return_type) {
                 return None;
             }

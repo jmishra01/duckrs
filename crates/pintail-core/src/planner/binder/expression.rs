@@ -1185,8 +1185,23 @@ impl Binder<'_> {
         })
     }
 
-    /// `ExpressionBinder::Bind`.
+    /// `ExpressionBinder::Bind`. An error binding a column reference is at the reference
+    /// (`BindColumnRef`'s `AddQueryLocation`), unless something inside it said where.
     pub(super) fn bind_expression(&mut self, expr: &Expr) -> Result<BoundExpr> {
+        let result = self.bind_expression_located(expr);
+        match result {
+            Err(error) if error.position.is_none() && matches!(expr.kind, ExprKind::ColumnRef(_)) => {
+                Err(expr.location.apply(error))
+            }
+            Ok(mut bound) => {
+                locate_argument_casts(expr, &mut bound);
+                Ok(bound)
+            }
+            result => result,
+        }
+    }
+
+    fn bind_expression_located(&mut self, expr: &Expr) -> Result<BoundExpr> {
         // `TryRewriteQualifiedCountStar`, wherever an aggregate can be
         if super::star::is_qualified_count_star(expr) {
             let mut rewritten = expr.clone();
@@ -2162,6 +2177,7 @@ impl Binder<'_> {
                     BoundExprKind::Cast {
                         child: Box::new(child),
                         try_cast: *try_cast,
+                        location: expr.location,
                     },
                     target,
                 )
@@ -2984,6 +3000,7 @@ impl Binder<'_> {
                         kind: BoundExprKind::Cast {
                             child: Box::new(constant),
                             try_cast: false,
+                            location: Default::default(),
                         },
                         return_type,
                         alias: String::new(),
@@ -4423,6 +4440,31 @@ fn alias_function(args: &pintail_common::vector::DataChunk, result: &mut pintail
         result.set_value(row, &name)?;
     }
     Ok(())
+}
+
+/// `BoundCastExpression::AddCastToType` keeps the `query_location` of what it casts: the casts that binding a call
+/// or a comparison put on its arguments are where those arguments are, matched by position.
+fn locate_argument_casts(expr: &Expr, bound: &mut BoundExpr) {
+    let parsed: Vec<&Expr> = match &expr.kind {
+        ExprKind::Function(function) => function.args.iter().map(|argument| &argument.expr).collect(),
+        ExprKind::Comparison { left, right, .. } => vec![left, right],
+        _ => return,
+    };
+    let children: Vec<&mut BoundExpr> = match &mut bound.kind {
+        BoundExprKind::Function { children, .. } => children.iter_mut().collect(),
+        BoundExprKind::Comparison { left, right, .. } => vec![&mut **left, &mut **right],
+        _ => return,
+    };
+    if children.len() != parsed.len() {
+        return;
+    }
+    for (child, argument) in children.into_iter().zip(parsed) {
+        if let BoundExprKind::Cast { location, .. } = &mut child.kind
+            && location.0.is_none()
+        {
+            *location = argument.location;
+        }
+    }
 }
 
 #[cfg(test)]

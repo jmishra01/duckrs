@@ -202,6 +202,8 @@ pub struct Transformer<'g> {
     grammar: &'g Grammar,
     /// The byte offset each token starts at, for the `query_location` of nodes.
     pub token_offsets: Vec<usize>,
+    /// The byte offset each token ends at, for how far the `query_location` of nodes reaches.
+    pub token_ends: Vec<usize>,
     window_clauses: Vec<HashMap<String, WindowExpr>>,
     in_window_definition: bool,
     param_count: u64,
@@ -229,6 +231,7 @@ impl<'g> Transformer<'g> {
         Self {
             grammar,
             token_offsets: Vec::new(),
+            token_ends: Vec::new(),
             window_clauses: Vec::new(),
             in_window_definition: false,
             param_count: 0,
@@ -327,9 +330,24 @@ impl<'g> Transformer<'g> {
         }
     }
 
-    /// `query_location`: the byte offset `node` starts at.
-    fn location(&self, node: &ParseNode) -> QueryLocation {
-        QueryLocation(Self::first_token(node).and_then(|token| self.token_offsets.get(token).copied()))
+    /// `ParseResult::GetLocation`: the byte offset `node` starts at, and the bytes to the end of its last token.
+    pub(crate) fn location(&self, node: &ParseNode) -> QueryLocation {
+        let Some(start) = Self::first_token(node).and_then(|token| self.token_offsets.get(token).copied()) else {
+            return QueryLocation::default();
+        };
+        let end = Self::last_token(node).and_then(|token| self.token_ends.get(token).copied());
+        QueryLocation(Some(start), end.map_or(0, |end| end.saturating_sub(start)))
+    }
+
+    /// The index of the last token under `node`.
+    fn last_token(node: &ParseNode) -> Option<usize> {
+        match node {
+            ParseNode::Terminal { token, .. } => Some(*token),
+            ParseNode::Rule { child, .. } => Self::last_token(child),
+            ParseNode::Choice { child, .. } => Self::last_token(child),
+            ParseNode::List(items) | ParseNode::Repeat(items) => items.iter().rev().find_map(Self::last_token),
+            ParseNode::Optional(child) => child.as_deref().and_then(Self::last_token),
+        }
     }
 
     fn terminal(node: &ParseNode) -> Option<&TerminalValue> {
@@ -406,7 +424,13 @@ impl<'g> Transformer<'g> {
         self.enter_expression(weight)?;
         let result = self.expr_inner(node);
         self.expression_depth -= weight;
-        result
+        // `SetResultLocation`: the innermost rule that made the expression says where it is
+        result.map(|mut expr| {
+            if expr.location.0.is_none() {
+                expr.location = self.location(node);
+            }
+            expr
+        })
     }
 
     /// `EnterExpression`: reject expression trees deeper than `max_expression_depth`.
@@ -1169,7 +1193,10 @@ impl<'g> Transformer<'g> {
             expr = match ind {
                 Indirection::Cast(target) => {
                     previous_was_cast = true;
-                    Expr::cast(expr, target)
+                    // the rule of the cast suffix (`::TYPE`) is where it is
+                    let mut cast = Expr::cast(expr, target);
+                    cast.location = self.location(indirection);
+                    cast
                 }
                 Indirection::Slice(op, mut bounds) => {
                     if previous_was_cast {

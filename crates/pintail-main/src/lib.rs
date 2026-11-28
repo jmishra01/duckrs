@@ -1469,10 +1469,22 @@ pub fn with_error_location(error: &Error, query: &str) -> Error {
     let finish = if truncate_end { "..." } else { "" };
     let caret_offset: usize =
         widths[spos..epos.min(widths.len())].iter().sum::<usize>() + indicator.len() + begin.len();
+    // the carets span the location's length, within the line, and are at least one
+    let error_end = location - start + error.length;
+    let line_end = end - start;
+    let carets = chars[epos.min(chars.len())..]
+        .iter()
+        .zip(&widths[epos.min(widths.len())..])
+        .take_while(|((position, _), _)| *position < error_end && *position < line_end)
+        .map(|(_, width)| width)
+        .sum::<usize>()
+        .max(1);
+    error.length = 0;
     error.message = format!(
-        "{message}\n\n{indicator}{begin}{}{finish}\n{}^",
+        "{message}\n\n{indicator}{begin}{}{finish}\n{}{}",
         &query[render_start..render_end],
-        " ".repeat(caret_offset)
+        " ".repeat(caret_offset),
+        "^".repeat(carets)
     );
     error
 }

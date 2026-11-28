@@ -1457,7 +1457,7 @@ impl StatisticsPropagator {
     /// as the bounds fit the new type.
     fn cast(&mut self, expr: &mut BoundExpr) -> Stats {
         let target = expr.return_type.clone();
-        let BoundExprKind::Cast { child, try_cast } = &mut expr.kind else {
+        let BoundExprKind::Cast { child, try_cast, .. } = &mut expr.kind else {
             unreachable!()
         };
         // `FunctionNullHandling::SPECIAL_HANDLING`: a TRY_CAST gives NULL of what doesn't convert

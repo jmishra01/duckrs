@@ -492,7 +492,9 @@ fn gather(
     }
     // a cast of a field is pushed with it, unless it is a TRY_CAST or inside TRY, or of a VARIANT to JSON,
     // which differs from the cast of the typed value
-    if let BoundExprKind::Cast { child, try_cast: false } = &expr.kind
+    if let BoundExprKind::Cast {
+        child, try_cast: false, ..
+    } = &expr.kind
         && !inside_try
         && let Some((binding, steps)) = extract_path(child)
         && let Some(column_type) = candidates.get(&binding)
@@ -683,7 +685,9 @@ fn rewrite(expr: &mut BoundExpr, pushed: &HashMap<ColumnBinding, Vec<(Path, usiz
         }
         return;
     }
-    if let BoundExprKind::Cast { child, try_cast: false } = &expr.kind
+    if let BoundExprKind::Cast {
+        child, try_cast: false, ..
+    } = &expr.kind
         && !inside_try
         && let Some((binding, steps)) = extract_path(child)
         && let Some(paths) = pushed.get(&binding)

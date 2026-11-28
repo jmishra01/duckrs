@@ -158,7 +158,12 @@ pub enum BoundExprKind {
         filter: Arc<crate::execution::join_filter::TopNFilter>,
     },
     /// `BoundCastExpression` to the expression's return type.
-    Cast { child: Box<BoundExpr>, try_cast: bool },
+    /// `location`: where the cast is in the query, which a cast that fails reports (`CastParameters::query_location`)
+    Cast {
+        child: Box<BoundExpr>,
+        try_cast: bool,
+        location: pintail_parser::ast::QueryLocation,
+    },
     /// `BoundComparisonExpression`: both sides have the same type.
     Comparison {
         op: ComparisonOp,
@@ -582,6 +587,7 @@ impl BoundExpr {
             BoundExprKind::Cast {
                 child: Box::new(self),
                 try_cast,
+                location: Default::default(),
             },
             target.clone(),
         );
@@ -655,7 +661,7 @@ impl fmt::Display for BoundExpr {
             BoundExprKind::JoinFilter { child, .. } | BoundExprKind::TopNFilter { child, .. } => {
                 write!(f, "optional: Dynamic Filter ({child})")
             }
-            BoundExprKind::Cast { child, try_cast } => {
+            BoundExprKind::Cast { child, try_cast, .. } => {
                 let name = if *try_cast { "TRY_CAST" } else { "CAST" };
                 write!(f, "{name}({child} AS {})", self.return_type)
             }
