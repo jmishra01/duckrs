@@ -276,9 +276,10 @@ fn type_parameter_type(expr: &Expr) -> String {
 fn null_type_parameter(type_name: &str, names: &[&str], children: &[Expr]) -> Result<()> {
     for (child, name) in children.iter().zip(names) {
         if matches!(&child.kind, ExprKind::Constant(literal) if literal.kind == LiteralKind::Null) {
-            return Err(binder_error(format!(
+            // at the parameter
+            return Err(child.location.apply(binder_error(format!(
                 "Type parameter \"{name}\" for type \"{type_name}\" cannot be NULL"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -407,7 +408,16 @@ impl Binder<'_> {
         std::mem::take(&mut *self.used_types.lock().expect("not poisoned"))
     }
 
+    /// `TypeExpression` binding: an error about the type, unless it says which part, is at the type.
     pub fn bind_type(&self, target: &CastType) -> Result<LogicalType> {
+        let bound = self.bind_type_located(target);
+        match (bound, target) {
+            (Err(error), CastType::Parsed(expr)) if error.position.is_none() => Err(expr.location.apply(error)),
+            (bound, _) => bound,
+        }
+    }
+
+    fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
         let (original, children): (&str, &[Expr]) =
             match target {
                 CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
@@ -571,7 +581,11 @@ impl Binder<'_> {
                     )));
                 }
                 if !(0..=width).contains(&scale) {
-                    return Err(binder_error("DECIMAL type scale cannot be greater than width"));
+                    // at the scale
+                    let error = binder_error("DECIMAL type scale cannot be greater than width");
+                    return Err(children
+                        .get(1)
+                        .map_or(error.clone(), |scale| scale.location.apply(error)));
                 }
                 Ok(LogicalType::decimal(width as u8, scale as u8))
             }
@@ -1191,6 +1205,16 @@ impl Binder<'_> {
         let result = self.bind_expression_located(expr);
         match result {
             Err(error) if error.position.is_none() && matches!(expr.kind, ExprKind::ColumnRef(_)) => {
+                Err(expr.location.apply(error))
+            }
+            // `BindFunction`: a call that no overload takes is at the call (`AddQueryLocation(function)`)
+            Err(error)
+                if error.position.is_none()
+                    && matches!(expr.kind, ExprKind::Function(_))
+                    && error
+                        .message
+                        .starts_with("No function matches the given name and argument types") =>
+            {
                 Err(expr.location.apply(error))
             }
             Ok(mut bound) => {

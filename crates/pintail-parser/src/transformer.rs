@@ -859,6 +859,8 @@ impl<'g> Transformer<'g> {
             }
             let right = self.expr(self.req(t, operand)?)?;
             expr = FunctionExpr::operator(op, vec![expr, right]).into();
+            // `TransformAdditiveExpression` and the like: the operator is where its tail (`+ x`) is
+            expr.location = self.location(t);
         }
         Ok(expr)
     }
@@ -2017,7 +2019,13 @@ impl<'g> Transformer<'g> {
         self.enter_expression(1)?;
         let result = self.nested_type_inner(node);
         self.expression_depth -= 1;
-        result
+        // a type is where its rule is, as an expression's
+        result.map(|mut ty| {
+            if ty.location.0.is_none() {
+                ty.location = self.location(node);
+            }
+            ty
+        })
     }
 
     fn nested_type_inner(&mut self, node: &ParseNode) -> Result<Expr> {
