@@ -591,8 +591,38 @@ impl Exporter<'_> {
                 Ok(Some(statement.to_string()))
             }
             Op::Delete { table, table_index, .. } => {
-                let child = self.export_child(plan, 0)?;
-                let node = self.query(child);
+                // `ExportDeleteNode`: the source is what the row ids come from, and the row id is its field of the
+                // binding the delete reads, named by its place among them (the binder's projection of the row id
+                // is C++'s reference to it)
+                let source = &plan.children[0];
+                let node = match (&source.kind, source.children.as_slice()) {
+                    (Op::Projection { expressions, .. }, [input])
+                        if let [
+                            BoundExpr {
+                                kind: BoundExprKind::ColumnRef { binding, depth: 0 },
+                                ..
+                            },
+                        ] = expressions.as_slice() =>
+                    {
+                        let child = self.export(input)?;
+                        match child.fields.iter().position(|field| field.binding == *binding) {
+                            Some(index) => {
+                                let mut select = self.wrap(child);
+                                let column = select.columns.swap_remove(index);
+                                select.columns = vec![column];
+                                finish(select, &[field_name(index)])
+                            }
+                            None => {
+                                let exported = self.export(source)?;
+                                self.query(exported)
+                            }
+                        }
+                    }
+                    _ => {
+                        let child = self.export_child(plan, 0)?;
+                        self.query(child)
+                    }
+                };
                 let condition = ExprKind::Subquery {
                     subquery: Box::new(SelectStatement { node }),
                     subquery_type: SubqueryType::Any,

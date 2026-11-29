@@ -3243,15 +3243,19 @@ impl CopyInfo {
         }
         let mut parsed: Vec<_> = self.parsed_options.iter().collect();
         parsed.sort_by_key(|(name, _)| name.to_lowercase());
+        // an option's name is an `Identifier`, which formats quoted (`SQLQuotedIdentifier`)
+        let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         for (name, expr) in parsed {
+            let name = quoted(name);
             match expr {
                 Some(e) => parts.push(format!("{name} {e}")),
-                None => parts.push(name.clone()),
+                None => parts.push(name),
             }
         }
         let mut options: Vec<_> = self.options.iter().collect();
         options.sort_by_key(|(name, _)| name.to_lowercase());
         for (name, values) in options {
+            let name = quoted(name);
             parts.push(match values.len() {
                 0 => format!("{name} "),
                 1 => format!("{name} {}", literal_to_sql(&values[0])),
