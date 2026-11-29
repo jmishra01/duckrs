@@ -1494,6 +1494,209 @@ fn char_width(c: char) -> usize {
     pintail_common::render_width::render_width(c.encode_utf8(&mut buffer))
 }
 
+/// `LogicalCopyToFile::ToSQL`: the COPY with the format of the function that writes it, the options that only that
+/// format reads as given, and the sink options again as binding resolved them (`BindCopyTo`'s parse of the options,
+/// `ResolveCopyToOptions`), in sorted order.
+fn resolved_copy_options(
+    copy: &pintail_parser::ast::CopyInfo,
+    kind: &pintail_core::planner::logical::LogicalOperatorKind,
+) -> pintail_parser::ast::CopyInfo {
+    use pintail_core::planner::logical::LogicalOperatorKind as K;
+    use pintail_parser::ast::{Expr, ExprKind, Literal, LiteralKind};
+    // the function that writes: the format given, or the one binding fell back to
+    let format = match kind {
+        _ if copy.format_given && !copy.format.is_empty() => copy.format.to_lowercase(),
+        K::CopyToParquet { .. } => "parquet".to_string(),
+        K::CopyToFile { options, .. } if options.json_names.is_some() => "json".to_string(),
+        _ => "csv".to_string(),
+    };
+    let extension = format.clone();
+    let truthy = |values: &[Literal]| match values.first() {
+        None => true,
+        Some(literal) => match literal.kind {
+            LiteralKind::Boolean | LiteralKind::String => literal.text.eq_ignore_ascii_case("true"),
+            LiteralKind::Integer | LiteralKind::Numeric => literal.text.trim_start_matches('0') != "",
+            _ => false,
+        },
+    };
+    let text = |values: &[Literal]| values.first().map(|literal| literal.text.clone()).unwrap_or_default();
+    // the names a list option names: columns, or strings
+    fn names(expr: &Expr) -> Vec<String> {
+        match &expr.kind {
+            ExprKind::Function(function) if matches!(function.name.name.as_str(), "row" | "list_value") => function
+                .args
+                .iter()
+                .flat_map(|argument| names(&argument.expr))
+                .collect(),
+            ExprKind::ColumnRef(parts) => parts.last().cloned().into_iter().collect(),
+            ExprKind::Constant(literal) => vec![literal.text.clone()],
+            _ => Vec::new(),
+        }
+    }
+    let mut format_options: Vec<(String, Vec<Literal>)> = Vec::new();
+    let mut format_parsed: Vec<(String, Option<Expr>)> = Vec::new();
+    let mut given: std::collections::HashMap<String, Vec<Literal>> = std::collections::HashMap::new();
+    let mut lists: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    const SINK: [&str; 23] = [
+        "use_tmp_file",
+        "overwrite_or_ignore",
+        "overwrite",
+        "append",
+        "filename_pattern",
+        "file_extension",
+        "per_thread_output",
+        "batch_size",
+        "row_group_size",
+        "batch_size_bytes",
+        "row_group_size_bytes",
+        "file_size_bytes",
+        "batches_per_file",
+        "row_groups_per_file",
+        "partition_by",
+        "order_by",
+        "return_files",
+        "preserve_order",
+        "return_stats",
+        "return_column_types",
+        "write_partition_columns",
+        "write_empty_file",
+        "hive_file_pattern",
+    ];
+    for (name, values) in &copy.options {
+        let name = name.to_lowercase();
+        if !SINK.contains(&name.as_str()) {
+            format_options.push((name, values.clone()));
+            continue;
+        }
+        if matches!(name.as_str(), "partition_by" | "order_by") {
+            lists.insert(name, values.iter().map(|literal| literal.text.clone()).collect());
+        } else {
+            given.insert(name, values.clone());
+        }
+    }
+    for (name, expr) in &copy.parsed_options {
+        let name = name.to_lowercase();
+        match expr {
+            Some(expr) if matches!(name.as_str(), "partition_by" | "order_by") => {
+                lists.insert(name, names(expr));
+            }
+            _ => format_parsed.push((name, expr.clone())),
+        }
+    }
+    let flag = |name: &str| given.get(name).is_some_and(|values| truthy(values));
+    let mut sink: Vec<(String, Vec<Literal>)> = Vec::new();
+    let mut set = |name: &str, value: Literal| sink.push((name.to_string(), vec![value]));
+    let partitioned = lists.get("partition_by").is_some_and(|names| !names.is_empty());
+    let ordered = lists.get("order_by").is_some_and(|names| !names.is_empty());
+    let rotates = ["file_size_bytes", "batches_per_file", "row_groups_per_file"]
+        .iter()
+        .any(|name| given.contains_key(*name));
+    // `ResolveUseTmpFile`, which these modes resolve to false
+    if !(flag("per_thread_output") || rotates || partitioned || ordered) {
+        let remote = copy.file_path.contains("://");
+        let use_tmp_file = match given.get("use_tmp_file") {
+            _ if remote => false,
+            Some(values) => truthy(values),
+            None => copy.file_path != "/dev/stdout" && std::path::Path::new(&copy.file_path).exists(),
+        };
+        set("use_tmp_file", Literal::boolean(use_tmp_file));
+    }
+    // the last of OVERWRITE_OR_IGNORE, OVERWRITE and APPEND that is true
+    let mut filename_pattern = given.get("filename_pattern").map(|values| text(values));
+    for name in ["overwrite_or_ignore", "overwrite", "append"] {
+        if flag(name) {
+            if name == "append" && filename_pattern.is_none() {
+                filename_pattern = Some("{uuid}".to_string());
+            }
+            set(name, Literal::boolean(true));
+        }
+    }
+    if let Some(pattern) = filename_pattern.filter(|pattern| pattern != "data_{i}") {
+        set("filename_pattern", Literal::string(pattern));
+    }
+    if let Some(values) = given.get("file_extension")
+        && text(values) != extension
+    {
+        set("file_extension", Literal::string(text(values)));
+    }
+    if flag("per_thread_output") {
+        set("per_thread_output", Literal::boolean(true));
+    }
+    for (names_given, name) in [
+        (&["row_group_size", "batch_size"][..], "row_group_size"),
+        (
+            &["row_group_size_bytes", "batch_size_bytes"][..],
+            "row_group_size_bytes",
+        ),
+        (&["row_groups_per_file", "batches_per_file"][..], "row_groups_per_file"),
+        (&["file_size_bytes"][..], "file_size_bytes"),
+    ] {
+        if let Some(values) = names_given.iter().find_map(|n| given.get(*n)) {
+            set(name, values[0].clone());
+        }
+    }
+    if partitioned {
+        let columns = lists["partition_by"]
+            .iter()
+            .map(|name| Literal::string(name.clone()))
+            .collect();
+        sink.push(("partition_by".into(), columns));
+        if flag("write_partition_columns") {
+            sink.push(("write_partition_columns".into(), vec![Literal::boolean(true)]));
+        }
+        if given.get("hive_file_pattern").is_some_and(|values| !truthy(values)) {
+            sink.push(("hive_file_pattern".into(), vec![Literal::boolean(false)]));
+        }
+    }
+    if given.get("write_empty_file").is_some_and(|values| !truthy(values)) {
+        sink.push(("write_empty_file".into(), vec![Literal::boolean(false)]));
+    }
+    if ordered {
+        // `ParseOrderByColumns`: a column, ASC unless DESC, NULLS LAST unless NULLS FIRST
+        let entries = lists["order_by"]
+            .iter()
+            .map(|entry| {
+                let words: Vec<String> = entry.split_whitespace().map(str::to_uppercase).collect();
+                let column = entry.split_whitespace().next().unwrap_or_default();
+                let order = if words.iter().any(|w| w == "DESC") {
+                    "DESC"
+                } else {
+                    "ASC"
+                };
+                let nulls = if words.windows(2).any(|w| w[0] == "NULLS" && w[1] == "FIRST") {
+                    "NULLS FIRST"
+                } else {
+                    "NULLS LAST"
+                };
+                Literal::string(format!(
+                    "{} {order} {nulls}",
+                    pintail_parser::ast::sql_identifier(column)
+                ))
+            })
+            .collect();
+        sink.push(("order_by".into(), entries));
+    }
+    if let Some(values) = given.get("preserve_order") {
+        sink.push(("preserve_order".into(), vec![Literal::boolean(truthy(values))]));
+    }
+    // `GetCopyFunctionBaseReturnType`: RETURN_STATS over RETURN_FILES
+    if flag("return_stats") {
+        sink.push(("return_stats".into(), vec![Literal::boolean(true)]));
+    } else if flag("return_files") {
+        sink.push(("return_files".into(), vec![Literal::boolean(true)]));
+    }
+    if flag("return_column_types") {
+        sink.push(("return_column_types".into(), vec![Literal::boolean(true)]));
+    }
+    let mut resolved = copy.clone();
+    resolved.format = format;
+    resolved.format_given = true;
+    format_options.extend(sink);
+    resolved.options = format_options;
+    resolved.parsed_options = format_parsed;
+    resolved
+}
+
 /// `StringUtil::ExceptionToJSONMap`: the error as a JSON object, with its position.
 fn error_as_json(error: &Error) -> Error {
     if error.message.starts_with('{') {
@@ -5021,7 +5224,7 @@ impl ClientContext {
         )?;
         let sql = match statement {
             Statement::Copy(copy) => {
-                let mut copy = copy.clone();
+                let mut copy = resolved_copy_options(copy, &plan.kind);
                 copy.select = Some(Box::new(query));
                 copy.table = Default::default();
                 copy.select_list.clear();
