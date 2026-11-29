@@ -1777,20 +1777,34 @@ pub fn decode_dict_fsst_onto(segment: &[u8], count: usize, entries: &mut StringR
     }
 }
 
-/// The strings of rows `rows` of a DICT_FSST segment of `count` rows, onto `out`, each entry decoded for each row
-/// that has it; per row, whether it has entry 0, which a NULL has.
-pub fn decode_dict_fsst_rows(segment: &[u8], count: usize, rows: &[u32], out: &mut StringRows) -> Result<Vec<bool>> {
+/// The strings of rows `rows` (ascending) of a DICT_FSST segment of `count` rows, onto a dictionary: each entry the
+/// rows use goes into `entries` once, the first time a row has it, and each row's place in `entries` goes into
+/// `selection`. Entry 0 of the segment, which a NULL has, is `entries`' 0. A column of few strings so decodes each
+/// of them once, rather than once for each row.
+pub fn decode_dict_fsst_rows_onto(
+    segment: &[u8],
+    count: usize,
+    rows: &[u32],
+    entries: &mut StringRows,
+    selection: &mut Vec<u32>,
+) -> Result<()> {
     let parsed = parse_dict_fsst(segment, count)?;
-    let mut empty = Vec::with_capacity(rows.len());
+    // by entry of the segment, where it is in `entries`; `u32::MAX` for one not decoded yet
+    let mut position = vec![u32::MAX; parsed.ends.len()];
+    position[0] = 0;
+    selection.reserve(rows.len());
     for &row in rows {
         if row as usize >= count {
             return Err(corrupt("a row past the rows of a column"));
         }
-        let index = parsed.index_of(row as usize)?;
-        empty.push(index == 0);
-        parsed.entry(index as usize, out)?;
+        let index = parsed.index_of(row as usize)? as usize;
+        if position[index] == u32::MAX {
+            position[index] = entries.len() as u32;
+            parsed.entry(index, entries)?;
+        }
+        selection.push(position[index]);
     }
-    Ok(empty)
+    Ok(())
 }
 
 #[cfg(test)]
