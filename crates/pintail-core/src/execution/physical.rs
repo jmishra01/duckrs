@@ -302,6 +302,9 @@ pub struct PhysicalTableScan {
         reason = "computed once: the filter and the extracts it reads"
     )]
     pub vector_prune: std::sync::OnceLock<Option<(BoundExpr, Vec<(usize, crate::planner::logical::PushedExtract)>)>>,
+    /// per position `vector_prune` reads, the zones of the vectors of its column, fetched once: the table does not
+    /// change while the scan reads it, so each vector's check need not ask the table again
+    pub vector_zones: std::sync::OnceLock<Vec<std::sync::OnceLock<Arc<Vec<crate::catalog::ColumnZone>>>>>,
 }
 
 impl PhysicalTableScan {
@@ -340,9 +343,15 @@ impl PhysicalTableScan {
         else {
             return false;
         };
+        let cache = self.vector_zones.get_or_init(|| {
+            (0..self.column_ids.len() + fields.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
         let zone = |index: usize| -> Option<crate::catalog::ColumnZone> {
             if let Some((column, extract)) = index.checked_sub(self.column_ids.len()).and_then(|at| fields.get(at)) {
-                let zones = super::zone_map::vector_zones_of(&self.table, *column, Some(extract));
+                let zones =
+                    cache[index].get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
                 return zones.get(vector).filter(|zone| !zone.unknown).cloned();
             }
             match *self.column_ids.get(index)? {
@@ -356,7 +365,8 @@ impl PhysicalTableScan {
                 COLUMN_IDENTIFIER_ROW_NUMBER => None,
                 column => {
                     let extract = self.extracts.get(index).and_then(|e| e.as_deref());
-                    let zones = super::zone_map::vector_zones_of(&self.table, column, extract);
+                    let zones =
+                        cache[index].get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
                     zones.get(vector).filter(|zone| !zone.unknown).cloned()
                 }
             }

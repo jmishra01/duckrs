@@ -1159,8 +1159,11 @@ impl DiskTable {
         }
         let group_rows = self.table.row_groups[group].tuple_count as usize;
         check_rows(&stored, group_rows)?;
-        let mut strings = StringRows::with_capacity(rows.len());
-        let mut null = Vec::with_capacity(rows.len());
+        // a dictionary of the strings the rows have, each decoded once, as `scan_dictionary_column` makes of a group;
+        // entry 0 is the NULL
+        let mut entries = StringRows::default();
+        entries.push_empty(1);
+        let mut selection: Vec<u32> = Vec::with_capacity(rows.len());
         let (mut start, mut at) = (0usize, 0usize);
         let mut local = Vec::new();
         for pointer in &stored.pointers {
@@ -1172,12 +1175,7 @@ impl DiskTable {
             }
             if !local.is_empty() {
                 let handle = segment(&self.buffer, pointer)?;
-                null.extend(decode_dict_fsst_rows(
-                    &handle[pointer.offset..],
-                    count,
-                    &local,
-                    &mut strings,
-                )?);
+                decode_dict_fsst_rows_onto(&handle[pointer.offset..], count, &local, &mut entries, &mut selection)?;
             }
             start += count;
         }
@@ -1191,17 +1189,18 @@ impl DiskTable {
         if validity.pointers.iter().any(|p| p.statistics.has_null) {
             let valid = scan_validity_column(&self.buffer, validity, group_rows)?;
             for (position, &row) in rows.iter().enumerate() {
-                null[position] |= !valid[row as usize];
+                if !valid[row as usize] {
+                    selection[position] = 0;
+                }
             }
         }
-        let mut vector = Vector::new(ty.clone(), rows.len().max(1));
-        vector.set_strs(strings.iter());
-        for (position, &null) in null.iter().enumerate() {
-            if null {
-                vector.set_null(position, true);
-            }
-        }
-        Ok(Some(vector))
+        let mut dictionary = Vector::new(ty.clone(), entries.len());
+        // the decoded strings stay where they were decoded
+        let (bytes, ends) = entries.into_parts();
+        dictionary.set_strs_owned(bytes, &ends);
+        dictionary.set_null(0, true);
+        dictionary.slice(&SelectionVector::from_vec(selection), rows.len());
+        Ok(Some(dictionary))
     }
 
     fn fetch_fixed_rows(&self, group: usize, column: usize, rows: &[u32]) -> Result<Option<Vector>> {

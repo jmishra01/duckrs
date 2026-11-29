@@ -555,6 +555,19 @@ pub(crate) fn compare_values(op: ComparisonOp, a: &Value, b: &Value) -> Option<b
     if a.logical_type() != b.logical_type() {
         return None;
     }
+    // values of a type ordered as the integers it stores: compared as they are, rather than through an
+    // expression to fold, which zone maps ask for each vector they check
+    if let Some(ordering) = numeric_order(a, b) {
+        use std::cmp::Ordering::*;
+        return Some(match op {
+            ComparisonOp::Equal | ComparisonOp::NotDistinctFrom => ordering == Equal,
+            ComparisonOp::NotEqual | ComparisonOp::DistinctFrom => ordering != Equal,
+            ComparisonOp::LessThan => ordering == Less,
+            ComparisonOp::LessThanOrEqual => ordering != Greater,
+            ComparisonOp::GreaterThan => ordering == Greater,
+            ComparisonOp::GreaterThanOrEqual => ordering != Less,
+        });
+    }
     let comparison = BoundExpr::new(
         BoundExprKind::Comparison {
             op,
@@ -564,6 +577,51 @@ pub(crate) fn compare_values(op: ComparisonOp, a: &Value, b: &Value) -> Option<b
         LogicalType::BOOLEAN,
     );
     fold_boolean(&comparison).flatten()
+}
+
+/// How `a` and `b`, of the same type, compare, for the types whose order is that of the integers they hold, when
+/// neither is NULL: integers, dates, times and timestamps (not TIMETZ, ordered by its instant), and DECIMALs of
+/// one scale. `None` for any other.
+fn numeric_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use LogicalTypeId::*;
+    if !matches!(
+        a.logical_type().id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+    ) {
+        return None;
+    }
+    match (a.data(), b.data()) {
+        (ValueData::Int8(x), ValueData::Int8(y)) => Some(x.cmp(y)),
+        (ValueData::Int16(x), ValueData::Int16(y)) => Some(x.cmp(y)),
+        (ValueData::Int32(x), ValueData::Int32(y)) => Some(x.cmp(y)),
+        (ValueData::Int64(x), ValueData::Int64(y)) => Some(x.cmp(y)),
+        (ValueData::Int128(x), ValueData::Int128(y)) => Some(x.cmp(y)),
+        (ValueData::UInt8(x), ValueData::UInt8(y)) => Some(x.cmp(y)),
+        (ValueData::UInt16(x), ValueData::UInt16(y)) => Some(x.cmp(y)),
+        (ValueData::UInt32(x), ValueData::UInt32(y)) => Some(x.cmp(y)),
+        (ValueData::UInt64(x), ValueData::UInt64(y)) => Some(x.cmp(y)),
+        (ValueData::UInt128(x), ValueData::UInt128(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
 }
 
 pub(super) fn flip(op: ComparisonOp) -> ComparisonOp {
