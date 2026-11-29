@@ -369,12 +369,14 @@ pub enum LogicalOperatorKind {
         returning: bool,
         on_conflict: Option<Box<OnConflict>>,
     },
-    /// `LogicalDelete`: removes the rows whose ids the child's only column holds. Returns their
-    /// count, or with `returning` the rows.
+    /// `LogicalDelete`: removes the rows whose ids `row_id` reads from the child. Returns their count, or with
+    /// `returning` the rows.
     Delete {
         table: Arc<TableCatalogEntry>,
         table_index: usize,
         returning: bool,
+        /// `LogicalDelete::expressions`: the reference to the row id among the child's columns
+        row_id: Box<BoundExpr>,
     },
     /// `LogicalUpdate`: the child's columns are the new values of `columns`, and then the row id.
     Update {
@@ -861,6 +863,7 @@ impl LogicalOperator {
                 table,
                 table_index,
                 returning,
+                ..
             } => numbered(*table_index, if *returning { table.columns.len() + 1 } else { 1 }),
             LogicalOperatorKind::Insert {
                 table,
@@ -952,6 +955,7 @@ impl LogicalOperator {
                     .chain(scan.optional_filters.iter_mut())
                     .collect()
             }
+            LogicalOperatorKind::Delete { row_id, .. } => vec![&mut **row_id],
             LogicalOperatorKind::MergeInto {
                 actions,
                 row_id,

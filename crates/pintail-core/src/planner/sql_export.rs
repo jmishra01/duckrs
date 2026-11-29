@@ -535,12 +535,14 @@ impl Exporter<'_> {
         self.dml(plan, None)
     }
 
-    /// The RETURNING list: the columns of the table by name, and `merge_action`.
+    /// The RETURNING list: the columns of the table by name, and the column the operator adds after them (`rowid`
+    /// of a DELETE, `merge_action` of a MERGE).
     fn returning(
         &mut self,
         table: &TableCatalogEntry,
         table_index: usize,
         returning: Option<(&[BoundExpr], Option<&[String]>)>,
+        extra: Option<(&str, LogicalType)>,
     ) -> Res<Vec<Expr>> {
         let Some((expressions, names)) = returning else {
             return Ok(Vec::new());
@@ -555,13 +557,12 @@ impl Exporter<'_> {
                 ),
             );
         }
-        scope.columns.insert(
-            ColumnBinding::new(table_index, table.columns.len()),
-            (
-                Column::plain(Expr::column(vec!["merge_action".into()])),
-                LogicalType::VARCHAR,
-            ),
-        );
+        if let Some((name, ty)) = extra {
+            scope.columns.insert(
+                ColumnBinding::new(table_index, table.columns.len()),
+                (Column::plain(Expr::column(vec![name.into()])), ty),
+            );
+        }
         let mut list = Vec::new();
         for (i, e) in expressions.iter().enumerate() {
             let mut expr = self.expr(&scope, e)?;
@@ -629,7 +630,7 @@ impl Exporter<'_> {
                     Some(conflict) => Some(self.on_conflict(table, conflict)?),
                     None => None,
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, None)?;
                 let statement = ast::InsertStatement {
                     cte_map: self.take_ctes(),
                     table: self.table_name(table),
@@ -642,46 +643,32 @@ impl Exporter<'_> {
                 };
                 Ok(Some(statement.to_string()))
             }
-            Op::Delete { table, table_index, .. } => {
-                // `ExportDeleteNode`: the source is what the row ids come from, and the row id is its field of the
-                // binding the delete reads, named by its place among them (the binder's projection of the row id
-                // is C++'s reference to it)
-                let source = &plan.children[0];
-                let node = match (&source.kind, source.children.as_slice()) {
-                    (Op::Projection { expressions, .. }, [input])
-                        if let [
-                            BoundExpr {
-                                kind: BoundExprKind::ColumnRef { binding, depth: 0 },
-                                ..
-                            },
-                        ] = expressions.as_slice() =>
-                    {
-                        let child = self.export(input)?;
-                        match child.fields.iter().position(|field| field.binding == *binding) {
-                            Some(index) => {
-                                let mut select = self.wrap(child);
-                                let column = select.columns.swap_remove(index);
-                                select.columns = vec![column];
-                                finish(select, &[field_name(index)])
-                            }
-                            None => {
-                                let exported = self.export(source)?;
-                                self.query(exported)
-                            }
-                        }
-                    }
-                    _ => {
-                        let child = self.export_child(plan, 0)?;
-                        self.query(child)
-                    }
+            Op::Delete {
+                table,
+                table_index,
+                row_id,
+                ..
+            } => {
+                // `ExportDeleteNode`: the row id is the source's field of the binding the delete reads, named by its
+                // place among the source's fields
+                let BoundExprKind::ColumnRef { binding, depth: 0 } = &row_id.kind else {
+                    return Err("The deleted row-id column was not found in the plan".into());
                 };
+                let child = self.export_child(plan, 0)?;
+                let Some(index) = child.fields.iter().position(|field| field.binding == *binding) else {
+                    return Err("The deleted row-id column was not found in the exported source".into());
+                };
+                let mut select = self.wrap(child);
+                let column = select.columns.swap_remove(index);
+                select.columns = vec![column];
+                let node = finish(select, &[field_name(index)]);
                 let condition = ExprKind::Subquery {
                     subquery: Box::new(SelectStatement { node }),
                     subquery_type: SubqueryType::Any,
                     child: Some(Box::new(Expr::column(vec!["rowid".into()]))),
                     comparison: ComparisonOp::Equal,
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, Some(("rowid", LogicalType::BIGINT)))?;
                 let statement = ast::DeleteStatement {
                     cte_map: self.take_ctes(),
                     table: self.target(table),
@@ -715,7 +702,7 @@ impl Exporter<'_> {
                         Expr::column(vec![alias.clone(), field_name(count - 1)]),
                     ))),
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, None)?;
                 let statement = ast::UpdateStatement {
                     cte_map: self.take_ctes(),
                     table: self.target(table),
@@ -792,7 +779,12 @@ impl Exporter<'_> {
                         sql_actions.push((*condition, sql));
                     }
                 }
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(
+                    table,
+                    *table_index,
+                    returning,
+                    Some(("merge_action", LogicalType::VARCHAR)),
+                )?;
                 let statement = ast::MergeStatement {
                     cte_map: self.take_ctes(),
                     target: Box::new(self.target(table)),

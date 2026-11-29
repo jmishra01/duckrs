@@ -576,9 +576,12 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 .collect();
             drop_computed(Box::new(PhysicalDistinct::new(&keys, &orders, child)), columns)
         }
-        LogicalOperatorKind::Delete { table, returning, .. } => {
-            Box::new(PhysicalDelete::new(types, children, table, returning))
-        }
+        LogicalOperatorKind::Delete {
+            table,
+            returning,
+            row_id,
+            ..
+        } => Box::new(PhysicalDelete::new(types, children, table, returning, *row_id)),
         LogicalOperatorKind::Update {
             table,
             columns,

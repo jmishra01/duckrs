@@ -99,6 +99,7 @@ fn flatten_operator(op: &mut LogicalOperator, next_table_index: &mut usize) {
             | K::MarkJoin { .. }
             | K::AsOfJoin { .. }
             | K::LateralJoin { .. }
+            | K::Delete { .. }
     );
     for child in &mut op.children {
         let bindings = child.column_bindings();

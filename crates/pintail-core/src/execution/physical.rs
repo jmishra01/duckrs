@@ -5004,6 +5004,8 @@ pub struct PhysicalDelete {
     pub children: Vec<Box<dyn PhysicalOperator>>,
     table: Arc<TableCatalogEntry>,
     returning: bool,
+    /// what reads the row ids from the child's chunk
+    row_id: BoundExpr,
     row_ids: Mutex<HashSet<i64>>,
     output: Mutex<ColumnDataCollection>,
 }
@@ -5014,6 +5016,7 @@ impl PhysicalDelete {
         children: Vec<Box<dyn PhysicalOperator>>,
         table: Arc<TableCatalogEntry>,
         returning: bool,
+        row_id: BoundExpr,
     ) -> Self {
         let output = Mutex::new(ColumnDataCollection::new(types.clone()));
         Self {
@@ -5021,6 +5024,7 @@ impl PhysicalDelete {
             children,
             table,
             returning,
+            row_id,
             row_ids: Mutex::default(),
             output,
         }
@@ -5041,10 +5045,13 @@ impl PhysicalOperator for PhysicalDelete {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        let row_ids = crate::execution::expression_executor::execute(&self.row_id, chunk)?;
+        let row_ids = row_ids.to_unified(chunk.len());
+        let data = row_ids.data::<i64>();
         let mut ids = self.row_ids.lock();
         for row in 0..chunk.len() {
-            if let Some(id) = chunk.column(0).get_value(row).as_i128() {
-                ids.insert(id as i64);
+            if row_ids.is_valid(row) {
+                ids.insert(data[row_ids.sel.get(row)]);
             }
         }
         Ok(())

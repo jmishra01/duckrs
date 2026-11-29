@@ -1547,11 +1547,13 @@ impl PlanWriter {
                 table,
                 table_index: index,
                 returning,
+                row_id,
             } => {
                 self.table_info(s, table);
                 table_index(s, 201, *index);
                 s.write_property_with_default(202, "return_chunk", returning);
-                s.write_property_with_default(203, "expressions", &Vec::<u64>::new());
+                // `LogicalDelete::expressions`: the row id it deletes by
+                self.exprs_property(s, 203, "expressions", std::slice::from_ref(&**row_id));
                 s.write_property_with_default(204, "return_columns", &Vec::<u64>::new());
             }
             K::Update {
