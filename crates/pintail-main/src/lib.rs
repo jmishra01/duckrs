@@ -1515,7 +1515,7 @@ fn resolved_copy_options(
         None => true,
         Some(literal) => match literal.kind {
             LiteralKind::Boolean | LiteralKind::String => literal.text.eq_ignore_ascii_case("true"),
-            LiteralKind::Integer | LiteralKind::Numeric => literal.text.trim_start_matches('0') != "",
+            LiteralKind::Integer | LiteralKind::Numeric => !literal.text.trim_start_matches('0').is_empty(),
             _ => false,
         },
     };

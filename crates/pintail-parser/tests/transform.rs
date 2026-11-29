@@ -535,7 +535,7 @@ fn renders_utility_statements_like_duckdb() {
     let cases = [
         (
             "COPY t TO 'out.csv' (HEADER, DELIMITER ',')",
-            "COPY t TO  'out.csv' (header, delimiter ',' );",
+            "COPY t TO  'out.csv' (\"header\", \"delimiter\" ',' );",
         ),
         (
             "COPY t FROM 'in.parquet' (FORMAT parquet)",
@@ -543,15 +543,15 @@ fn renders_utility_statements_like_duckdb() {
         ),
         (
             "COPY (SELECT 1) TO 'x.csv' WITH (FORMAT 'csv', PARTITION_BY (a, b), COMPRESSION zstd)",
-            "COPY (SELECT 1) TO  'x.csv' ( FORMAT 'csv', partition_by \"row\"(a, b), compression 'zstd' );",
+            "COPY (SELECT 1) TO  'x.csv' ( FORMAT 'csv', \"partition_by\" \"row\"(a, b), \"compression\" 'zstd' );",
         ),
         (
             "COPY t (a, b) FROM stdin CSV HEADER DELIMITER '|' NULL 'NA'",
-            "COPY t (a, b ) FROM '/dev/stdin' ( FORMAT 'csv', header true, null 'NA', delimiter '|' );",
+            "COPY t (a, b ) FROM '/dev/stdin' ( FORMAT 'csv', \"header\" true, \"null\" 'NA', \"delimiter\" '|' );",
         ),
         (
             "COPY t TO 'o.csv' (ORDER BY (a DESC, b))",
-            "COPY t TO  'o.csv' (order_by \"row\"('a DESC', 'b') );",
+            "COPY t TO  'o.csv' (\"order_by\" \"row\"('a DESC', 'b') );",
         ),
         ("COPY t TO $1", "COPY t TO ($1);"),
         ("COPY FROM DATABASE a TO b", "PRAGMA copy_database('a', 'b');"),
@@ -561,7 +561,7 @@ fn renders_utility_statements_like_duckdb() {
         ),
         (
             "EXPORT DATABASE 'dir' (FORMAT parquet, COMPRESSION 'zstd')",
-            "EXPORT DATABASE 'dir' ( FORMAT 'parquet', compression 'zstd' );",
+            "EXPORT DATABASE 'dir' ( FORMAT 'parquet', \"compression\" 'zstd' );",
         ),
         ("IMPORT DATABASE 'dir'", "PRAGMA import_database('dir');"),
         (
