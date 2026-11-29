@@ -316,23 +316,75 @@ fn constant_key(bound: &BoundExpr, exported: &Expr) -> bool {
 }
 
 /// The arguments of an aggregate as it was called: a holistic one with several keeps them packed in
-/// one STRUCT of fields `a0`, `a1`, ... (`bind_aggregate`), which SQL spells as the arguments again.
-fn holistic_arguments(a: &BoundAggregate) -> &[BoundExpr] {
-    if let (crate::function::aggregates::AggregateKind::Holistic(_), [packed]) =
-        (&a.function.kind, a.children.as_slice())
-        && let BoundExprKind::Function { function, children, .. } = &packed.kind
-        && function.name == "struct_pack"
-        && children.len() > 1
-        && packed
-            .return_type
-            .struct_children()
-            .iter()
-            .enumerate()
-            .all(|(i, (name, _))| *name == format!("a{i}"))
+/// one STRUCT of fields `a0`, `a1`, ... (`bind_aggregate`), cast to the struct of their types, which SQL spells as
+/// the arguments again. The fraction of a quantile is the DOUBLE (or DOUBLE[]) its overloads take, which is C++'s
+/// bound child; the exact value its rank arithmetic uses stays in the bind data (the packed struct).
+fn holistic_arguments(a: &BoundAggregate) -> Vec<BoundExpr> {
+    let unpacked = |packed: &BoundExpr| -> Option<Vec<BoundExpr>> {
+        // folded to one STRUCT constant: its fields are the constant arguments
+        if let BoundExprKind::Constant(value) = &packed.kind
+            && let pintail_common::value::ValueData::Struct(values) = value.data()
+        {
+            let fields = packed.return_type.struct_children();
+            let named = fields.iter().enumerate().all(|(i, (name, _))| *name == format!("a{i}"));
+            if !named || fields.len() != values.len() || values.len() <= 1 {
+                return None;
+            }
+            return Some(values.iter().map(|value| BoundExpr::constant(value.clone())).collect());
+        }
+        let (inner, target) = match &packed.kind {
+            BoundExprKind::Cast { child, .. } => (&**child, &packed.return_type),
+            _ => (packed, &packed.return_type),
+        };
+        let BoundExprKind::Function { function, children, .. } = &inner.kind else {
+            return None;
+        };
+        let fields = target.struct_children();
+        let named = fields.iter().enumerate().all(|(i, (name, _))| *name == format!("a{i}"));
+        if function.name != "struct_pack" || children.len() <= 1 || !named || fields.len() != children.len() {
+            return None;
+        }
+        Some(
+            children
+                .iter()
+                .zip(fields)
+                .map(|(child, (_, ty))| {
+                    if child.return_type == *ty {
+                        child.clone()
+                    } else {
+                        child.clone().cast_to(ty, false)
+                    }
+                })
+                .collect(),
+        )
+    };
+    let (crate::function::aggregates::AggregateKind::Holistic(_), [packed]) = (&a.function.kind, a.children.as_slice())
+    else {
+        return a.children.clone();
+    };
+    let Some(mut arguments) = unpacked(packed) else {
+        return a.children.clone();
+    };
+    if matches!(a.function.name.as_str(), "quantile_disc" | "quantile_cont" | "quantile")
+        && let [_, fraction] = arguments.as_mut_slice()
     {
-        return children;
+        let target = if matches!(fraction.return_type.id(), LogicalTypeId::List | LogicalTypeId::Array) {
+            LogicalType::list(LogicalType::DOUBLE)
+        } else {
+            LogicalType::DOUBLE
+        };
+        if fraction.return_type != target {
+            // a constant fraction is folded, as the bound child of C++ is
+            *fraction = match &fraction.kind {
+                BoundExprKind::Constant(value) => match crate::function::cast::cast_value(value, &target) {
+                    Ok(cast) => BoundExpr::constant(cast),
+                    Err(_) => fraction.clone().cast_to(&target, false),
+                },
+                _ => fraction.clone().cast_to(&target, false),
+            };
+        }
     }
-    &a.children
+    arguments
 }
 
 fn order_node(modifiers: OrderModifiers, expr: Expr) -> OrderByNode {
@@ -2085,7 +2137,7 @@ impl Exporter<'_> {
 
     fn aggregate_call(&mut self, scope: &Scope, a: &BoundAggregate) -> Res<Expr> {
         let mut args = Vec::new();
-        for c in holistic_arguments(a) {
+        for c in &holistic_arguments(a) {
             args.push(self.expr(scope, c)?);
         }
         let mut function = FunctionExpr::new(a.function.name.clone(), args);
