@@ -467,6 +467,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] the filter statistics pass runs only for filters across tables, not for the conditions of inner joins
     (`HasMultiBindingFilter`); a filter across both sides with an IN the rewriter makes a join stays above the
     join (`join_condition_verification_stats`, `statistics_filter_context`)
+  - [x] a rewritable IN (6 or more foldable values) never goes into a scan, also not as an expression filter such
+    as `substring(c_phone, 1, 2) IN (...)` (`pushdown_get.cpp:186`): the rewriter makes it a MARK join, so Q22 is
+    planned as in C++ again
   - [x] recursive CTEs: a read of the CTE is reordered only right under an equality join
     (`RecursiveCTERefCanReorder`; `test_recursive_join_order_guard`); a join that reads the CTE on one side
     probes with it, so the other side's hash table can be kept (`GetRecursiveProbeSidePreference`;
