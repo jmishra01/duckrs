@@ -63,11 +63,12 @@ jobs:
         # results, and four at once ran the machine out of memory, which took the runner down with them
         # ("received a shutdown signal"). Two at a time, in a cgroup of 12 GiB: if the run reaches that,
         # the kernel kills the largest test process in it (a file that fails on its own), not the
-        # runner. (A `ulimit -v` cap did not work: the threads of the concurrency tests reserve address
+        # runner; OOMPolicy=continue keeps the rest of the run going (systemd stops it all by default).
+        # (A `ulimit -v` cap did not work: the threads of the concurrency tests reserve address
         # space they never use, and those files crashed.) Memory and disk are logged every minute.
         run: |
           ( while sleep 60; do echo "[monitor] $(free -m | awk '/^Mem:/ {print "mem used " $3 " MiB of " $2 ", available " $7}'); $(df -h . | awk 'NR==2 {print "disk used " $3 " of " $2}')"; done ) &
-          sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 \
+          sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
             "$PWD/target/release/sqllogictest" -j 2 --duckdb-root duckdb --allow-failures --isolate --timeout 60 \
             --known-passing tools/sqllogictest/known_passing.txt \
