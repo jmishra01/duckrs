@@ -323,6 +323,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 extracts,
                 rows_read: std::sync::atomic::AtomicU64::new(0),
                 vector_prune: std::sync::OnceLock::new(),
+                vector_zones: std::sync::OnceLock::new(),
             })
         }
         LogicalOperatorKind::CsvScan { scan, .. } => Box::new(PhysicalCsvScan { types, scan }),
