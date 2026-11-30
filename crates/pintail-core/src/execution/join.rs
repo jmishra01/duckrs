@@ -554,6 +554,9 @@ pub struct JoinBuild {
     /// per partition, the keys of the build rows and their rows, in the order they came in;
     /// rows with a NULL key that is not null-safe are not in there
     keys: Vec<Vec<(JoinKey, u32)>>,
+    /// per partition, keys that threads handed over after `keys`, with their rows among the thread's and where
+    /// those rows start: put after `keys` when the partitions are built, on threads ([`Self::settle_keys`])
+    segments: Vec<Vec<KeySegment>>,
     /// whether a key that is not null-safe was NULL
     has_null_key: bool,
     /// whether the keys are in the partitions of their hash: threads put them there, and so does
@@ -580,12 +583,22 @@ impl JoinBuild {
                 .collect(),
             count: 0,
             keys: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            segments: (0..PARTITIONS).map(|_| Vec::new()).collect(),
             has_null_key: false,
             partitioned: false,
             spilled: vec![false; PARTITIONS],
             spilled_rows: 0,
             reserved: 0,
             pending: types.iter().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    /// The keys threads handed over, in `keys` after those there, in the order they came in.
+    fn settle_keys(&mut self) {
+        for (keys, segments) in self.keys.iter_mut().zip(&mut self.segments) {
+            for segment in segments.drain(..) {
+                segment.append_to(keys);
+            }
         }
     }
 
@@ -822,8 +835,89 @@ impl FinishedBuild {
     }
 }
 
-/// What a thread sinks into the build side: its chunks and their keys.
-type LocalBuild = Vec<(DataChunk, Vec<BuildKey>)>;
+/// The keys of a partition: those in the build, and those threads handed over after them.
+type PartitionKeys = (Vec<(JoinKey, u32)>, Vec<KeySegment>);
+
+/// The keys of a partition that one thread handed over, by their row among its rows, which start at `first`.
+#[derive(Debug)]
+struct KeySegment {
+    keys: Vec<(JoinKey, u32)>,
+    first: u32,
+}
+
+impl KeySegment {
+    fn append_to(self, keys: &mut Vec<(JoinKey, u32)>) {
+        let first = self.first;
+        keys.extend(self.keys.into_iter().map(|(key, row)| (key, row + first)));
+    }
+}
+
+/// What a thread sinks into the build side: its chunks, and the keys of their rows already in the partitions of
+/// their hash, each with its row among the chunks, so that handing them over to the build only adds where the rows
+/// start.
+struct LocalBuild {
+    chunks: Vec<DataChunk>,
+    rows: usize,
+    /// for a join that can spill, what its rows take of the memory limit, counted here rather than while the
+    /// build is held
+    bytes: usize,
+    keys: Vec<Vec<(JoinKey, u32)>>,
+    has_null_key: bool,
+}
+
+impl LocalBuild {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            rows: 0,
+            bytes: 0,
+            keys: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            has_null_key: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &DataChunk, keys: Vec<BuildKey>, counted: bool) {
+        if counted {
+            self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
+        }
+        let first = self.rows;
+        for (row, key) in keys.into_iter().enumerate() {
+            match key {
+                Some((partition, key)) => self.keys[partition].push((key, (first + row) as u32)),
+                None => self.has_null_key = true,
+            }
+        }
+        self.rows += chunk.len();
+        self.chunks.push(chunk.clone());
+    }
+
+    /// The chunks with the keys of their rows, as [`PhysicalHashJoin::append`] takes them; a row with a NULL key
+    /// that is not null-safe has none, and a join without equality conditions has no keys.
+    fn into_chunks(self, keyed: bool) -> Vec<(DataChunk, Vec<BuildKey>)> {
+        let mut by_row: Vec<BuildKey> = if keyed {
+            (0..self.rows).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        for (partition, keys) in self.keys.into_iter().enumerate() {
+            for (key, row) in keys {
+                by_row[row as usize] = Some((partition, key));
+            }
+        }
+        let mut rest = by_row.into_iter();
+        self.chunks
+            .into_iter()
+            .map(|chunk| {
+                let keys = if keyed {
+                    rest.by_ref().take(chunk.len()).collect()
+                } else {
+                    Vec::new()
+                };
+                (chunk, keys)
+            })
+            .collect()
+    }
+}
 
 /// What a thread probing a join keeps between calls.
 #[derive(Default)]
@@ -1144,10 +1238,47 @@ impl PhysicalJoin {
         Ok(())
     }
 
+    /// Adds what a thread sank to the build side ([`Self::append`] of each of its chunks): its keys are in their
+    /// partitions already, so while the build is held only where its rows start is added to them. Where partitions
+    /// went to files, its chunks go in one by one, for the rows of those partitions to follow them.
+    fn hand_over(&self, build: &mut JoinBuild, local: LocalBuild) -> Result<()> {
+        if build.spilled.iter().any(|&spilled| spilled) {
+            for (chunk, keys) in local.into_chunks(!self.conditions.is_empty()) {
+                self.append(build, &chunk, keys, true)?;
+            }
+            return Ok(());
+        }
+        let first = build.count as u32;
+        let bytes = local.bytes;
+        for chunk in local.chunks.iter().filter(|chunk| !chunk.is_empty()) {
+            for (pending, source) in build.pending.iter_mut().zip(chunk.columns()) {
+                pending.push((source.clone(), build.count, chunk.len()));
+            }
+            build.count += chunk.len();
+        }
+        // the keys wait to be put after the others until the build is done, on its threads
+        for (segments, keys) in build.segments.iter_mut().zip(local.keys) {
+            if !keys.is_empty() {
+                segments.push(KeySegment { keys, first });
+            }
+        }
+        build.has_null_key |= local.has_null_key;
+        let Some(spill) = &self.spill else {
+            return check_buffered_rows(self.children[1].types(), build.count);
+        };
+        if current().try_reserve(bytes) {
+            build.reserved += bytes;
+        } else if build.count >= MIN_SPILL_ROWS {
+            self.spill_partitions(build, spill)?;
+        }
+        Ok(())
+    }
+
     /// Adds `chunk` to the build rows in memory, to be copied into the build columns later
     /// ([`JoinBuild::materialize`]): copying is what threads would take turns at here. Its strings stay where they
     /// are, in the buffers of the chunk, which the build columns keep.
     fn append_rows(build: &mut JoinBuild, chunk: &DataChunk, keys: Vec<BuildKey>) {
+        build.settle_keys();
         let offset = build.count;
         if !chunk.is_empty() {
             for (pending, source) in build.pending.iter_mut().zip(chunk.columns()) {
@@ -1167,6 +1298,7 @@ impl PhysicalJoin {
     /// and keeps the rest of the build rows in their order.
     fn spill_partitions(&self, build: &mut JoinBuild, spill: &JoinSpill) -> Result<()> {
         build.materialize();
+        build.settle_keys();
         if !build.partitioned {
             for (key, row) in std::mem::take(&mut build.keys[0]) {
                 build.keys[partition_of(&key)].push((key, row));
@@ -1231,7 +1363,9 @@ impl PhysicalJoin {
     fn finish_build(build: &mut JoinBuild, threads: usize, total_count: usize, has_null_key: bool) -> FinishedBuild {
         build.materialize();
         let count = build.count;
-        let partitions = Self::partitions(std::mem::take(&mut build.keys), threads);
+        let keys = std::mem::take(&mut build.keys);
+        let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
+        let partitions = Self::partitions(keys.into_iter().zip(segments).collect(), threads);
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
         FinishedBuild {
             data: DataChunk::from_columns(std::mem::take(&mut build.columns), count),
@@ -1583,11 +1717,18 @@ impl PhysicalJoin {
     }
 
     /// Looks up the keys of each partition, on up to `threads` threads.
-    fn partitions(keys: Vec<Vec<(JoinKey, u32)>>, threads: usize) -> Vec<Partition> {
+    fn partitions(keys: Vec<PartitionKeys>, threads: usize) -> Vec<Partition> {
+        let settled = |(mut keys, segments): PartitionKeys| {
+            keys.reserve(segments.iter().map(|segment| segment.keys.len()).sum());
+            for segment in segments {
+                segment.append_to(&mut keys);
+            }
+            Partition::new(keys)
+        };
         if threads < 2 {
-            return keys.into_iter().map(Partition::new).collect();
+            return keys.into_iter().map(settled).collect();
         }
-        let keys: Vec<Mutex<Vec<(JoinKey, u32)>>> = keys.into_iter().map(Mutex::new).collect();
+        let keys: Vec<Mutex<PartitionKeys>> = keys.into_iter().map(Mutex::new).collect();
         let partitions: Vec<Mutex<Partition>> = (0..keys.len()).map(|_| Mutex::default()).collect();
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -1598,7 +1739,7 @@ impl PhysicalJoin {
                         let Some(keys) = keys.get(index) else {
                             break;
                         };
-                        *partitions[index].lock() = Partition::new(std::mem::take(&mut *keys.lock()));
+                        *partitions[index].lock() = settled(std::mem::take(&mut *keys.lock()));
                     }
                 });
             }
@@ -1866,23 +2007,17 @@ impl PhysicalOperator for PhysicalJoin {
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let keys = self.build_keys(chunk, true)?;
         let local: &mut LocalBuild = local.downcast_mut().expect("join local state");
-        local.push((chunk.clone(), keys));
+        local.push(chunk, keys, self.spill.is_some());
         // a join that can spill counts its rows only once they are in, so they come in often
-        if self.spill.is_some() && local.len() >= LOCAL_BUILD_CHUNKS {
-            let mut build = self.build.lock();
-            for (chunk, keys) in local.drain(..) {
-                self.append(&mut build, &chunk, keys, true)?;
-            }
+        if self.spill.is_some() && local.chunks.len() >= LOCAL_BUILD_CHUNKS {
+            let local = std::mem::replace(local, LocalBuild::new());
+            self.hand_over(&mut self.build.lock(), local)?;
         }
         Ok(())
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
         let local = *local.downcast::<LocalBuild>().expect("join local state");
-        let mut build = self.build.lock();
-        for (chunk, keys) in local {
-            self.append(&mut build, &chunk, keys, true)?;
-        }
-        Ok(())
+        self.hand_over(&mut self.build.lock(), local)
     }
     fn finalize(&self) -> Result<()> {
         let mut build = self.build.lock();
