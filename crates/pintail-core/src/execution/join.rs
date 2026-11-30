@@ -327,6 +327,9 @@ const LOCAL_BUILD_CHUNKS: usize = 64;
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
 
+/// How many build rows a morsel of the rows nothing matched looks at.
+const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
+
 /// How many build rows it takes to put them together and look up their keys on more than one thread.
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
@@ -1401,9 +1404,14 @@ impl PhysicalJoin {
     /// The next build rows of `build` to emit after the probe from row `next` on: those nothing
     /// matched, or for RIGHT SEMI those something did.
     fn build_rows_chunk(&self, build: &FinishedBuild, next: &mut usize) -> Option<DataChunk> {
+        self.build_rows_chunk_until(build, next, build.count)
+    }
+
+    /// [`Self::build_rows_chunk`] of the build rows before `end`.
+    fn build_rows_chunk_until(&self, build: &FinishedBuild, next: &mut usize, end: usize) -> Option<DataChunk> {
         let wanted = self.join_type == JoinType::RightSemi;
         let mut rows = Vec::new();
-        while *next < build.count && rows.len() < STANDARD_VECTOR_SIZE {
+        while *next < end && rows.len() < STANDARD_VECTOR_SIZE {
             if build.matched[*next].load(Ordering::Relaxed) == wanted {
                 rows.push(*next as u32);
             }
@@ -2118,6 +2126,38 @@ impl PhysicalOperator for PhysicalJoin {
     }
     fn source_state(&self) -> SourceState {
         Box::new(JoinSource::default())
+    }
+    /// `PhysicalHashJoin::GetData` of the build rows in memory on threads (`HashJoinFullOuterScan` of ranges of the
+    /// hash table): a morsel is a range of them, whose rows nothing matched, or for RIGHT SEMI that something did,
+    /// it gives in order. A join with partitions in files gives them after these, one after another, as it does.
+    fn parallel_source(&self) -> Option<(super::SharedSourceState, usize)> {
+        if !self.emits_build_rows() {
+            return None;
+        }
+        if let Some(spill) = &self.spill
+            && spill.build_files.lock().iter().any(Option::is_some)
+        {
+            return None;
+        }
+        let count = self.finished.get()?.count;
+        if count < MIN_PARALLEL_BUILD_ROWS {
+            return None;
+        }
+        Some((Box::new(()), count.div_ceil(UNMATCHED_MORSEL_ROWS)))
+    }
+    fn parallel_chunks(
+        &self,
+        _state: &super::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let build = self.finished();
+        let mut next = index * UNMATCHED_MORSEL_ROWS;
+        let end = (next + UNMATCHED_MORSEL_ROWS).min(build.count);
+        while let Some(chunk) = self.build_rows_chunk_until(build, &mut next, end) {
+            emit(chunk)?;
+        }
+        Ok(())
     }
     /// The build rows nothing matched, or for RIGHT SEMI the ones something did, and then what
     /// the spilled partitions give.
