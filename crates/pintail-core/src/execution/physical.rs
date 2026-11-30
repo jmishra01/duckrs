@@ -4090,7 +4090,7 @@ impl PhysicalAggregate {
                 Some(found) => found,
                 None => {
                     let hashes = GroupTable::hash(&groups)?;
-                    table.find_or_create(&groups, &hashes)?
+                    table.find_or_create_runs(&groups, &hashes)?
                 }
             };
             state.group_count = table.len();

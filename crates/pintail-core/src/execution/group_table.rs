@@ -263,6 +263,17 @@ impl GroupTable {
     /// The group of each row of `groups`, whose hashes are `hashes`, made where there is none yet
     /// (`FindOrCreateGroupsInternal`); and the rows that made one, in the order of their ids.
     pub fn find_or_create(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<(Vec<usize>, Vec<u32>)> {
+        self.find_or_create_of(groups, hashes, None)
+    }
+
+    /// [`Self::find_or_create`] of the rows `leaders` (ascending, the first row among them), the others having the
+    /// group of the leader before them; all rows without `leaders`.
+    fn find_or_create_of(
+        &mut self,
+        groups: &DataChunk,
+        hashes: &[u64],
+        leaders: Option<&[u32]>,
+    ) -> Result<(Vec<usize>, Vec<u32>)> {
         let count = groups.len();
         // room for every row to be new, at a load of at most a half (`ResizeThreshold`)
         if (self.rows.len() + count) * 2 > self.entries.len() {
@@ -286,7 +297,10 @@ impl GroupTable {
         slots.clear();
         slots.extend(hashes.iter().map(|&hash| hash as usize & mask));
         remaining.clear();
-        remaining.extend(0..count as u32);
+        match leaders {
+            Some(leaders) => remaining.extend_from_slice(leaders),
+            None => remaining.extend(0..count as u32),
+        }
         // the row each row is compared with, by the row of `groups`; those not compared are never read
         candidates.clear();
         candidate_ids.resize(count, 0);
@@ -355,7 +369,30 @@ impl GroupTable {
             std::mem::swap(remaining, missed);
         }
         self.scratch = scratch;
+        // the rows of a run have the group of its first
+        if let Some(leaders) = leaders {
+            let mut run = 0;
+            for row in 0..count {
+                if leaders.get(run + 1).is_some_and(|&next| next as usize == row) {
+                    run += 1;
+                }
+                ids[row] = ids[leaders[run] as usize];
+            }
+        }
         Ok((ids, new_rows))
+    }
+
+    /// [`Self::find_or_create`], looking up only the first row of each run of rows with the same group: rows in the
+    /// order of their groups (a table read in the order of its key) have the group of the row before them, which a
+    /// comparison of their values tells. One group column of integers only, and only when runs leave out at least a
+    /// quarter of the rows.
+    pub fn find_or_create_runs(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<(Vec<usize>, Vec<u32>)> {
+        match run_leaders(groups) {
+            Some(leaders) if leaders.len() * 4 <= groups.len() * 3 => {
+                self.find_or_create_of(groups, hashes, Some(&leaders))
+            }
+            _ => self.find_or_create(groups, hashes),
+        }
     }
 
     /// The group of each row of `groups` that has one, without making any (`LookupGroups`).
@@ -457,6 +494,49 @@ impl GroupTable {
         }
         chunk.set_len(rows.len());
         chunk
+    }
+}
+
+/// For one group column of integers, the rows whose value differs from the row before them (a NULL is one value,
+/// as rows of NULL are one group), starting with the first; `None` for other groups.
+fn run_leaders(groups: &DataChunk) -> Option<Vec<u32>> {
+    if groups.column_count() != 1 || groups.is_empty() {
+        return None;
+    }
+    let count = groups.len();
+    let column = groups.column(0);
+    let format = column.to_unified(count);
+    macro_rules! leaders {
+        ($t:ty) => {{
+            let data = format.data::<$t>();
+            let value = |row: usize| {
+                let index = format.sel.get(row);
+                format.validity.is_valid(index).then(|| data[index])
+            };
+            let mut leaders = vec![0u32];
+            let mut previous = value(0);
+            for row in 1..count {
+                let current = value(row);
+                if current != previous {
+                    leaders.push(row as u32);
+                    previous = current;
+                }
+            }
+            Some(leaders)
+        }};
+    }
+    match column.physical_type() {
+        PhysicalType::Int8 => leaders!(i8),
+        PhysicalType::Int16 => leaders!(i16),
+        PhysicalType::Int32 => leaders!(i32),
+        PhysicalType::Int64 => leaders!(i64),
+        PhysicalType::Int128 => leaders!(i128),
+        PhysicalType::UInt8 => leaders!(u8),
+        PhysicalType::UInt16 => leaders!(u16),
+        PhysicalType::UInt32 => leaders!(u32),
+        PhysicalType::UInt64 => leaders!(u64),
+        PhysicalType::UInt128 => leaders!(u128),
+        _ => None,
     }
 }
 

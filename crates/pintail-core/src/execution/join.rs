@@ -449,6 +449,70 @@ fn pack_short_string(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(word))
 }
 
+/// The row of the smallest (`lower`) or largest valid value of the first `count` of `keys`, for keys of a type ordered
+/// as the integers it stores (integers, dates, times, timestamps, DECIMALs); `Some(None)` when all are NULL, and
+/// `None` for keys of other types.
+fn extreme_row(keys: &Vector, count: usize, lower: bool) -> Option<Option<usize>> {
+    use pintail_common::types::LogicalTypeId::*;
+    if !matches!(
+        keys.logical_type().id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+    ) {
+        return None;
+    }
+    let format = keys.to_unified(count);
+    macro_rules! extreme {
+        ($t:ty) => {{
+            let data = format.data::<$t>();
+            let mut best: Option<(usize, $t)> = None;
+            for row in 0..count {
+                let index = format.sel.get(row);
+                if !format.validity.is_valid(index) {
+                    continue;
+                }
+                let value = data[index];
+                let better = best.is_none_or(|(_, b)| if lower { value < b } else { value > b });
+                if better {
+                    best = Some((row, value));
+                }
+            }
+            Some(best.map(|(row, _)| row))
+        }};
+    }
+    match keys.physical_type() {
+        PhysicalType::Int8 => extreme!(i8),
+        PhysicalType::Int16 => extreme!(i16),
+        PhysicalType::Int32 => extreme!(i32),
+        PhysicalType::Int64 => extreme!(i64),
+        PhysicalType::Int128 => extreme!(i128),
+        PhysicalType::UInt8 => extreme!(u8),
+        PhysicalType::UInt16 => extreme!(u16),
+        PhysicalType::UInt32 => extreme!(u32),
+        PhysicalType::UInt64 => extreme!(u64),
+        PhysicalType::UInt128 => extreme!(u128),
+        _ => None,
+    }
+}
+
 /// The partition of a key. The tables read the low and the high bits of the hash, so the
 /// partition is in the middle ones.
 fn partition_of(key: &JoinKey) -> usize {
@@ -1851,6 +1915,14 @@ impl PhysicalOperator for PhysicalJoin {
                 continue;
             };
             let lower = bound.comparison == pintail_parser::ast::ComparisonOp::GreaterThanOrEqual;
+            // keys of a type ordered as the integers it stores: the row of the extreme found on the typed values, and
+            // only its value read
+            if let Some(row) = extreme_row(&keys, finished.count, lower) {
+                if let Some(row) = row {
+                    bound.set(keys.get_value(row));
+                }
+                continue;
+            }
             let mut extreme: Option<Value> = None;
             for row in 0..finished.count {
                 let value = keys.get_value(row);
