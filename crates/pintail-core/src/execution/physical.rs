@@ -2561,6 +2561,11 @@ pub struct PhysicalMaterializedCte {
     definition: Mutex<ColumnDataCollection>,
     /// the rows of the second child
     output: Mutex<ColumnDataCollection>,
+    /// per child, the rows threads sank, by the morsel they came from, until they go into `definition` or `output`
+    /// in the order of their morsels, the order one thread would have given them
+    batches: [Mutex<LocalBatches>; 2],
+    /// how many rows threads sank, for the memory limit
+    parallel_rows: AtomicUsize,
 }
 
 impl PhysicalMaterializedCte {
@@ -2581,6 +2586,27 @@ impl PhysicalMaterializedCte {
             data,
             definition,
             output,
+            batches: Default::default(),
+            parallel_rows: AtomicUsize::new(0),
+        }
+    }
+
+    /// The collection child `input` sinks into.
+    fn target(&self, input: usize) -> &Mutex<ColumnDataCollection> {
+        if input == 0 { &self.definition } else { &self.output }
+    }
+
+    /// The rows threads sank of child `input`, into its collection in the order of their morsels, before rows that
+    /// come after them (a join's rows that matched nothing, sunk once its probe is done).
+    fn take_batches(&self, input: usize) {
+        let mut batches = std::mem::take(&mut *self.batches[input].lock());
+        if batches.is_empty() {
+            return;
+        }
+        batches.sort_by_key(|(batch, _)| *batch);
+        let mut target = self.target(input).lock();
+        for (_, rows) in batches {
+            target.combine(rows);
         }
     }
 }
@@ -2608,15 +2634,48 @@ impl PhysicalOperator for PhysicalMaterializedCte {
         vec![0, 1]
     }
     fn sink_input(&self, input: usize, chunk: &DataChunk) -> Result<()> {
-        let target = if input == 0 { &self.definition } else { &self.output };
-        let mut data = target.lock();
+        self.take_batches(input);
+        let mut data = self.target(input).lock();
         data.append(chunk);
         check_buffered(&data)
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         self.sink_input(1, chunk)
     }
+    /// `PhysicalCTE` is a parallel sink that keeps the order of its input: each thread keeps the rows of a morsel
+    /// together, as [`PhysicalResultCollector`] does.
+    fn parallel_sink_input(&self, _input: usize) -> bool {
+        true
+    }
+    fn local_sink_state_input(&self, _input: usize) -> LocalSinkState {
+        Box::new(LocalBatches::new())
+    }
+    fn sink_local_input(
+        &self,
+        input: usize,
+        local: &mut LocalSinkState,
+        batch: usize,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        let local: &mut LocalBatches = local.downcast_mut().expect("CTE local state");
+        if local.last().is_none_or(|(last, _)| *last != batch) {
+            local.push((batch, ColumnDataCollection::new(self.children[input].types().to_vec())));
+        }
+        local.last_mut().expect("just pushed").1.append(chunk);
+        let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+        check_buffered_rows(self.children[input].types(), rows)
+    }
+    fn combine_local_input(&self, input: usize, local: LocalSinkState) -> Result<()> {
+        let local = *local.downcast::<LocalBatches>().expect("CTE local state");
+        self.batches[input].lock().extend(local);
+        Ok(())
+    }
+    fn finalize(&self) -> Result<()> {
+        self.take_batches(1);
+        Ok(())
+    }
     fn finish_input(&self, input: usize) -> Result<()> {
+        self.take_batches(input);
         if input == 0 {
             let types = self.children[0].types().to_vec();
             *self.data.lock() = std::mem::replace(&mut *self.definition.lock(), ColumnDataCollection::new(types));
@@ -2656,6 +2715,22 @@ impl PhysicalOperator for PhysicalWorkingTable {
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         Ok(scan_collection(&self.working, state))
+    }
+    /// `PhysicalColumnDataScan` of a materialized CTE on threads: its chunks, a morsel each, so that what reads them
+    /// (an aggregate, a join's build) runs on threads too. Few chunks are not worth the threads.
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        const PARALLEL_CHUNKS: usize = 8;
+        let working = self.working.lock();
+        if working.chunk_count() < PARALLEL_CHUNKS {
+            return None;
+        }
+        let chunks: Vec<DataChunk> = working.chunks().cloned().collect();
+        let count = chunks.len();
+        Some((Box::new(chunks), count))
+    }
+    fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
+        let chunks = state.downcast_ref::<Vec<DataChunk>>().expect("CTE scan chunks");
+        Ok(chunks.get(index).cloned())
     }
 }
 

@@ -354,12 +354,13 @@ fn visit(op: &mut LogicalOperator, threads: usize, next: &mut usize, replacement
     for child in &mut op.children {
         visit(child, threads, next, replacements);
     }
-    if super::join_order::estimated_cardinality(op) < MINIMUM_RESULT_CARDINALITY {
-        return;
-    }
+    // the operators it can split first, so that only those estimate their rows, each a walk of what is below it
     let Some(mut columns) = get_columns(op).filter(|c| !c.is_empty()) else {
         return;
     };
+    if super::join_order::estimated_cardinality(op) < MINIMUM_RESULT_CARDINALITY {
+        return;
+    }
     let Some(get) = trace_columns(op, &mut columns) else {
         return;
     };
