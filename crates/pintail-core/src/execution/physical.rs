@@ -398,25 +398,38 @@ impl PhysicalTableScan {
         chunk: &DataChunk,
         ids: &RowIds,
         first_row: usize,
-        cursor: Option<&FileScan>,
+        columns: Option<&[Result<usize, Vector>]>,
     ) -> Result<Vec<Vector>> {
-        self.column_ids
-            .iter()
-            .enumerate()
-            .map(|(position, &i)| {
-                if i == COLUMN_IDENTIFIER_ROW_ID {
-                    return ids.vector(first_row, chunk.len());
-                }
-                if i == COLUMN_IDENTIFIER_ROW_NUMBER {
-                    return Vector::sequence(LogicalType::BIGINT, first_row as i64 + 1, 1);
-                }
-                Ok(match cursor.map(|scan| &scan.columns[position]) {
-                    None => chunk.column(i).clone(),
-                    Some(Ok(at)) => chunk.column(*at).clone(),
-                    Some(Err(unread)) => unread.clone(),
-                })
-            })
+        (0..self.column_ids.len())
+            .map(|position| self.scan_column(position, chunk, ids, first_row, columns))
             .collect()
+    }
+
+    /// The vector of [`Self::scan_columns`] at `position`.
+    fn scan_column(
+        &self,
+        position: usize,
+        chunk: &DataChunk,
+        ids: &RowIds,
+        first_row: usize,
+        columns: Option<&[Result<usize, Vector>]>,
+    ) -> Result<Vector> {
+        // a column nothing reads, the row id included
+        if let Some(Err(unread)) = columns.map(|columns| &columns[position]) {
+            return Ok(unread.clone());
+        }
+        let i = self.column_ids[position];
+        if i == COLUMN_IDENTIFIER_ROW_ID {
+            return ids.vector(first_row, chunk.len());
+        }
+        if i == COLUMN_IDENTIFIER_ROW_NUMBER {
+            return Vector::sequence(LogicalType::BIGINT, first_row as i64 + 1, 1);
+        }
+        Ok(match columns.map(|columns| &columns[position]) {
+            None => chunk.column(i).clone(),
+            Some(Ok(at)) => chunk.column(*at).clone(),
+            Some(Err(_)) => unreachable!("taken above"),
+        })
     }
 
     /// The filter, then the columns it may be the only one to read, of a chunk that was scanned.
@@ -600,8 +613,12 @@ impl PhysicalTableScan {
         let mut columns = Vec::with_capacity(self.column_ids.len());
         for (position, &column) in self.column_ids.iter().enumerate() {
             if column == COLUMN_IDENTIFIER_ROW_ID || column == COLUMN_IDENTIFIER_ROW_NUMBER {
-                // stands for the sequence that `get_data` makes
-                columns.push(Ok(usize::MAX));
+                // stands for the sequence that `get_data` makes, when something reads it
+                if used[position] {
+                    columns.push(Ok(usize::MAX));
+                } else {
+                    columns.push(Err(Vector::new(LogicalType::BIGINT, 1)));
+                }
             } else if used[position] {
                 read.push(column);
                 columns.push(Ok(read.len() - 1));
@@ -697,9 +714,26 @@ impl PhysicalTableScan {
             let rows = group_rows.min(state.rows.saturating_sub(group_start));
             return self.scan_group_filtered(&*state.source, index, group_start, rows, &state.ids, emit);
         }
+        // the vectors that stand for columns nothing reads, made here rather than cloned from those the threads share:
+        // a vector's clone counts in its buffer, which all threads would count in at once, chunk after chunk
+        let unread: Vec<Result<usize, Vector>> = state
+            .scan
+            .columns
+            .iter()
+            .map(|column| match column {
+                Ok(at) => Ok(*at),
+                Err(unread) => Err(Vector::new(unread.logical_type().clone(), 1)),
+            })
+            .collect();
         let mut group = ColumnDataCollection::new(state.types.clone());
         group.append_shared(&state.source.read_group(index, &state.read)?);
         let fields = self.group_fields(&*state.source, index, &state.fields, group.len())?;
+        // without a filter, fields or extracts, a chunk is only the columns of the projection, made as they go out
+        let projected = self
+            .projection
+            .as_ref()
+            .filter(|_| self.filter.is_none() && fields.is_empty() && self.extracts.iter().all(Option::is_none));
+        let mut rows_read = 0;
         for (local, chunk) in group.chunks().enumerate() {
             let first_row = group_start + local * STANDARD_VECTOR_SIZE;
             let count = chunk.len().min(state.rows.saturating_sub(first_row));
@@ -709,7 +743,20 @@ impl PhysicalTableScan {
             if self.vector_skips(&state.ids, first_row, count) {
                 continue;
             }
-            let mut columns = self.scan_columns(chunk, &state.ids, first_row, Some(&state.scan))?;
+            if let Some(positions) = projected {
+                let columns = positions
+                    .iter()
+                    .map(|&position| self.scan_column(position, chunk, &state.ids, first_row, Some(&unread)))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut result = DataChunk::from_columns(columns, chunk.len());
+                if count < chunk.len() {
+                    result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
+                }
+                rows_read += result.len();
+                emit(self.mark_shredded(positions, result, Some((&*state.source, index))))?;
+                continue;
+            }
+            let mut columns = self.scan_columns(chunk, &state.ids, first_row, Some(&unread))?;
             for (position, field) in &fields {
                 columns[*position] = field.range(local * STANDARD_VECTOR_SIZE, chunk.len());
             }
@@ -721,6 +768,9 @@ impl PhysicalTableScan {
                 emit(result)?;
             }
         }
+        // counted once for the group, rather than by every thread for every chunk
+        self.rows_read
+            .fetch_add(rows_read as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     /// The chunks of group `group` of a file that its morsels share, read by the first of them to ask.
@@ -1444,7 +1494,7 @@ impl PhysicalOperator for PhysicalTableScan {
             };
             let count = chunk.len().min(*remaining);
             *remaining -= count;
-            let mut columns = self.scan_columns(&chunk, ids, first_row, cursor.as_ref())?;
+            let mut columns = self.scan_columns(&chunk, ids, first_row, cursor.as_ref().map(|c| &c.columns[..]))?;
             if !fields.is_empty() {
                 let per_group = self.table.chunks_per_row_group();
                 let group = index / per_group;
@@ -5178,18 +5228,28 @@ impl PhysicalAggregate {
     ) -> Result<()> {
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             let ids = self.find_groups(set, vectors, chunk.len(), state)?;
-            // the rows of the aggregates without a filter are the same: made once
-            let all_rows: Vec<(usize, usize)> = ids.iter().copied().enumerate().collect();
+            // the rows of the aggregates without a filter are the same: made once, if one needs them
+            let mut all_rows: Option<Vec<(usize, usize)>> = None;
+            let ungrouped = set.groups.is_empty();
             for (i, (aggregate, input)) in self.aggregates.iter().zip(inputs).enumerate() {
                 if input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none() {
+                    // an aggregate without groups takes the whole vector into its one state, where it can
+                    if ungrouped
+                        && aggregate
+                            .function
+                            .update_all(input.input.as_ref(), chunk.len(), &mut state.states[i][0])?
+                    {
+                        continue;
+                    }
+                    let rows = all_rows.get_or_insert_with(|| ids.iter().copied().enumerate().collect());
                     aggregate
                         .function
-                        .update(input.input.as_ref(), chunk.len(), &all_rows, &mut state.states[i])?;
+                        .update(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
                     continue;
                 }
                 let mut rows: Vec<(usize, usize)> = match &input.filtered {
                     Some(filtered) => filtered.iter().map(|&row| (row, ids[row])).collect(),
-                    None => all_rows.clone(),
+                    None => ids.iter().copied().enumerate().collect(),
                 };
                 if let Some(keys) = &input.distinct_keys {
                     // each value counts once per group

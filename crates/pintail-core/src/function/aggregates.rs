@@ -2087,6 +2087,84 @@ impl AggregateFunction {
         self.update_keyed(input, count, rows, states, None)
     }
 
+    /// [`Self::update`] of every row of `input` into the one state of an aggregate without groups
+    /// (`UngroupedAggregateState::Sink`): counts, and the sums of integers of 64 bits or fewer, in one loop over the
+    /// vector. False, with `state` untouched, for the others, which take their rows as pairs.
+    pub fn update_all(&self, input: Option<&Vector>, count: usize, state: &mut AggregateState) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() {
+            return Ok(false);
+        }
+        match (self.kind, input, state) {
+            (CountStar, None, AggregateState::Count(n)) => {
+                *n += count as i64;
+                Ok(true)
+            }
+            (Count, Some(input), AggregateState::Count(n)) => {
+                let u = input.to_unified(count);
+                let valid = if u.validity.all_valid() {
+                    count
+                } else {
+                    (0..count).filter(|&row| u.is_valid(row)).count()
+                };
+                *n += valid as i64;
+                Ok(true)
+            }
+            (
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal,
+                Some(input),
+                AggregateState::Integer { sum, count: seen },
+            ) => {
+                let kind = self.kind;
+                macro_rules! add {
+                    ($t:ty) => {{
+                        let u = input.to_unified(count);
+                        let data = u.data::<$t>();
+                        let (added, rows) = match (&u.sel, u.validity.all_valid()) {
+                            (SelectionVector::Identity, true) => (
+                                data[..count].iter().map(|&v| i128::from(v)).sum::<i128>(),
+                                count as u64,
+                            ),
+                            (sel, _) => {
+                                let mut added = 0i128;
+                                let mut rows = 0u64;
+                                for row in 0..count {
+                                    let index = sel.get(row);
+                                    if u.validity.is_valid(index) {
+                                        added += i128::from(data[index]);
+                                        rows += 1;
+                                    }
+                                }
+                                (added, rows)
+                            }
+                        };
+                        // a sum of values of 64 bits or fewer can't overflow 128 bits within a chunk; the total can
+                        *sum = sum
+                            .checked_add(added)
+                            .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"))?;
+                        *seen += rows;
+                        // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
+                        if kind == SumNoOverflow && i64::try_from(*sum).is_err() {
+                            return Err(Error::new(
+                                ErrorKind::OutOfRange,
+                                "Overflow in repeated aggregate state combine",
+                            ));
+                        }
+                        Ok(true)
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Bool => add!(bool),
+                    PhysicalType::Int16 => add!(i16),
+                    PhysicalType::Int32 => add!(i32),
+                    PhysicalType::Int64 => add!(i64),
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// `update`, with the `value_keys` of `input` when the caller has them. A window updates one
     /// state many times from the same input, so `min`/`max` must not encode all of it each time.
     pub fn update_keyed(
