@@ -4836,16 +4836,14 @@ impl PhysicalAggregate {
             return self.merge_parts(locals);
         }
         // split each thread's state, on threads
-        let split: Vec<Vec<AggregateSinkState>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = locals
+        let split: Vec<Vec<AggregateSinkState>> = super::workers::run_all(
+            locals
                 .into_iter()
-                .map(|local| scope.spawn(move || self.split_state(local, partitions)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("an aggregate split thread"))
-                .collect::<Result<Vec<_>>>()
-        })?;
+                .map(|local| move || self.split_state(local, partitions))
+                .collect(),
+        )
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
         // partition p of every thread, together
         let mut by_partition: Vec<Vec<AggregateSinkState>> = (0..partitions).map(|_| Vec::new()).collect();
         for parts in split {
@@ -4856,12 +4854,12 @@ impl PhysicalAggregate {
             }
         }
         let set = &self.grouping_sets[0];
-        let outputs: Vec<Vec<DataChunk>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = by_partition
+        let outputs: Vec<Vec<DataChunk>> = super::workers::run_all(
+            by_partition
                 .into_iter()
                 .filter(|parts| !parts.is_empty())
                 .map(|parts| {
-                    scope.spawn(move || -> Result<Vec<DataChunk>> {
+                    move || -> Result<Vec<DataChunk>> {
                         let types = parts[0].group_values.types().to_vec();
                         let mut merged = AggregateSinkState::new(types, &self.aggregates);
                         let groups = parts.iter().map(|part| part.group_count).sum();
@@ -4873,14 +4871,12 @@ impl PhysicalAggregate {
                         let mut output = Vec::new();
                         self.set_output(set, &merged, &mut output)?;
                         Ok(output)
-                    })
+                    }
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("an aggregate merge thread"))
-                .collect::<Result<Vec<_>>>()
-        })?;
+                .collect(),
+        )
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
         Ok(outputs.into_iter().flatten().collect())
     }
 
@@ -5008,27 +5004,20 @@ impl PhysicalAggregate {
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(partitions);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| -> Result<()> {
-                        loop {
-                            let p = next.fetch_add(1, Ordering::Relaxed);
-                            if p >= partitions {
-                                return Ok(());
-                            }
-                            let parts = std::mem::take(&mut *work[p].lock());
-                            if !parts.is_empty() {
-                                *outputs[p].lock() = merge(parts)?;
-                            }
-                        }
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .try_for_each(|h| h.join().expect("an aggregate merge thread"))
-        })?;
+        super::workers::scoped(threads, |_| -> Result<()> {
+            loop {
+                let p = next.fetch_add(1, Ordering::Relaxed);
+                if p >= partitions {
+                    return Ok(());
+                }
+                let parts = std::mem::take(&mut *work[p].lock());
+                if !parts.is_empty() {
+                    *outputs[p].lock() = merge(parts)?;
+                }
+            }
+        })
+        .into_iter()
+        .collect::<Result<()>>()?;
         Ok(outputs.into_iter().flat_map(Mutex::into_inner).collect())
     }
 

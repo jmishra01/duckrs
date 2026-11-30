@@ -1383,6 +1383,7 @@ dependencies = [
  "pintail-tpcds",
  "pintail-tpch",
  "proptest",
+ "rayon",
  "regex",
  "ring",
  "sha1",

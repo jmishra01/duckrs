@@ -628,11 +628,14 @@ impl JoinBuild {
             }
             return;
         }
-        std::thread::scope(|scope| {
-            for (target, sources) in self.columns.iter_mut().zip(pending) {
-                scope.spawn(move || copy(target, sources));
-            }
-        });
+        let copy = &copy;
+        super::workers::run_all(
+            self.columns
+                .iter_mut()
+                .zip(pending)
+                .map(|(target, sources)| move || copy(target, sources))
+                .collect(),
+        );
     }
 
     /// The build rows listed in `rows`, as a chunk of their own.
@@ -1731,17 +1734,13 @@ impl PhysicalJoin {
         let keys: Vec<Mutex<PartitionKeys>> = keys.into_iter().map(Mutex::new).collect();
         let partitions: Vec<Mutex<Partition>> = (0..keys.len()).map(|_| Mutex::default()).collect();
         let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..threads.min(keys.len()) {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(keys) = keys.get(index) else {
-                            break;
-                        };
-                        *partitions[index].lock() = settled(std::mem::take(&mut *keys.lock()));
-                    }
-                });
+        super::workers::scoped(threads.min(keys.len()), |_| {
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(keys) = keys.get(index) else {
+                    break;
+                };
+                *partitions[index].lock() = settled(std::mem::take(&mut *keys.lock()));
             }
         });
         partitions.into_iter().map(Mutex::into_inner).collect()
