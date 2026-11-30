@@ -165,8 +165,6 @@ pub struct PhysicalJoin {
     pub build: Mutex<JoinBuild>,
     /// the build side once all of it is there
     finished: OnceLock<FinishedBuild>,
-    /// how many threads sank the build side
-    builders: AtomicUsize,
     /// SINGLE: a left row with two matches fails, instead of taking the first one
     pub error_on_multiple_rows: bool,
     /// where the partitions of a hash join past the memory limit go
@@ -329,8 +327,8 @@ const LOCAL_BUILD_CHUNKS: usize = 64;
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
 
-/// How many build rows it takes to look up their keys on more than one thread.
-const MIN_PARALLEL_BUILD_ROWS: usize = 100_000;
+/// How many build rows it takes to put them together and look up their keys on more than one thread.
+const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
 /// a word, which hashes and compares at once; a single VARCHAR key column is the bytes of its string; other keys are
@@ -605,9 +603,9 @@ impl JoinBuild {
             if target.capacity() < count {
                 target.resize(count.next_power_of_two());
             }
+            // each chunk's rows in order: a flat chunk is copied as it is (`copy_range_from`), others row by row
             for (source, offset, len) in sources {
-                let sel = SelectionVector::from_vec((0..len as u32).collect());
-                target.copy_from(&source, &sel, len, offset, StringCopy::Reference);
+                target.copy_range_from(&source, 0, len, offset, StringCopy::Reference);
             }
         };
         let pending: Vec<_> = self.pending.iter_mut().map(std::mem::take).collect();
@@ -908,7 +906,6 @@ impl PhysicalJoin {
             children,
             build: Mutex::new(build),
             finished: OnceLock::new(),
-            builders: AtomicUsize::new(0),
             error_on_multiple_rows: false,
             spill,
             range: Vec::new(),
@@ -1863,7 +1860,6 @@ impl PhysicalOperator for PhysicalJoin {
             .all(|c| parallel_expression(&c.right))
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        self.builders.fetch_add(1, Ordering::Relaxed);
         self.build.lock().partitioned = true;
         Box::new(LocalBuild::new())
     }
@@ -1890,11 +1886,12 @@ impl PhysicalOperator for PhysicalJoin {
     }
     fn finalize(&self) -> Result<()> {
         let mut build = self.build.lock();
-        let builders = self.builders.load(Ordering::Relaxed);
+        // the query's threads for a build side that is large enough, whether or not threads built it (one that came
+        // from another join's rows after its probe was built on one)
         let threads = if build.count < MIN_PARALLEL_BUILD_ROWS {
             1
         } else {
-            builders
+            super::temporary::current().threads().max(1)
         };
         let total_count = build.count + build.spilled_rows;
         let has_null_key = build.has_null_key;

@@ -124,9 +124,12 @@ impl Vector {
         };
         // The unified view must cover the source rows the selection reads, not the copy count.
         let u = source.to_unified(sel_len(sel, count));
-        for i in 0..count {
-            let valid = u.validity.is_valid(u.sel.get(sel.get(i)));
-            self.validity_mut().set(target_offset + i, valid);
+        // rows that are all valid going where all are valid change nothing
+        if !(u.validity.all_valid() && self.validity().all_valid()) {
+            for i in 0..count {
+                let valid = u.validity.is_valid(u.sel.get(sel.get(i)));
+                self.validity_mut().set(target_offset + i, valid);
+            }
         }
         macro_rules! copy {
             ($t:ty) => {{
