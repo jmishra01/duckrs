@@ -128,6 +128,24 @@ impl ScalarFunction {
         }
     }
 
+    /// This overload, running `callback` in its place (as its `bound`), and known not to fail: the operation without
+    /// its overflow check, where statistics show none of its rows overflows (`PropagateNumericStats`).
+    pub fn with_unchecked(&self, callback: ScalarCallback) -> Self {
+        Self {
+            bound: Some(Arc::new(callback)),
+            ..self.infallible()
+        }
+    }
+
+    /// This overload with its own callback, not the one [`Self::with_unchecked`] put in its place.
+    pub fn without_bound(&self) -> Self {
+        Self {
+            bound: None,
+            cannot_error: false,
+            ..self.infallible()
+        }
+    }
+
     /// This overload, with a zero divisor giving NULL, or an error.
     pub fn with_zero_check(&self, null: bool) -> Self {
         Self {

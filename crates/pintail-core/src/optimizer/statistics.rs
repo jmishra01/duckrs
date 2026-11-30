@@ -2574,8 +2574,13 @@ impl StatisticsPropagator {
         let (Some(a), Some(b), Some(c), Some(d)) = (left.min, left.max, right.min, right.max) else {
             return result;
         };
+        // the bounds come from the operation with its check, also of a call that runs without it already
+        let checked = match &function.bound {
+            Some(_) => Arc::new(function.without_bound()),
+            None => function.clone(),
+        };
         let apply = |x: &Value, y: &Value| {
-            let call = expr_with_constants(function, x, y, &return_type);
+            let call = expr_with_constants(&checked, x, y, &return_type);
             let value = crate::execution::expression_executor::try_evaluate_scalar(&call)?;
             if value.logical_type() == &return_type {
                 return Some(value);
@@ -2597,6 +2602,15 @@ impl StatisticsPropagator {
         let Some(corners) = corners else {
             return unknown();
         };
+        // `PropagateNumericStats`: no row overflows, so the operation runs without its check
+        if function.bound.is_none() {
+            let arguments: Vec<LogicalType> = children.iter().map(|c| c.return_type.clone()).collect();
+            if let Some(unchecked) =
+                crate::function::operators::unchecked_arithmetic(&function.name, &return_type, &arguments)
+            {
+                *function = Arc::new(function.with_unchecked(unchecked));
+            }
+        }
         let min = corners.iter().cloned().map(Some).reduce(smaller).flatten();
         let max = corners.into_iter().map(Some).reduce(larger).flatten();
         Stats { min, max, ..result }
