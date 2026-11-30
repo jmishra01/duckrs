@@ -641,6 +641,27 @@ impl PhysicalTableScan {
             cursor: TableCursor::new(source.clone(), read.clone(), types.clone(), group_rows),
             columns,
         };
+        // a file of fewer groups than twice the threads: each group in parts, about four morsels for each thread, at
+        // most one for each of its vectors
+        let threads = super::temporary::current().threads().max(1);
+        let parts = if groups < 2 * threads {
+            (4 * threads)
+                .div_ceil(groups)
+                .min(group_rows.div_ceil(STANDARD_VECTOR_SIZE))
+                .max(1)
+        } else {
+            1
+        };
+        let shared = if parts > 1 {
+            (0..groups)
+                .map(|_| SharedGroup {
+                    chunks: Mutex::default(),
+                    left: AtomicUsize::new(parts),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some((
             Box::new(ParallelFileScan {
                 source,
@@ -652,9 +673,99 @@ impl PhysicalTableScan {
                 groups: wanted,
                 starts,
                 fields,
+                parts,
+                shared,
             }),
-            groups,
+            groups * parts,
         ))
+    }
+
+    /// The chunks of row group `index` of a file, as its morsel gives them: read whole, then by vector, or for a
+    /// filter its rows that pass.
+    fn scan_file_group(
+        &self,
+        state: &ParallelFileScan,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        if !state.groups.get(index).is_none_or(|g| *g) {
+            return Ok(());
+        }
+        let group_start = state.starts[index];
+        if self.filter.is_some() {
+            let group_rows = state.source.group_rows(index);
+            let rows = group_rows.min(state.rows.saturating_sub(group_start));
+            return self.scan_group_filtered(&*state.source, index, group_start, rows, &state.ids, emit);
+        }
+        let mut group = ColumnDataCollection::new(state.types.clone());
+        group.append_shared(&state.source.read_group(index, &state.read)?);
+        let fields = self.group_fields(&*state.source, index, &state.fields, group.len())?;
+        for (local, chunk) in group.chunks().enumerate() {
+            let first_row = group_start + local * STANDARD_VECTOR_SIZE;
+            let count = chunk.len().min(state.rows.saturating_sub(first_row));
+            if count == 0 {
+                break;
+            }
+            if self.vector_skips(&state.ids, first_row, count) {
+                continue;
+            }
+            let mut columns = self.scan_columns(chunk, &state.ids, first_row, Some(&state.scan))?;
+            for (position, field) in &fields {
+                columns[*position] = field.range(local * STANDARD_VECTOR_SIZE, chunk.len());
+            }
+            let mut result = DataChunk::from_columns(columns, chunk.len());
+            if count < chunk.len() {
+                result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
+            }
+            if let Some(result) = self.finish_chunk_with(result, &state.fields, Some((&*state.source, index)))? {
+                emit(result)?;
+            }
+        }
+        Ok(())
+    }
+    /// The chunks of group `group` of a file that its morsels share, read by the first of them to ask.
+    fn shared_group(&self, state: &ParallelFileScan, group: usize) -> Result<Arc<Vec<DataChunk>>> {
+        // a group another thread is reading: read a later group no one has read yet meanwhile, so that groups are read
+        // side by side as when each was one morsel
+        if state.shared[group].chunks.try_lock().is_none() {
+            for later in group + 1..state.shared.len() {
+                if let Some(mut slot) = state.shared[later].chunks.try_lock()
+                    && matches!(*slot, GroupChunks::Unread)
+                {
+                    *slot = match self.read_shared_group(state, later) {
+                        Ok(chunks) => GroupChunks::Read(chunks),
+                        Err(error) => GroupChunks::Failed(error),
+                    };
+                    break;
+                }
+            }
+        }
+        let mut slot = state.shared[group].chunks.lock();
+        match &*slot {
+            GroupChunks::Read(chunks) => return Ok(chunks.clone()),
+            GroupChunks::Failed(error) => return Err(error.clone()),
+            GroupChunks::Done => return Ok(Arc::new(Vec::new())),
+            GroupChunks::Unread => {}
+        }
+        match self.read_shared_group(state, group) {
+            Ok(chunks) => {
+                *slot = GroupChunks::Read(chunks.clone());
+                Ok(chunks)
+            }
+            Err(error) => {
+                *slot = GroupChunks::Failed(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn read_shared_group(&self, state: &ParallelFileScan, group: usize) -> Result<Arc<Vec<DataChunk>>> {
+        let mut chunks = Vec::new();
+        self.scan_file_group(state, group, &mut |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })?;
+        Ok(Arc::new(chunks))
     }
 }
 
@@ -1038,6 +1149,28 @@ struct ParallelFileScan {
     starts: Vec<usize>,
     /// the positions of fields of VARIANTs that are read for themselves (`variant_field`)
     fields: Vec<usize>,
+    /// the morsels of each group: 1, or for a file of few groups more, each a part of the group's chunks, so that
+    /// what reads them runs on more threads than the file has groups
+    parts: usize,
+    /// with `parts` above 1, per group its chunks once a thread read them, and how many of its morsels are left
+    shared: Vec<SharedGroup>,
+}
+
+/// The chunks of a group of a file that its morsels share ([`ParallelFileScan::parts`]).
+#[derive(Debug, Default)]
+struct SharedGroup {
+    chunks: Mutex<GroupChunks>,
+    left: AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+enum GroupChunks {
+    #[default]
+    Unread,
+    Read(Arc<Vec<DataChunk>>),
+    Failed(Error),
+    /// every morsel of the group is done, and its chunks are gone
+    Done,
 }
 
 /// The first row of each group of a source: groups of a file written on threads need not be full.
@@ -1098,41 +1231,24 @@ impl PhysicalOperator for PhysicalTableScan {
                 None => Ok(()),
             };
         };
-        // a row group of the file, in chunks
-        if !state.groups.get(index).is_none_or(|g| *g) {
-            return Ok(());
+        if state.parts == 1 {
+            return self.scan_file_group(state, index, emit);
         }
-        let group_start = state.starts[index];
-        if self.filter.is_some() {
-            let group_rows = state.source.group_rows(index);
-            let rows = group_rows.min(state.rows.saturating_sub(group_start));
-            return self.scan_group_filtered(&*state.source, index, group_start, rows, &state.ids, emit);
+        // part `part` of the group's chunks, those of the parts before it coming first, so that the morsels keep the
+        // order of the rows
+        let (group, part) = (index / state.parts, index % state.parts);
+        let result = self.shared_group(state, group).and_then(|chunks| {
+            let (from, to) = (
+                part * chunks.len() / state.parts,
+                (part + 1) * chunks.len() / state.parts,
+            );
+            chunks[from..to].iter().try_for_each(|chunk| emit(chunk.clone()))
+        });
+        // the last morsel of the group lets its chunks go
+        if state.shared[group].left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *state.shared[group].chunks.lock() = GroupChunks::Done;
         }
-        let mut group = ColumnDataCollection::new(state.types.clone());
-        group.append_shared(&state.source.read_group(index, &state.read)?);
-        let fields = self.group_fields(&*state.source, index, &state.fields, group.len())?;
-        for (local, chunk) in group.chunks().enumerate() {
-            let first_row = group_start + local * STANDARD_VECTOR_SIZE;
-            let count = chunk.len().min(state.rows.saturating_sub(first_row));
-            if count == 0 {
-                break;
-            }
-            if self.vector_skips(&state.ids, first_row, count) {
-                continue;
-            }
-            let mut columns = self.scan_columns(chunk, &state.ids, first_row, Some(&state.scan))?;
-            for (position, field) in &fields {
-                columns[*position] = field.range(local * STANDARD_VECTOR_SIZE, chunk.len());
-            }
-            let mut result = DataChunk::from_columns(columns, chunk.len());
-            if count < chunk.len() {
-                result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
-            }
-            if let Some(result) = self.finish_chunk_with(result, &state.fields, Some((&*state.source, index)))? {
-                emit(result)?;
-            }
-        }
-        Ok(())
+        result
     }
     fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
         let state: &ParallelTableScan = state.downcast_ref().expect("parallel scan state");
