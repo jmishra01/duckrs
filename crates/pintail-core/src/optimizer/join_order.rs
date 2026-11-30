@@ -1210,6 +1210,10 @@ struct JoinOrderOptimizer {
     /// what the rows of a materialized CTE (or the working table of a recursive one) are, by its
     /// data, with the bindings of its columns in order
     ctes: HashMap<usize, (Vec<ColumnBinding>, RelationStats)>,
+    /// for [`estimate_plan`], the statistics of each operator of the plan so far, by its address: the plan does not
+    /// change while it is estimated, and each operator's statistics would otherwise be worked out again for every
+    /// operator above it. Emptied when what a CTE or a DELIM join gives changes.
+    memo: Option<std::cell::RefCell<HashMap<usize, RelationStats>>>,
 }
 
 /// A filter the statistics made from the keys of a join (`CreateFilterFromJoinStats`).
@@ -1326,9 +1330,31 @@ fn narrow_equality_classes(op: &LogicalOperator, stats: &mut RelationStats) {
 }
 
 impl JoinOrderOptimizer {
+    /// [`Self::stats_of`], from [`Self::memo`] when it has them.
+    fn stats(&self, op: &LogicalOperator) -> RelationStats {
+        if let Some(memo) = &self.memo
+            && let Some(stats) = memo.borrow().get(&(op as *const LogicalOperator as usize))
+        {
+            return stats.clone();
+        }
+        self.stats_of(op)
+    }
+
+    /// [`Self::stats`] of an operator of the plan [`estimate_plan`] estimates, kept in [`Self::memo`]: only those, which
+    /// stay where they are while it runs, and not the operators the statistics make for a while, whose places others
+    /// can take once they are gone.
+    fn plan_stats(&self, op: &LogicalOperator) -> RelationStats {
+        let stats = self.stats(op);
+        if let Some(memo) = &self.memo {
+            memo.borrow_mut()
+                .insert(op as *const LogicalOperator as usize, stats.clone());
+        }
+        stats
+    }
+
     /// `RelationStatisticsHelper`, without the optimizer in between: the statistics of the rows
     /// of `op`, as `ExtractOperatorStats` has them.
-    fn stats(&self, op: &LogicalOperator) -> RelationStats {
+    fn stats_of(&self, op: &LogicalOperator) -> RelationStats {
         match &op.kind {
             K::Get {
                 table,
@@ -1505,6 +1531,8 @@ impl JoinOrderOptimizer {
             K::RecursiveCte { working, recursive, .. } => {
                 let anchor = self.stats(&op.children[0]);
                 let mut inner = self.clone();
+                // what reads the working table has other statistics in there
+                inner.memo = None;
                 inner.ctes.insert(
                     Arc::as_ptr(working) as *const () as usize,
                     (op.children[0].column_bindings(), anchor.clone()),
@@ -2134,6 +2162,19 @@ impl JoinOrderOptimizer {
 
     /// Remembers the size of what `DelimGet`s of a `DelimJoin` read, once its left side is known.
     fn note_delim(&mut self, op: &LogicalOperator) {
+        self.note_delim_of(op);
+        // what reads the CTE or the DELIM join's rows has other statistics now
+        if let Some(memo) = &self.memo
+            && matches!(
+                op.kind,
+                K::MaterializedCte { .. } | K::RecursiveCte { .. } | K::DelimJoin { .. }
+            )
+        {
+            memo.borrow_mut().clear();
+        }
+    }
+
+    fn note_delim_of(&mut self, op: &LogicalOperator) {
         if let K::MaterializedCte { data, .. } = &op.kind {
             let stats = self.stats(&op.children[0]);
             let bindings = op.children[0].column_bindings();
@@ -2876,6 +2917,9 @@ fn estimate(op: &LogicalOperator, optimizer: &mut JoinOrderOptimizer) -> PlanEst
     {
         let anchor = optimizer.stats(&op.children[0]);
         let mut inner = optimizer.clone();
+        if let Some(memo) = &inner.memo {
+            memo.borrow_mut().clear();
+        }
         inner.ctes.insert(
             Arc::as_ptr(working) as *const () as usize,
             (op.children[0].column_bindings(), anchor),
@@ -2885,7 +2929,7 @@ fn estimate(op: &LogicalOperator, optimizer: &mut JoinOrderOptimizer) -> PlanEst
     PlanEstimate {
         // `CardinalityFromDouble`: truncated, and a row for what is not nothing
         cardinality: {
-            let rows = optimizer.stats(op).cardinality.max(0.0);
+            let rows = optimizer.plan_stats(op).cardinality.max(0.0);
             if rows > 0.0 { rows.floor().max(1.0) as u64 } else { 0 }
         },
         children,
@@ -2905,7 +2949,11 @@ pub(super) fn relation_stats(op: &LogicalOperator) -> RelationStats {
 
 /// `LogicalOperator::EstimateCardinality` for all operators of a plan.
 pub fn estimate_plan(op: &LogicalOperator) -> PlanEstimate {
-    estimate(op, &mut JoinOrderOptimizer::default())
+    let mut optimizer = JoinOrderOptimizer {
+        memo: Some(Default::default()),
+        ..Default::default()
+    };
+    estimate(op, &mut optimizer)
 }
 
 /// Reorders the trees of joins of `plan`, whose output stays in order at the top.
