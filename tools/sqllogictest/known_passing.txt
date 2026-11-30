@@ -4032,6 +4032,7 @@ test/sql/sql_export/plan_reconstruction_coverage.test
 test/sql/sql_export/pruned_offset.test
 test/sql/sql_export/pure_values_input.test
 test/sql/sql_export/pushed_column_paths.test
+test/sql/sql_export/quantile_constant_arguments.test
 test/sql/sql_export/range_folded_offset.test
 test/sql/sql_export/range_frames.test
 test/sql/sql_export/range_origin_inputs.test

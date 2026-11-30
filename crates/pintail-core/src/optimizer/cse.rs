@@ -136,8 +136,11 @@ fn extract(op: &mut LogicalOperator, next_index: &mut usize) {
             }
             for aggregate in aggregates {
                 let kept = state.keep_aggregate_filters && aggregate.filter.as_ref().is_some_and(|f| !f.is_volatile());
-                for child in &mut aggregate.children {
+                for child in aggregate_inputs_mut(aggregate) {
                     replace(child, &mut state, false);
+                }
+                for parameter in aggregate_parameters_mut(aggregate) {
+                    replace_references(parameter, &mut state);
                 }
                 if let Some(filter) = &mut aggregate.filter {
                     replace(filter, &mut state, kept);
@@ -160,10 +163,67 @@ fn extract(op: &mut LogicalOperator, next_index: &mut usize) {
     op.children.push(projection);
 }
 
+/// The packed arguments of a quantile (`bind_aggregate`): its input first, then the fraction that C++ keeps in the
+/// bind data, which is no child there and so is never extracted.
+fn packed_arguments(aggregate: &BoundAggregate) -> bool {
+    matches!(
+        aggregate.function.kind,
+        crate::function::aggregates::AggregateKind::Holistic(_)
+    ) && matches!(
+        aggregate.function.name.as_str(),
+        "quantile_disc" | "quantile_cont" | "quantile" | "approx_quantile" | "reservoir_quantile"
+    ) && matches!(aggregate.children.as_slice(), [BoundExpr {
+            kind: BoundExprKind::Function { function, children, .. },
+            ..
+        }] if function.name == "struct_pack" && children.len() > 1)
+}
+
+/// The children of an aggregate that can be extracted: of packed arguments only the input.
+fn aggregate_inputs(aggregate: &BoundAggregate) -> Vec<&BoundExpr> {
+    if packed_arguments(aggregate)
+        && let BoundExprKind::Function { children, .. } = &aggregate.children[0].kind
+    {
+        return children.iter().take(1).collect();
+    }
+    aggregate.children.iter().collect()
+}
+
+fn aggregate_inputs_mut(aggregate: &mut BoundAggregate) -> Vec<&mut BoundExpr> {
+    if !packed_arguments(aggregate) {
+        return aggregate.children.iter_mut().collect();
+    }
+    match &mut aggregate.children[0].kind {
+        BoundExprKind::Function { children, .. } => children.iter_mut().take(1).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The parameters of packed arguments, whose column references still move to the new projection.
+fn aggregate_parameters_mut(aggregate: &mut BoundAggregate) -> Vec<&mut BoundExpr> {
+    if !packed_arguments(aggregate) {
+        return Vec::new();
+    }
+    match &mut aggregate.children[0].kind {
+        BoundExprKind::Function { children, .. } => children.iter_mut().skip(1).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Only the column references of `expr` are replaced, by the projection's columns they read.
+fn replace_references(expr: &mut BoundExpr, state: &mut State) {
+    if matches!(expr.kind, BoundExprKind::ColumnRef { .. }) {
+        replace(expr, state, false);
+        return;
+    }
+    for child in expr.children_mut() {
+        replace_references(child, state);
+    }
+}
+
 /// The children of an aggregate, its filter and its ORDER BY keys, as `ExpressionIterator` gives them:
 /// the aggregate itself can't move into a projection.
 fn count_aggregate(aggregate: &BoundAggregate, state: &mut State) {
-    for child in &aggregate.children {
+    for child in aggregate_inputs(aggregate) {
         count(child, state, false);
     }
     if let Some(filter) = &aggregate.filter {

@@ -360,6 +360,13 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
     for expr in op.expressions_mut() {
         collect_columns(expr, used);
     }
+    // `RemoveUnusedColumns` visits the source of a DELETE with everything referenced: every column the source binds
+    // stays in its output, a scan's filter columns too, which here are the columns its expressions read
+    if let K::Delete { .. } = &op.kind {
+        for child in &mut op.children {
+            collect_subtree_columns(child, used);
+        }
+    }
     if let K::Join { conditions, .. } | K::DelimJoin { conditions, .. } | K::MarkJoin { conditions, .. } = &op.kind {
         for condition in conditions {
             collect_columns(&condition.left, used);
@@ -381,6 +388,9 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
         | K::Unnest { .. }
         | K::SecureView { .. }
         | K::ColumnSelect { .. } => by_position,
+        // `RemoveUnusedColumns` of LOGICAL_DELETE keeps everything its source binds, which are the columns its
+        // expressions read: here the source's columns all get bound, so those it reads are what stay
+        K::Delete { .. } => false,
         _ => true,
     };
     // `ColumnLifetimeAnalyzer`: the operators with projection maps, which copy the rows of their children:
@@ -400,6 +410,22 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
         if !by_position && (copies || matches!(child.kind, K::Projection { .. })) {
             drop_unread_columns(child, read);
         }
+    }
+}
+
+/// The columns that the expressions of `op` and of the operators below it read.
+fn collect_subtree_columns(op: &mut LogicalOperator, used: &mut HashSet<ColumnBinding>) {
+    for expr in op.expressions_mut() {
+        collect_columns(expr, used);
+    }
+    if let K::Join { conditions, .. } | K::DelimJoin { conditions, .. } | K::MarkJoin { conditions, .. } = &op.kind {
+        for condition in conditions {
+            collect_columns(&condition.left, used);
+            collect_columns(&condition.right, used);
+        }
+    }
+    for child in &mut op.children {
+        collect_subtree_columns(child, used);
     }
 }
 

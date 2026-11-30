@@ -4071,13 +4071,8 @@ impl Binder<'_> {
                     vec![plan],
                 );
             }
-            let projection = LogicalOperator::new(
-                LogicalOperatorKind::Projection {
-                    table_index: binder.generate_table_index(),
-                    expressions: vec![BoundExpr::column_ref(row_id, LogicalType::BIGINT, "rowid")],
-                },
-                vec![plan],
-            );
+            // `Binder::Bind(DeleteStatement)`: the delete reads the row id from its source, which it has as one of its
+            // expressions
             let table_index = binder.generate_table_index();
             let returning = !delete.returning.is_empty();
             let plan = LogicalOperator::new(
@@ -4085,8 +4080,9 @@ impl Binder<'_> {
                     table: table.clone(),
                     table_index,
                     returning,
+                    row_id: Box::new(BoundExpr::column_ref(row_id, LogicalType::BIGINT, "rowid")),
                 },
-                vec![projection],
+                vec![plan],
             );
             if returning {
                 let alias = Self::write_alias(&delete.table, &table);

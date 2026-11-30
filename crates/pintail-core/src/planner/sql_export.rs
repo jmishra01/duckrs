@@ -316,23 +316,75 @@ fn constant_key(bound: &BoundExpr, exported: &Expr) -> bool {
 }
 
 /// The arguments of an aggregate as it was called: a holistic one with several keeps them packed in
-/// one STRUCT of fields `a0`, `a1`, ... (`bind_aggregate`), which SQL spells as the arguments again.
-fn holistic_arguments(a: &BoundAggregate) -> &[BoundExpr] {
-    if let (crate::function::aggregates::AggregateKind::Holistic(_), [packed]) =
-        (&a.function.kind, a.children.as_slice())
-        && let BoundExprKind::Function { function, children, .. } = &packed.kind
-        && function.name == "struct_pack"
-        && children.len() > 1
-        && packed
-            .return_type
-            .struct_children()
-            .iter()
-            .enumerate()
-            .all(|(i, (name, _))| *name == format!("a{i}"))
+/// one STRUCT of fields `a0`, `a1`, ... (`bind_aggregate`), cast to the struct of their types, which SQL spells as
+/// the arguments again. The fraction of a quantile is the DOUBLE (or DOUBLE[]) its overloads take, which is C++'s
+/// bound child; the exact value its rank arithmetic uses stays in the bind data (the packed struct).
+fn holistic_arguments(a: &BoundAggregate) -> Vec<BoundExpr> {
+    let unpacked = |packed: &BoundExpr| -> Option<Vec<BoundExpr>> {
+        // folded to one STRUCT constant: its fields are the constant arguments
+        if let BoundExprKind::Constant(value) = &packed.kind
+            && let pintail_common::value::ValueData::Struct(values) = value.data()
+        {
+            let fields = packed.return_type.struct_children();
+            let named = fields.iter().enumerate().all(|(i, (name, _))| *name == format!("a{i}"));
+            if !named || fields.len() != values.len() || values.len() <= 1 {
+                return None;
+            }
+            return Some(values.iter().map(|value| BoundExpr::constant(value.clone())).collect());
+        }
+        let (inner, target) = match &packed.kind {
+            BoundExprKind::Cast { child, .. } => (&**child, &packed.return_type),
+            _ => (packed, &packed.return_type),
+        };
+        let BoundExprKind::Function { function, children, .. } = &inner.kind else {
+            return None;
+        };
+        let fields = target.struct_children();
+        let named = fields.iter().enumerate().all(|(i, (name, _))| *name == format!("a{i}"));
+        if function.name != "struct_pack" || children.len() <= 1 || !named || fields.len() != children.len() {
+            return None;
+        }
+        Some(
+            children
+                .iter()
+                .zip(fields)
+                .map(|(child, (_, ty))| {
+                    if child.return_type == *ty {
+                        child.clone()
+                    } else {
+                        child.clone().cast_to(ty, false)
+                    }
+                })
+                .collect(),
+        )
+    };
+    let (crate::function::aggregates::AggregateKind::Holistic(_), [packed]) = (&a.function.kind, a.children.as_slice())
+    else {
+        return a.children.clone();
+    };
+    let Some(mut arguments) = unpacked(packed) else {
+        return a.children.clone();
+    };
+    if matches!(a.function.name.as_str(), "quantile_disc" | "quantile_cont" | "quantile")
+        && let [_, fraction] = arguments.as_mut_slice()
     {
-        return children;
+        let target = if matches!(fraction.return_type.id(), LogicalTypeId::List | LogicalTypeId::Array) {
+            LogicalType::list(LogicalType::DOUBLE)
+        } else {
+            LogicalType::DOUBLE
+        };
+        if fraction.return_type != target {
+            // a constant fraction is folded, as the bound child of C++ is
+            *fraction = match &fraction.kind {
+                BoundExprKind::Constant(value) => match crate::function::cast::cast_value(value, &target) {
+                    Ok(cast) => BoundExpr::constant(cast),
+                    Err(_) => fraction.clone().cast_to(&target, false),
+                },
+                _ => fraction.clone().cast_to(&target, false),
+            };
+        }
     }
-    &a.children
+    arguments
 }
 
 fn order_node(modifiers: OrderModifiers, expr: Expr) -> OrderByNode {
@@ -483,12 +535,14 @@ impl Exporter<'_> {
         self.dml(plan, None)
     }
 
-    /// The RETURNING list: the columns of the table by name, and `merge_action`.
+    /// The RETURNING list: the columns of the table by name, and the column the operator adds after them (`rowid`
+    /// of a DELETE, `merge_action` of a MERGE).
     fn returning(
         &mut self,
         table: &TableCatalogEntry,
         table_index: usize,
         returning: Option<(&[BoundExpr], Option<&[String]>)>,
+        extra: Option<(&str, LogicalType)>,
     ) -> Res<Vec<Expr>> {
         let Some((expressions, names)) = returning else {
             return Ok(Vec::new());
@@ -503,13 +557,12 @@ impl Exporter<'_> {
                 ),
             );
         }
-        scope.columns.insert(
-            ColumnBinding::new(table_index, table.columns.len()),
-            (
-                Column::plain(Expr::column(vec!["merge_action".into()])),
-                LogicalType::VARCHAR,
-            ),
-        );
+        if let Some((name, ty)) = extra {
+            scope.columns.insert(
+                ColumnBinding::new(table_index, table.columns.len()),
+                (Column::plain(Expr::column(vec![name.into()])), ty),
+            );
+        }
         let mut list = Vec::new();
         for (i, e) in expressions.iter().enumerate() {
             let mut expr = self.expr(&scope, e)?;
@@ -577,7 +630,7 @@ impl Exporter<'_> {
                     Some(conflict) => Some(self.on_conflict(table, conflict)?),
                     None => None,
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, None)?;
                 let statement = ast::InsertStatement {
                     cte_map: self.take_ctes(),
                     table: self.table_name(table),
@@ -590,16 +643,32 @@ impl Exporter<'_> {
                 };
                 Ok(Some(statement.to_string()))
             }
-            Op::Delete { table, table_index, .. } => {
+            Op::Delete {
+                table,
+                table_index,
+                row_id,
+                ..
+            } => {
+                // `ExportDeleteNode`: the row id is the source's field of the binding the delete reads, named by its
+                // place among the source's fields
+                let BoundExprKind::ColumnRef { binding, depth: 0 } = &row_id.kind else {
+                    return Err("The deleted row-id column was not found in the plan".into());
+                };
                 let child = self.export_child(plan, 0)?;
-                let node = self.query(child);
+                let Some(index) = child.fields.iter().position(|field| field.binding == *binding) else {
+                    return Err("The deleted row-id column was not found in the exported source".into());
+                };
+                let mut select = self.wrap(child);
+                let column = select.columns.swap_remove(index);
+                select.columns = vec![column];
+                let node = finish(select, &[field_name(index)]);
                 let condition = ExprKind::Subquery {
                     subquery: Box::new(SelectStatement { node }),
                     subquery_type: SubqueryType::Any,
                     child: Some(Box::new(Expr::column(vec!["rowid".into()]))),
                     comparison: ComparisonOp::Equal,
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, Some(("rowid", LogicalType::BIGINT)))?;
                 let statement = ast::DeleteStatement {
                     cte_map: self.take_ctes(),
                     table: self.target(table),
@@ -633,7 +702,7 @@ impl Exporter<'_> {
                         Expr::column(vec![alias.clone(), field_name(count - 1)]),
                     ))),
                 };
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(table, *table_index, returning, None)?;
                 let statement = ast::UpdateStatement {
                     cte_map: self.take_ctes(),
                     table: self.target(table),
@@ -710,7 +779,12 @@ impl Exporter<'_> {
                         sql_actions.push((*condition, sql));
                     }
                 }
-                let returning = self.returning(table, *table_index, returning)?;
+                let returning = self.returning(
+                    table,
+                    *table_index,
+                    returning,
+                    Some(("merge_action", LogicalType::VARCHAR)),
+                )?;
                 let statement = ast::MergeStatement {
                     cte_map: self.take_ctes(),
                     target: Box::new(self.target(table)),
@@ -2055,7 +2129,7 @@ impl Exporter<'_> {
 
     fn aggregate_call(&mut self, scope: &Scope, a: &BoundAggregate) -> Res<Expr> {
         let mut args = Vec::new();
-        for c in holistic_arguments(a) {
+        for c in &holistic_arguments(a) {
             args.push(self.expr(scope, c)?);
         }
         let mut function = FunctionExpr::new(a.function.name.clone(), args);
