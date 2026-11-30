@@ -440,12 +440,31 @@ impl Vector {
                 shredded: false,
                 auxiliary: self.auxiliary.clone(),
             },
-            Repr::Flat(_)
+            Repr::Flat(flat)
                 if !matches!(
                     self.physical_type(),
                     PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
                 ) =>
             {
+                // rows that start a word of the buffer (a vector's worth into a larger one): their bytes copied as
+                // they are, and their strings still in the buffer they are in, as a clone's
+                let width = self.physical_type().size();
+                if let Some(data) = (width > 0)
+                    .then(|| flat.data.range(start * width, count * width))
+                    .flatten()
+                {
+                    return Vector {
+                        ty: self.ty.clone(),
+                        repr: Repr::Flat(Flat {
+                            data: Arc::new(data),
+                            validity: flat.validity.slice(start, count),
+                            aux: flat.aux.clone(),
+                            capacity: count,
+                        }),
+                        shredded: false,
+                        auxiliary: self.auxiliary.clone(),
+                    };
+                }
                 let mut result = Vector::new(self.ty.clone(), count);
                 result.copy_range_from(self, start, count, 0, copy::StringCopy::Reference);
                 result

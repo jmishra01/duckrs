@@ -720,6 +720,80 @@ fn finalize_states_typed(
     }
 }
 
+/// [`StateFinalizer::finalize_vector`] of exported counts and sums, whose state is the number they finalize to
+/// (a count of rows, or the sum of at least one: an exported sum of none is NULL): copied from the typed data of the
+/// states into the result, with no state made per row; `None` for the other states and results.
+fn finalize_numbers(
+    kind: AggregateKind,
+    states: &Vector,
+    count: usize,
+    result_type: &LogicalType,
+) -> Result<Option<Vector>> {
+    use AggregateKind::*;
+    fn copy<S: NativeType, T: NativeType>(
+        states: &Vector,
+        count: usize,
+        result_type: &LogicalType,
+        convert: impl Fn(S) -> Result<T>,
+    ) -> Result<Option<Vector>> {
+        let unified = states.to_unified(count);
+        let data = unified.data::<S>();
+        let mut column = Vector::new(result_type.clone(), count.max(1));
+        let mut nulls = Vec::new();
+        let out = column.data_mut::<T>();
+        for (row, out) in out.iter_mut().enumerate().take(count) {
+            let at = unified.sel.get(row);
+            if unified.validity.is_valid(at) {
+                *out = convert(data[at])?;
+            } else {
+                nulls.push(row);
+            }
+        }
+        let validity = column.validity_mut();
+        for row in nulls {
+            validity.set_invalid(row);
+        }
+        Ok(Some(column))
+    }
+    let decimal_limit = || {
+        let max_width = pintail_common::types::decimal::MAX_WIDTH;
+        let scale = result_type.decimal_properties()?.1;
+        (*result_type == LogicalType::decimal(max_width, scale)).then(|| (10u128.pow(max_width as u32), max_width))
+    };
+    let overflow = |max_width| {
+        Error::new(
+            ErrorKind::OutOfRange,
+            format!("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({max_width})"),
+        )
+    };
+    match (kind, states.physical_type(), result_type.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64, _) if *result_type == LogicalType::BIGINT => {
+            copy::<i64, i64>(states, count, result_type, Ok)
+        }
+        (SumInteger | SumNoOverflow, PhysicalType::Int128, _) if *result_type == LogicalType::HUGEINT => {
+            copy::<i128, i128>(states, count, result_type, Ok)
+        }
+        (SumInteger | SumNoOverflow, PhysicalType::Int64, _) if *result_type == LogicalType::HUGEINT => {
+            copy::<i64, i128>(states, count, result_type, |sum| Ok(i128::from(sum)))
+        }
+        (SumDecimal, PhysicalType::Int128, PhysicalType::Int128) => match decimal_limit() {
+            Some((limit, max_width)) => copy::<i128, i128>(states, count, result_type, |sum| {
+                if sum.unsigned_abs() >= limit {
+                    Err(overflow(max_width))
+                } else {
+                    Ok(sum)
+                }
+            }),
+            None => Ok(None),
+        },
+        (SumDecimal, PhysicalType::Int64, PhysicalType::Int128) => match decimal_limit() {
+            Some(_) => copy::<i64, i128>(states, count, result_type, |sum| Ok(i128::from(sum))),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// [`value_to_state_of`] of the first `count` rows of `vector`, a vector of exported states whose
 /// layout is a number ([`export_states_typed`]), read from its typed data; and the rows that are
 /// NULL. `None` for the other states.
@@ -1121,6 +1195,10 @@ impl<'a> StateFinalizer<'a> {
         let (function, result_type, _) = self.resolved()?;
         if function.user.is_some() || function.export.is_some() || result.logical_type() != result_type {
             return Ok(false);
+        }
+        if let Some(column) = finalize_numbers(function.kind, states, count, result_type)? {
+            *result = column;
+            return Ok(true);
         }
         let Some((imported, nulls)) = import_states_typed(function.kind, states, count) else {
             return Ok(false);

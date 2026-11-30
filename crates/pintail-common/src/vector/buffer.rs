@@ -45,6 +45,17 @@ impl DataBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<T>(), len) }
     }
 
+    /// Bytes `from..from + bytes` as a buffer of their own, copied by whole words with no zeroing first, when `from`
+    /// starts a word; `None` otherwise.
+    pub(crate) fn range(&self, from: usize, bytes: usize) -> Option<Self> {
+        if !from.is_multiple_of(16) || from + bytes > self.bytes {
+            return None;
+        }
+        let first = from / 16;
+        let words = self.words.get(first..first + bytes.div_ceil(16))?.to_vec();
+        Some(Self { words, bytes })
+    }
+
     /// Grows to `bytes`, zero-filling the new space.
     pub(crate) fn grow(&mut self, bytes: usize) {
         if bytes > self.bytes {

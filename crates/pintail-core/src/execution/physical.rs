@@ -3598,12 +3598,18 @@ const PARTITIONED_MERGE_GROUPS: usize = 10_000;
 /// together what partitions got.
 const SINK_GROUPS: usize = 1 << 16;
 
-/// How many partitions the groups of threads are merged in: some for each thread, so that threads that finish
-/// theirs take others, a power of two.
+/// How many partitions the groups of threads' tables go into when they leave them, a power of two: many, so that
+/// a partition's table stays small enough for the caches and threads that are slower (efficiency cores) take fewer
+/// of them, as C++ grows its radix bits up to `MAXIMUM_FINAL_SINK_RADIX_BITS` as partitions fill. Partitions with
+/// few groups are put together in one table ([`MIN_MERGE_TASK_GROUPS`]).
 fn merge_partitions() -> usize {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (threads * 2).next_power_of_two()
+    (threads * 2).next_power_of_two().max(64)
 }
+
+/// The fewest groups a thread of the merge puts together at once: adjacent partitions with fewer go to one table,
+/// so that a small aggregate doesn't make a table per partition.
+const MIN_MERGE_TASK_GROUPS: usize = 8192;
 
 /// How many partitions the rows of an aggregate past the memory limit go into.
 const AGGREGATE_PARTITIONS: usize = 64;
@@ -4251,16 +4257,23 @@ impl PhysicalAggregate {
                 })
                 .collect();
         }
-        let partition_of: Vec<usize> = table
+        let partition_of: Vec<u32> = table
             .hashes()
             .iter()
-            .map(|&hash| (hash >> 32) as usize & (partitions - 1))
+            .map(|&hash| ((hash >> 32) as usize & (partitions - 1)) as u32)
             .collect();
-        let mut ids: Vec<Vec<usize>> = vec![Vec::new(); partitions];
-        for (id, &partition) in partition_of.iter().enumerate() {
-            ids[partition].push(id);
+        // each partition's lists as large as they get from the start, so that nothing is copied to grow
+        let mut counts = vec![0usize; partitions];
+        for &partition in &partition_of {
+            counts[partition as usize] += 1;
         }
-        for (part, ids) in state.parts.iter_mut().zip(&ids) {
+        let mut ids: Vec<Vec<usize>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+        for (id, &partition) in partition_of.iter().enumerate() {
+            ids[partition as usize].push(id);
+        }
+        for ((part, ids), &count) in state.parts.iter_mut().zip(&ids).zip(&counts) {
+            part.hashes.reserve(count);
+            part.states.iter_mut().for_each(|states| states.reserve(count));
             for batch in ids.chunks(STANDARD_VECTOR_SIZE) {
                 part.values.push(table.gather(batch));
                 part.hashes.extend(batch.iter().map(|&id| table.hashes()[id]));
@@ -4269,7 +4282,7 @@ impl PhysicalAggregate {
         let states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
         for (i, states) in states.into_iter().enumerate() {
             for (s, &partition) in states.into_iter().zip(&partition_of) {
-                state.parts[partition].states[i].push(s);
+                state.parts[partition as usize].states[i].push(s);
             }
         }
         state.part_groups += table.len();
@@ -4886,16 +4899,29 @@ impl PhysicalAggregate {
                 }
             }
         }
-        let work: Vec<Mutex<Vec<PartData>>> = by_partition.into_iter().map(Mutex::new).collect();
+        // adjacent partitions together until they have enough groups for a table of their own; a group is in one
+        // partition, so a table of several still has each group once
+        let mut tasks: Vec<Vec<PartData>> = Vec::new();
+        let mut task_groups = 0;
+        for parts in by_partition.into_iter().filter(|parts| !parts.is_empty()) {
+            if tasks.is_empty() || task_groups >= MIN_MERGE_TASK_GROUPS {
+                tasks.push(Vec::new());
+                task_groups = 0;
+            }
+            task_groups += parts.iter().map(|part| part.hashes.len()).sum::<usize>();
+            tasks.last_mut().expect("pushed above").extend(parts);
+        }
+        let partitions = tasks.len();
+        let work: Vec<Mutex<Vec<PartData>>> = tasks.into_iter().map(Mutex::new).collect();
         let outputs: Vec<Mutex<Vec<DataChunk>>> = (0..partitions).map(|_| Mutex::default()).collect();
         let next = AtomicUsize::new(0);
         let merge = |parts: Vec<PartData>| -> Result<Vec<DataChunk>> {
             let mut merged = AggregateSinkState::new(types.clone(), &self.aggregates);
-            // room for the most groups the partition can have, up to a few times its largest part
+            // room for every group the parts have, as if none were the same, so that the table grows once
+            // (`GetCapacityForCount(partition.data->Count())`)
             let total: usize = parts.iter().map(|part| part.hashes.len()).sum();
-            let largest = parts.iter().map(|part| part.hashes.len()).max().unwrap_or(0);
             let mut table = GroupTable::new(types.clone())?;
-            table.reserve(total.min(largest * 4));
+            table.reserve(total);
             merged.table = Some(table);
             for part in parts {
                 self.absorb_values(&mut merged, &part.values, &part.hashes, part.states)?;
