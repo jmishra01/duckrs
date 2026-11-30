@@ -299,6 +299,54 @@ pub fn binary_nullable<A: NativeType, B: NativeType, R: NativeType>(
 }
 
 /// Like [`binary_nullable`], but `f` may fail (e.g. overflow); the first error stops execution.
+/// [`binary`] of an operation that can't fail and gives a value for any operands: over flat or constant vectors,
+/// one pass over the rows that the compiler can vectorize, `f` run on NULL rows too, whose results nothing reads.
+/// Other vectors go through [`binary`].
+pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
+    left: &Vector,
+    right: &Vector,
+    result: &mut Vector,
+    count: usize,
+    f: impl Fn(A, B) -> R,
+) {
+    use VectorType::{Constant, Flat};
+    let (lt, rt) = (left.vector_type(), right.vector_type());
+    let flat_or_constant =
+        matches!((lt, rt), (Flat | Constant, Flat | Constant)) && !(lt == Constant && rt == Constant);
+    let constant_null = (lt == Constant && left.is_constant_null()) || (rt == Constant && right.is_constant_null());
+    if !flat_or_constant || constant_null {
+        return binary(left, right, result, count, f);
+    }
+    result.prepare_flat(count);
+    let validity = match (lt, rt) {
+        (Flat, Flat) => and_validity(left.validity(), right.validity(), count),
+        (Flat, _) => left.validity().slice(0, count),
+        _ => right.validity().slice(0, count),
+    };
+    let (a, b) = (left.data::<A>(), right.data::<B>());
+    let out = &mut result.data_mut::<R>()[..count];
+    match (lt, rt) {
+        (Flat, Flat) => {
+            for ((slot, &x), &y) in out.iter_mut().zip(&a[..count]).zip(&b[..count]) {
+                *slot = f(x, y);
+            }
+        }
+        (Flat, _) => {
+            let y = b[0];
+            for (slot, &x) in out.iter_mut().zip(&a[..count]) {
+                *slot = f(x, y);
+            }
+        }
+        _ => {
+            let x = a[0];
+            for (slot, &y) in out.iter_mut().zip(&b[..count]) {
+                *slot = f(x, y);
+            }
+        }
+    }
+    *result.validity_mut() = validity;
+}
+
 pub fn binary_fallible<A: NativeType, B: NativeType, R: NativeType>(
     left: &Vector,
     right: &Vector,

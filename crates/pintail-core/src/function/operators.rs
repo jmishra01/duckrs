@@ -217,6 +217,96 @@ fn binary<T: Arithmetic, OP: BinaryOperator>(args: &DataChunk, result: &mut Vect
     )
 }
 
+/// The integers the operators run on, with their operations wrapping: for operands statistics show don't overflow.
+trait Wrapping: NativeType {
+    fn wrapping_add(self, other: Self) -> Self;
+    fn wrapping_sub(self, other: Self) -> Self;
+    fn wrapping_mul(self, other: Self) -> Self;
+}
+
+macro_rules! wrapping {
+    ($($t:ty),*) => {$(
+        impl Wrapping for $t {
+            fn wrapping_add(self, other: Self) -> Self {
+                <$t>::wrapping_add(self, other)
+            }
+            fn wrapping_sub(self, other: Self) -> Self {
+                <$t>::wrapping_sub(self, other)
+            }
+            fn wrapping_mul(self, other: Self) -> Self {
+                <$t>::wrapping_mul(self, other)
+            }
+        }
+    )*};
+}
+wrapping!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
+
+fn unchecked_add<T: Wrapping>(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    executor::binary_simple::<T, T, T>(args.column(0), args.column(1), result, args.len(), T::wrapping_add);
+    Ok(())
+}
+
+fn unchecked_subtract<T: Wrapping>(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    executor::binary_simple::<T, T, T>(args.column(0), args.column(1), result, args.len(), T::wrapping_sub);
+    Ok(())
+}
+
+fn unchecked_multiply<T: Wrapping>(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    executor::binary_simple::<T, T, T>(args.column(0), args.column(1), result, args.len(), T::wrapping_mul);
+    Ok(())
+}
+
+/// `PropagateNumericStats`' operator without its overflow check for `+`, `-` or `*` of integers or DECIMALs whose
+/// statistics show no row overflows: the same operation on the unscaled values, of the result's physical type as
+/// both operands' are. `None` for other operands: those of other physical types, or DECIMALs of `+` and `-` with
+/// a scale other than the result's (which the bound function lines up).
+pub(crate) fn unchecked_arithmetic(
+    name: &str,
+    result: &LogicalType,
+    arguments: &[LogicalType],
+) -> Option<super::ScalarCallback> {
+    let numeric = |ty: &LogicalType| ty.is_integral() || ty.id() == LogicalTypeId::Decimal;
+    let physical = result.physical_type();
+    if arguments.len() != 2
+        || !numeric(result)
+        || !arguments.iter().all(|ty| numeric(ty) && ty.physical_type() == physical)
+    {
+        return None;
+    }
+    if result.id() == LogicalTypeId::Decimal && matches!(name, "+" | "-") {
+        let scale = decimal_properties(result)?.1;
+        if !arguments
+            .iter()
+            .all(|ty| decimal_properties(ty).is_some_and(|(_, s)| s == scale))
+        {
+            return None;
+        }
+    }
+    macro_rules! pick {
+        ($t:ty) => {
+            match name {
+                "+" => Some(unchecked_add::<$t> as super::ScalarCallback),
+                "-" => Some(unchecked_subtract::<$t> as super::ScalarCallback),
+                "*" => Some(unchecked_multiply::<$t> as super::ScalarCallback),
+                _ => None,
+            }
+        };
+    }
+    match physical {
+        PhysicalType::Int8 => pick!(i8),
+        PhysicalType::Int16 => pick!(i16),
+        PhysicalType::Int32 => pick!(i32),
+        PhysicalType::Int64 => pick!(i64),
+        PhysicalType::Int128 => pick!(i128),
+        PhysicalType::UInt8 => pick!(u8),
+        PhysicalType::UInt16 => pick!(u16),
+        PhysicalType::UInt32 => pick!(u32),
+        PhysicalType::UInt64 => pick!(u64),
+        PhysicalType::UInt128 => pick!(u128),
+        _ => None,
+    }
+}
+
 /// The error of an operation that overflows, apart from the loop, which stays small enough to inline.
 #[cold]
 #[inline(never)]
