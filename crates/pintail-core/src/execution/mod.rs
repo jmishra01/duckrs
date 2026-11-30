@@ -30,6 +30,7 @@ pub mod profiler;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;
+pub(crate) mod workers;
 pub mod zone_map;
 
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind};
@@ -889,16 +890,11 @@ impl Pipeline<'_> {
             }
             self.sink.combine_local_input(self.input, local)
         };
-        std::thread::scope(|scope| {
-            for _ in 0..threads.min(morsels) {
-                scope.spawn(|| {
-                    let run =
-                        || interrupt::with_deadline(deadline, || temporary::with_memory(Arc::clone(&memory), worker));
-                    if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
-                        failed.store(true, Ordering::Relaxed);
-                        error.lock().get_or_insert(failure);
-                    }
-                });
+        workers::scoped(threads.min(morsels), |_| {
+            let run = || interrupt::with_deadline(deadline, || temporary::with_memory(Arc::clone(&memory), worker));
+            if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
+                failed.store(true, Ordering::Relaxed);
+                error.lock().get_or_insert(failure);
             }
         });
         if let Some(profiler) = &query_profiler {

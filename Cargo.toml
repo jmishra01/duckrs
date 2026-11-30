@@ -25,6 +25,7 @@ pintail-parser = { path = "crates/pintail-parser" }
 pintail-tpch = { path = "crates/pintail-tpch" }
 pintail-tpcds = { path = "crates/pintail-tpcds" }
 parking_lot = "0.13"
+rayon = "1.12"
 proptest = "1.12"
 criterion = "0.8"
 clap = { version = "4.6", features = ["derive"] }
