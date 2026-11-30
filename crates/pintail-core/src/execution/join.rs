@@ -417,17 +417,36 @@ fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     }
 }
 
-/// The [`JoinKey::Row`] of the bytes of each string of `vector`, or `None` for a NULL. For one column, the bytes
-/// alone tell the keys apart.
+/// The key of the bytes of each string of `vector`, or `None` for a NULL. For one column, the bytes alone tell the
+/// keys apart. A string of up to 7 bytes is a [`JoinKey::Word`] of its length and bytes, and a longer one a
+/// [`JoinKey::Row`]: equal strings have the same length, so both sides make the same kind of key of them, and a short
+/// string is hashed and compared as a word.
 fn string_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     let format = vector.to_unified(count);
     (0..count)
         .map(|row| {
-            format
-                .is_valid(row)
-                .then(|| JoinKey::Row(RowKey::from_bytes(format.str_at(row))))
+            format.is_valid(row).then(|| {
+                let bytes = format.str_at(row);
+                match pack_short_string(bytes) {
+                    Some(word) => JoinKey::Word(word),
+                    None => JoinKey::Row(RowKey::from_bytes(bytes)),
+                }
+            })
         })
         .collect()
+}
+
+/// A string of at most 7 bytes as one word: its length in the low byte and its bytes above it, so that two such
+/// strings are equal when their words are.
+#[inline]
+fn pack_short_string(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut word = [0u8; 8];
+    word[0] = bytes.len() as u8;
+    word[1..=bytes.len()].copy_from_slice(bytes);
+    Some(u64::from_le_bytes(word))
 }
 
 /// The partition of a key. The tables read the low and the high bits of the hash, so the
@@ -1360,6 +1379,22 @@ impl PhysicalJoin {
             self.join_type,
             JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer
         );
+        // a join that only tells which rows found a match, on keys alone: a row did when its key has a group, which
+        // the table only has with build rows, and no build row needs its flag (only RIGHT and FULL joins read those)
+        if matches!(self.join_type, JoinType::Mark | JoinType::Semi | JoinType::Anti)
+            && self.predicate.is_none()
+            && build.range.is_none()
+            && !self.conditions.is_empty()
+            && self.conditions.iter().all(JoinCondition::is_equality)
+        {
+            for (found, group) in probe.found.iter_mut().zip(&probe.groups) {
+                *found = group.is_some();
+            }
+            let result = self.finish_probe(input, probe, data)?;
+            *slot = None;
+            *kept = None;
+            return Ok((result, OperatorResult::NeedMoreInput));
+        }
         loop {
             let (left, right) = if let Some(index) = &build.range {
                 self.next_range_pairs(index, probe)
