@@ -4437,7 +4437,13 @@ impl PhysicalOperator for PhysicalAggregate {
             && self.aggregates.iter().all(|a| {
                 !a.distinct
                     && a.order_by.is_empty()
-                    && a.function.kind.is_order_independent()
+                    // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
+                    // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
+                    && (a.function.kind.is_order_independent()
+                        || a.function.kind
+                            == crate::function::aggregates::AggregateKind::Holistic(
+                                crate::function::holistic::Holistic::CombineAggr,
+                            ))
                     && a.children.iter().all(parallel_expression)
                     && a.filter.as_ref().is_none_or(parallel_expression)
             })
@@ -4535,6 +4541,30 @@ impl PhysicalOperator for PhysicalAggregate {
     }
     fn source_state(&self) -> SourceState {
         Box::new(0usize)
+    }
+    /// `RadixPartitionedHashTable::GetData` on threads: the chunks the aggregate put out, a morsel each, so that what
+    /// reads them (a filter, a join's build, another aggregate) runs on threads too. Spilled output is aggregated
+    /// partition by partition as it is read, and few chunks are not worth the threads: those stay one source.
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        const PARALLEL_OUTPUT_CHUNKS: usize = 8;
+        if self
+            .spill
+            .as_ref()
+            .is_some_and(|spill| spill.spilled.load(Ordering::Relaxed))
+        {
+            return None;
+        }
+        let mut output = self.output.lock();
+        if output.len() < PARALLEL_OUTPUT_CHUNKS {
+            return None;
+        }
+        let chunks = std::mem::take(&mut *output);
+        let count = chunks.len();
+        Some((Box::new(chunks), count))
+    }
+    fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
+        let chunks = state.downcast_ref::<Vec<DataChunk>>().expect("aggregate output chunks");
+        Ok(chunks.get(index).cloned())
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let next = state.downcast_mut::<usize>().expect("aggregate scan state");
