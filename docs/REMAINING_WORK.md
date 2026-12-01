@@ -334,7 +334,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 7: Optimizer
 
-- [ ] 14. Filter pushdown and pullup (`optimizer/pushdown`: 19 failing, 55.8% pass)
+- [ ] 14. Filter pushdown and pullup (`optimizer/pushdown`: 2 of 44 failing, 2026-12-01)
   - [x] `PushdownOuterJoin`: a filter of `coalesce(l, r)` over the keys of a FULL join's `l = r` goes to both
     sides as a filter of `l` and of `r`; `GenerateEquivalentFilters`: `expr = constant` again for the other
     columns of its equivalence set; an inner join's conditions go through the filter combiner with the filters
@@ -348,7 +348,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
     filter that can throw, kept above a projection, stays above the scan once the projection is pulled up
     (`tuple_cast_pushdown`, `pushdown_safe_decimal_cast`)
   - [ ] `RegexRangeFilter` (needs RE2's `PossibleMatchRange`); `invoke` of a lambda kept as a call
-    (`or_range_merge`); a derived OR filter added again by each pushdown (`join_dependent_filter`)
+    (`or_range_merge`)
+  - [x] `JoinDependentFilterRule` derives the conjuncts of a table that can throw too, as C++ does: only volatile
+    ones are left out (`join_dependent_filter`)
   - [x] OR range merge, monotone preimage, filter reordering (`ExpressionHeuristics`), BETWEEN of a column as two comparisons
   - [x] a filter that can throw stays above the projection of an inlined CTE: `position`/`instr`/`strpos` and a
     string `a[i]` with a constant index cannot throw, as in C++ (`test_no_pushdown_cast_into_cte`)
@@ -389,7 +391,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
     it at bind time (extracts, substring, unary `+`/`-`, `list_value`, ICU date parts of TIMESTAMPTZ)
   - [x] `CanThrow` of aggregates and window functions: `sum`/`avg` of HUGEINT and wide DECIMAL, `string_agg`, the
     `n` variants of min/max/arg_min/arg_max, `ntile`, ... (common subplans, window pushdown)
-- [ ] 15. Statistics propagation (`optimizer/statistics`: 4 failing, 91.8% pass)
+- [ ] 15. Statistics propagation (`optimizer/statistics`: 3 of 52 failing, 2026-12-01)
+  - [x] `json_serialize_plan` writes a table scan as `RemoveUnusedColumns` leaves it: `column_ids` only what it outputs
+    or filters on, with the bindings above renumbered, and without the zone filters of filters statistics removed
+    (`statistics_removed_filter_column_pruning`)
   - [x] `PropagateInputValueStats`: first, last, any_value, arg_min/arg_max and their kin, mode, median and
     the quantiles have the range of their input (cast to their type), as min and max had; the column of an
     aggregate is named by its alias (`BindAggregate`)
@@ -462,7 +467,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     groups skipped by the elements of a LIST and the values of a MAP (`list_contains`, `m[k]`), and by the bloom
     filter of those leaves (`TryGetNestedBloomFilterLeaf`)
   - [ ] EXPLAIN ANALYZE metrics of other operators (EXPLAIN-shape files under `test/optimizer`, `sql/optimizer`)
-- [ ] 16. Join order and cardinality estimation (`optimizer/joins`: 1 failing)
+- [ ] 16. Join order and cardinality estimation (`optimizer/joins`: 1 of 37 failing)
   - [x] NOT LIKE of a column without NULLs keeps 80% of the rows (`test_negated_filter_cardinality`)
   - [x] the filter statistics pass runs only for filters across tables, not for the conditions of inner joins
     (`HasMultiBindingFilter`); a filter across both sides with an IN the rewriter makes a join stays above the
@@ -507,8 +512,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] the ORDER BY of DISTINCT ON inside the DISTINCT (`LogicalDistinct::order_by`), so its keys can be dropped (`remove_redundant_order_keys`)
   - [x] the values aggregates keep for their rows count toward `memory_limit` with the bytes of their strings,
     BLOBs and BITs (`bitagg_memory_limit`)
-  - [ ] EXPLAIN shapes: join-dependent filters, projection placement, filter pullup join order, recursive CTE join
-    order, zone maps of ORs over joins, grouping sets of the common aggregate
+  - [ ] EXPLAIN shapes: projection placement (`projection_placement`), filter pullup join order with
+    `filter_pullup` disabled (`pullup_filters`), both keys of Q20's DELIM join restricting lineitem
+    (`deliminator`, in `planner/subquery.rs`), recursive CTE join order, grouping sets of the common aggregate
   - [x] `duckdb_extensions()`: the default extensions with their aliases, and parquet, json and core_functions as
     statically linked and loaded; an ungrouped aggregate none of whose aggregates are read computes a
     COUNT(*) of its own (`catalog_function_binding`)
