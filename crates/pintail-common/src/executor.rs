@@ -499,6 +499,27 @@ pub fn select<A: NativeType>(
 ) -> (SelectionVector, usize) {
     let mut sel = vec![0u32; count];
     let mut n = 0;
+    // a dictionary of no more entries than rows (a string column read with its dictionary): the predicate once per
+    // entry, and the rows by the entry they have
+    if let Some((dictionary, child)) = input.dictionary()
+        && child.vector_type() == VectorType::Flat
+        && let Some(indices) = dictionary.indices()
+        && indices.len() >= count
+    {
+        let indices = &indices[..count];
+        let entries = indices.iter().max().map_or(0, |&max| max as usize + 1);
+        if entries <= count {
+            let data = child.data::<A>();
+            let validity = child.validity();
+            let keep: Vec<bool> = (0..entries).map(|e| validity.is_valid(e) && pred(data[e])).collect();
+            for (i, &entry) in indices.iter().enumerate() {
+                sel[n] = i as u32;
+                n += usize::from(keep[entry as usize]);
+            }
+            sel.truncate(n);
+            return (SelectionVector::from_vec(sel), n);
+        }
+    }
     if input.vector_type() == VectorType::Flat && input.validity().all_valid() {
         // Branchless: always write the index, advance only on a match.
         for (i, &a) in input.data::<A>()[..count].iter().enumerate() {
