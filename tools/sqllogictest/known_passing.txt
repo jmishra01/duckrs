@@ -1924,6 +1924,7 @@ test/sql/copy/file_size_bytes_existing_target.test
 test/sql/copy/file_size_bytes_tiny_limit.test
 test/sql/copy/filename_pattern_serialization.test
 test/sql/copy/hive_partition_null_overwrite.test
+test/sql/copy/parquet/afl.test
 test/sql/copy/parquet/allow_empty.test
 test/sql/copy/parquet/alltypes-dictionaries.test
 test/sql/copy/parquet/attach_parquet.test
@@ -2017,8 +2018,10 @@ test/sql/copy/parquet/parquet_copy_type_mismatch.test
 test/sql/copy/parquet/parquet_corrupt_metadata.test
 test/sql/copy/parquet/parquet_corrupt_stats.test
 test/sql/copy/parquet/parquet_count_star.test
+test/sql/copy/parquet/parquet_dbp_empty_miniblock.test
 test/sql/copy/parquet/parquet_deep_schema.test
 test/sql/copy/parquet/parquet_deeply_nested_list.test
+test/sql/copy/parquet/parquet_delta_byte_array_length_overflow.test
 test/sql/copy/parquet/parquet_dictionary_zero_sum_aggregate.test
 test/sql/copy/parquet/parquet_empty_enum.test
 test/sql/copy/parquet/parquet_encoding_skip.test
