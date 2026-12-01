@@ -1770,8 +1770,63 @@ impl Binder<'_> {
             "encoding",
             "thousands",
         ];
-        const WRITE_ONLY: [&str; 3] = ["force_quote", "prefix", "suffix"];
+        // and the generic options of a COPY TO (`GetCopyOptions`), all `CopyOptionMode::WRITE_ONLY`
+        const WRITE_ONLY: [&str; 23] = [
+            "force_quote",
+            "prefix",
+            "suffix",
+            "use_tmp_file",
+            "overwrite_or_ignore",
+            "overwrite",
+            "append",
+            "filename_pattern",
+            "file_extension",
+            "per_thread_output",
+            "row_group_size",
+            "row_group_size_bytes",
+            "row_groups_per_file",
+            "file_size_bytes",
+            "partition_by",
+            "order_by",
+            "return_files",
+            "preserve_order",
+            "return_stats",
+            "return_column_types",
+            "write_partition_columns",
+            "write_empty_file",
+            "hive_file_pattern",
+        ];
+        // the generic options of a COPY TO that take a BOOLEAN (`GetCopyOptions`)
+        const BOOLEAN_WRITE_OPTIONS: [&str; 12] = [
+            "use_tmp_file",
+            "overwrite_or_ignore",
+            "overwrite",
+            "append",
+            "per_thread_output",
+            "return_files",
+            "preserve_order",
+            "return_stats",
+            "return_column_types",
+            "write_partition_columns",
+            "write_empty_file",
+            "hive_file_pattern",
+        ];
         for (name, value) in options {
+            // `BindCopyOption`: a string that is no BOOLEAN can't be cast to one
+            if !reading
+                && BOOLEAN_WRITE_OPTIONS.contains(&name.as_str())
+                && value.logical_type().id() == LogicalTypeId::Varchar
+                && crate::function::cast::cast_value(value, &LogicalType::BOOLEAN).is_err()
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "Copy option \"{name}\" expected an argument of type BOOLEAN - the argument \"{}\" of type \
+                         VARCHAR could not be cast as this type",
+                        value.try_to_string().unwrap_or_default()
+                    ),
+                ));
+            }
             if !reading && READ_ONLY.contains(&name.as_str()) {
                 return Err(binder_error(format!(
                     "Option \"{name}\" is not supported for writing - only for reading"
@@ -1969,7 +2024,8 @@ impl Binder<'_> {
             })
         {
             return Err(binder_error(format!(
-                "COPY (FORMAT JSON) parameter {name} expects a VARCHAR argument, but got {}.",
+                "COPY (FORMAT JSON) parameter {} expects a VARCHAR argument, but got {}.",
+                pintail_parser::ast::sql_quoted_identifier(name),
                 value.logical_type()
             )));
         }
@@ -2301,9 +2357,11 @@ impl Binder<'_> {
         let mut header_given = false;
         let mut force_quote = Vec::new();
         let mut compression = Compression::Auto;
-        let bound = self.bind_select_statement(&select)?;
+        let mut bound = self.bind_select_statement(&select)?;
         let copy_options = self.copy_options(info)?;
         let geojson = self.copy_geojson.filter(|_| self.copy_json);
+        // TIMESTAMPFORMAT as given, which the partition values are formatted with
+        let mut raw_timestamp_format = None;
         // `JSONCopyToFormat`: what error messages name it
         let format_name = if geojson.is_some() { "GEOJSON" } else { "JSON" };
         if self.copy_json {
@@ -2314,7 +2372,8 @@ impl Binder<'_> {
                 if geojson.is_some() && column_option {
                     if !value.is_null() && value.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(binder_error(format!(
-                            "COPY (FORMAT {format_name}) parameter {name} expects a VARCHAR argument, but got {}.",
+                            "COPY (FORMAT {format_name}) parameter {} expects a VARCHAR argument, but got {}.",
+                            pintail_parser::ast::sql_quoted_identifier(name),
                             value.logical_type()
                         )));
                     }
@@ -2322,7 +2381,8 @@ impl Binder<'_> {
                 }
                 if value.is_null() {
                     return Err(binder_error(format!(
-                        "COPY (FORMAT {format_name}) parameter {name} cannot be NULL."
+                        "COPY (FORMAT {format_name}) parameter {} cannot be NULL.",
+                        pintail_parser::ast::sql_quoted_identifier(name)
                     )));
                 }
                 let text_option = matches!(
@@ -2338,7 +2398,8 @@ impl Binder<'_> {
                 );
                 if text_option && value.logical_type().id() != LogicalTypeId::Varchar {
                     return Err(binder_error(format!(
-                        "COPY (FORMAT {format_name}) parameter {name} expects a VARCHAR argument, but got {}.",
+                        "COPY (FORMAT {format_name}) parameter {} expects a VARCHAR argument, but got {}.",
+                        pintail_parser::ast::sql_quoted_identifier(name),
                         value.logical_type()
                     )));
                 }
@@ -2442,6 +2503,7 @@ impl Binder<'_> {
                 // `CSVReaderOptions::SetWriteOption`: ISO is the ISO 8601 format with microseconds
                 "timestampformat" | "timestamp_format" => {
                     let format = text(&value)?;
+                    raw_timestamp_format = Some(format.clone());
                     options.timestamp_format = Some(if format.eq_ignore_ascii_case("iso") {
                         "%Y-%m-%dT%H:%M:%S.%fZ".to_string()
                     } else {
@@ -2523,6 +2585,24 @@ impl Binder<'_> {
             options.partitioning.as_mut(),
         )?;
         self.set_max_open_files(options.partitioning.as_mut());
+        // `JSONCopyPartitionColumnExpression`: the formats also apply to the partition values
+        if self.copy_json
+            && let Some(partitioning) = &options.partitioning
+            && (options.date_format.is_some() || raw_timestamp_format.is_some())
+        {
+            let plan = std::mem::replace(
+                &mut bound.plan,
+                LogicalOperator::new(LogicalOperatorKind::DummyScan { table_index: 0 }, vec![]),
+            );
+            bound.plan = self.format_json_partitions(
+                plan,
+                &bound.names,
+                &bound.types,
+                &partitioning.columns,
+                options.date_format.as_deref(),
+                raw_timestamp_format.as_deref(),
+            )?;
+        }
         // `JSONCopyToGeoJSONBind`, over the columns that are written: the partition columns are not, by default
         if geojson.is_some() {
             let written: Vec<(String, LogicalType)> = bound
@@ -2550,6 +2630,7 @@ impl Binder<'_> {
             None => "csv",
         };
         options.output = output.build(options.partitioning.is_some(), per_thread, ordered, Some(format))?;
+        options.output.column_types = output.column_types(&bound.names, &bound.types)?;
         let (result_names, return_type) = copy_result(&options.output);
         let result_types = options.output.types();
         let plan = LogicalOperator::new(
@@ -2569,6 +2650,108 @@ impl Binder<'_> {
             return_type,
         })
     }
+}
+
+impl Binder<'_> {
+    /// `JSONCopyPartitionColumnExpression`: the partition columns go through
+    /// `json_copy_strftime_if_date(x, date_format)` and then
+    /// `json_copy_strftime_if_timestamp(x, timestamp_format)`, so the directories name the formatted values.
+    fn format_json_partitions(
+        &mut self,
+        plan: LogicalOperator,
+        names: &[String],
+        types: &[LogicalType],
+        partitions: &[usize],
+        date_format: Option<&str>,
+        timestamp_format: Option<&str>,
+    ) -> Result<LogicalOperator> {
+        use crate::planner::expression::BoundExpr;
+        let functions = crate::function::BuiltinFunctions::get();
+        let strftime = functions
+            .scalar("strftime")
+            .ok_or_else(|| binder_error("strftime is not registered"))?;
+        let format = |expr: BoundExpr, target: &LogicalType, text: &str| -> Result<BoundExpr> {
+            crate::function::binder::bind_scalar_function(
+                strftime,
+                vec![
+                    expr.cast_to(target, false),
+                    BoundExpr::constant(Value::varchar(text.to_string())),
+                ],
+                false,
+                &crate::execution::expression_executor::try_evaluate_scalar,
+            )
+        };
+        let bindings = plan.column_bindings();
+        let mut expressions = Vec::with_capacity(names.len());
+        for (at, (name, ty)) in names.iter().zip(types).enumerate() {
+            let mut expr = BoundExpr::column_ref(bindings[at], ty.clone(), name.clone());
+            if partitions.contains(&at) {
+                if let Some(text) = date_format
+                    && let Some(target) =
+                        json_format_overload("json_copy_strftime_if_date", &expr.return_type, &[LogicalType::DATE])?
+                {
+                    expr = format(expr, &target, text)?;
+                }
+                if let Some(text) = timestamp_format
+                    && let Some(target) = json_format_overload(
+                        "json_copy_strftime_if_timestamp",
+                        &expr.return_type,
+                        &[
+                            LogicalType::TIMESTAMP,
+                            LogicalType::new(LogicalTypeId::TimestampNs),
+                            LogicalType::new(LogicalTypeId::TimestampTz),
+                            LogicalType::new(LogicalTypeId::TimestampTzNs),
+                        ],
+                    )?
+                {
+                    expr = format(expr, &target, text)?;
+                }
+            }
+            expressions.push(expr.with_alias(name.clone()));
+        }
+        let table_index = self.generate_table_index();
+        Ok(LogicalOperator::new(
+            LogicalOperatorKind::Projection {
+                table_index,
+                expressions,
+            },
+            vec![plan],
+        ))
+    }
+}
+
+/// `MacroFunction::BindMacroFunction` over the overloads `(x, format) AS x` and `(x T, format) AS strftime(x,
+/// format)`: the untyped `x` costs 1000000, a typed one its implicit cast, and the cheapest overload is taken.
+/// Returns the `T` to format as, or none when `x` passes through.
+fn json_format_overload(macro_name: &str, ty: &LogicalType, targets: &[LogicalType]) -> Result<Option<LogicalType>> {
+    const UNTYPED: i64 = 1_000_000;
+    let costs: Vec<(i64, &LogicalType)> = targets
+        .iter()
+        .map(|target| (crate::function::cast_rules::implicit_cast(ty, target), target))
+        .filter(|(cost, _)| *cost >= 0 && *cost <= UNTYPED)
+        .collect();
+    let Some(lowest) = costs.iter().map(|(cost, _)| *cost).min() else {
+        return Ok(None);
+    };
+    let cheapest: Vec<&LogicalType> = costs
+        .iter()
+        .filter(|(cost, _)| *cost == lowest)
+        .map(|(_, target)| *target)
+        .collect();
+    if lowest == UNTYPED || cheapest.len() > 1 {
+        let mut message = format!(
+            "Macro {macro_name}() has multiple overloads that match the supplied arguments.\nIn order to select one, \
+             please supply all arguments by name, and/or add explicit type casts.\nCandidate macros:"
+        );
+        if lowest == UNTYPED {
+            message += &format!("\n\t{macro_name}(x, format)");
+        }
+        for target in &cheapest {
+            message += &format!("\n\t{macro_name}(x {target}, format)");
+        }
+        return Err(binder_error(message));
+    }
+    Ok(Some(cheapest[0].clone()))
 }
 
 /// The options of a COPY TO that write a directory of hive partitions (`PARTITION_BY` and friends).
@@ -3222,6 +3405,7 @@ pub(super) fn parse_bytes_argument(name: &str, value: &Value) -> Result<usize> {
 pub(super) struct OutputOptionsBuilder {
     return_files: bool,
     return_stats: bool,
+    return_column_types: bool,
     write_empty_file: Option<bool>,
 }
 
@@ -3230,6 +3414,7 @@ impl OutputOptionsBuilder {
         match name {
             "return_files" => self.return_files = is_true(value, name)?,
             "return_stats" => self.return_stats = is_true(value, name)?,
+            "return_column_types" => self.return_column_types = is_true(value, name)?,
             "write_empty_file" => self.write_empty_file = Some(is_true(value, name)?),
             _ => return Ok(false),
         }
@@ -3278,26 +3463,55 @@ impl OutputOptionsBuilder {
             return_files: self.return_files,
             return_stats: self.return_stats,
             write_empty_file,
+            column_types: None,
         })
+    }
+
+    /// `RETURN_COLUMN_TYPES`: the query's columns as the copy writes their names (`DeduplicateColumns`), with their
+    /// types before the copy function changes any (a CSV writes VARCHARs)
+    pub(super) fn column_types(&self, names: &[String], types: &[LogicalType]) -> Result<Option<Value>> {
+        if !self.return_column_types {
+            return Ok(None);
+        }
+        let columns = unique_names(names)
+            .into_iter()
+            .zip(types)
+            .map(|(name, ty)| {
+                Value::struct_value(vec![
+                    ("name".to_string(), Value::varchar(name)),
+                    ("type".to_string(), super::expression::type_value(ty)),
+                ])
+            })
+            .collect();
+        let element = LogicalType::struct_type(vec![
+            ("name".to_string(), LogicalType::VARCHAR),
+            ("type".to_string(), LogicalType::new(LogicalTypeId::Type)),
+        ]);
+        Ok(Some(Value::list(element, columns)?))
     }
 }
 
-/// What a COPY TO returns: its `Count`, and with RETURN_FILES its `Files`.
+/// What a COPY TO returns: its `Count`, with RETURN_FILES its `Files`, and with RETURN_COLUMN_TYPES its `columns`
+/// (`GetCopyFunctionReturnNames`).
 pub(super) fn copy_result(output: &crate::execution::parquet::CopyOutputOptions) -> (Vec<String>, StatementReturnType) {
-    if output.return_stats {
-        return (
+    let (mut names, return_type) = if output.return_stats {
+        (
             crate::execution::parquet::CopyOutputOptions::stats_names(),
             StatementReturnType::QueryResult,
-        );
-    }
-    if output.return_files {
+        )
+    } else if output.return_files {
         (
             vec!["Count".to_string(), "Files".to_string()],
             StatementReturnType::QueryResult,
         )
     } else {
         (vec!["Count".to_string()], StatementReturnType::ChangedRows)
+    };
+    if output.column_types.is_some() {
+        names.push("columns".to_string());
+        return (names, StatementReturnType::QueryResult);
     }
+    (names, return_type)
 }
 
 /// The names COPY TO writes: `QueryResult::DeduplicateColumns` of the select list.
