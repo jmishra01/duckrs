@@ -1183,7 +1183,7 @@ fn compared_expression(filter: &BoundExpr) -> Option<&BoundExpr> {
             left,
             right,
         } => (vec![&**left, &**right], false),
-        BoundExprKind::Between { input, lower, upper } => (vec![&**input, &**lower, &**upper], true),
+        BoundExprKind::Between { input, lower, upper, .. } => (vec![&**input, &**lower, &**upper], true),
         BoundExprKind::Operator {
             op: BoundOperator::In,
             children,

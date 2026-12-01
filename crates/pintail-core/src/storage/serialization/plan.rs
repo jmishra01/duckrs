@@ -564,10 +564,16 @@ impl PlanWriter {
                 let right = |s: &mut BinarySerializer| self.expr(s, right);
                 self.function_expr(s, ty, alias, return_type, &[&left, &right], &function, true);
             }
-            BoundExprKind::Between { input, lower, upper } => {
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
                 let data = |s: &mut BinarySerializer| {
-                    s.write_property(100, "lower_inclusive", &true);
-                    s.write_property(101, "upper_inclusive", &true);
+                    s.write_property(100, "lower_inclusive", lower_inclusive);
+                    s.write_property(101, "upper_inclusive", upper_inclusive);
                 };
                 let arguments = [
                     input.return_type.clone(),

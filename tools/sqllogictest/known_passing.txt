@@ -2134,6 +2134,7 @@ test/sql/copy/parquet/writer/parquet_encoding_stats.test
 test/sql/copy/parquet/writer/parquet_test_all_types.test
 test/sql/copy/parquet/writer/parquet_timetz_metadata.test
 test/sql/copy/parquet/writer/parquet_timetz_roundtrip.test
+test/sql/copy/parquet/writer/parquet_union_list.test
 test/sql/copy/parquet/writer/parquet_write_booleans.test
 test/sql/copy/parquet/writer/parquet_write_compact_vectors.test
 test/sql/copy/parquet/writer/parquet_write_compression_level.test
@@ -2195,6 +2196,7 @@ test/sql/copy/partitioned/partitioned_row_group_size_bytes_boundary.test
 test/sql/copy/partitioned/partitioned_window.test
 test/sql/copy/partitioned/partitioned_write_backpressure.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
+test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test
 test/sql/copy/return_stats_all_null_row_group.test
 test/sql/copy/return_stats_extra_info.test
@@ -2391,6 +2393,7 @@ test/sql/export/parquet/export_parquet_json.test
 test/sql/export/parquet/export_parquet_list.test
 test/sql/export/parquet/export_parquet_map.test
 test/sql/export/parquet/export_parquet_struct.test
+test/sql/export/parquet/export_parquet_union.test
 test/sql/export/parquet_export.test
 test/sql/extensions/concurrent_failed_aliased_load.test
 test/sql/extensions/require_direct_load.test
@@ -3406,6 +3409,7 @@ test/sql/optimizer/expression/enum_full_domain_fold_guard.test
 test/sql/optimizer/expression/list_comprehension_casts.test
 test/sql/optimizer/expression/list_comprehension_rewrite.test
 test/sql/optimizer/expression/not_constant_or_null.test
+test/sql/optimizer/expression/test_between_tostring.test
 test/sql/optimizer/expression/test_casting_negative_integer_to_bit.test
 test/sql/optimizer/expression/test_common_aggregate.test
 test/sql/optimizer/expression/test_comparison_simplification.test
@@ -5382,6 +5386,7 @@ test/sql/types/uhugeint/uhugeint_literal.test
 test/sql/types/uhugeint/uhugeint_multiply.test
 test/sql/types/uhugeint/uhugeint_subtract_overflow.test
 test/sql/types/uhugeint/uhugeint_try_cast.test
+test/sql/types/union/struct_to_json_union.test
 test/sql/types/union/struct_to_union.test
 test/sql/types/union/struct_to_union_try_cast.test
 test/sql/types/union/union_aggregate.test

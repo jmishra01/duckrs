@@ -489,8 +489,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `DUPLICATE_GROUPS` (`RemoveDuplicateGroups`): a group of the same column as an earlier one goes, and so does
     one computed of a single column that is a group (not of floats or intervals), computed again in a projection
     above the aggregate
-  - [ ] a BETWEEN with exclusive bounds, printed as two comparisons in one (`test_between_tostring`);
-    `RECURSIVE_KEY_JOIN` (`test_row_comparison_simplification`); LATERAL with grouping sets is not decorrelated
+  - [x] a BETWEEN with exclusive bounds (`BoundBetweenExpression`'s `lower_inclusive` / `upper_inclusive`): the
+    filter combiner folds `x > 1 AND x < 8` into one, printed as its two comparisons (`BetweenToString`), and the
+    logical EXPLAIN keeps a filter's outer parentheses for JSON (`test_between_tostring`)
+  - [ ] `RECURSIVE_KEY_JOIN` (`test_row_comparison_simplification`); LATERAL with grouping sets is not decorrelated
     (`common_aggregate_positional_consumers`); `json_serialize_plan` (`materialized_cte_column_count`)
   - [x] `CastCanThrow` of nested, DECIMAL and timestamp casts; `x * 0` and `x // 0` (`ArithmeticSimplificationRule`);
     `prefix` decided by statistics only in a one-column filter on a scan; empty statistics fold no `constant_or_null`
@@ -511,7 +513,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
     statically linked and loaded; an ungrouped aggregate none of whose aggregates are read computes a
     COUNT(*) of its own (`catalog_function_binding`)
   - [ ] named table function arguments (`materialized_cte_column_count`)
-- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 62 failing, 63.7% pass)
+- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 10 failing of 185, 94.4% pass)
+  - [ ] what the 10 still need (2026-12-01): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
+    volatile aggregate filters computed in a projection below the ungrouped aggregate, which EXPLAIN shows from
+    the physical plan (`cse_volatile_aggregate_filter`); RE2's `PossibleMatchRange` (`regex_range_filter`);
+    `RECURSIVE_KEY_JOIN` (`test_row_comparison_simplification`); the recursive CTE build and its log
+    (`test_common_subplan_repeatability_logging`); storage pruning and I/O metrics (`nested_null_segment_pruning`,
+    `pushdown_extract_reapplied`, `test_rowid_vector_pruning_prefetch`); EXPLAIN ANALYZE of string statistics
+    (`string_stats_merge`); join filters through a secure view (`secure_view_join_filter_pushdown`)
   - [x] common subplans: a `sum` statistics made a `sum_no_overflow` can't throw, and combines with other
     aggregates as C++, which shares subplans before statistics, has it (`test_common_subplan_matching_plan`);
     `pragma_table_info` / `pragma_show` of a view or of what isn't a table of the catalog is volatile and not

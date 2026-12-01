@@ -1398,14 +1398,22 @@ impl StatisticsPropagator {
 
     /// `PropagateExpression(BoundBetweenExpression)`.
     fn between(&mut self, expr: &mut BoundExpr, in_filter: bool) -> Stats {
-        let BoundExprKind::Between { input, lower, upper } = &mut expr.kind else {
+        let BoundExprKind::Between {
+            input,
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } = &mut expr.kind
+        else {
             unreachable!()
         };
+        let (lower_op, upper_op) = between_ops(*lower_inclusive, *upper_inclusive);
         let input_stats = self.expression(input, false);
         let lower_stats = self.expression(lower, false);
         let upper_stats = self.expression(upper, false);
-        let above = decide(ComparisonOp::GreaterThanOrEqual, &input_stats, &lower_stats);
-        let below = decide(ComparisonOp::LessThanOrEqual, &input_stats, &upper_stats);
+        let above = decide(lower_op, &input_stats, &lower_stats);
+        let below = decide(upper_op, &input_stats, &upper_stats);
         let bounds_cross = !lower_stats.can_be_null
             && !upper_stats.can_be_null
             && decide(ComparisonOp::LessThanOrEqual, &lower_stats, &upper_stats) == Some(false);
@@ -1432,8 +1440,8 @@ impl StatisticsPropagator {
         // one side is settled: what is left is the other comparison
         if !input_stats.can_be_null {
             let remaining = match (above, below) {
-                (Some(true), _) if !lower_stats.can_be_null => Some((ComparisonOp::LessThanOrEqual, upper.clone())),
-                (_, Some(true)) if !upper_stats.can_be_null => Some((ComparisonOp::GreaterThanOrEqual, lower.clone())),
+                (Some(true), _) if !lower_stats.can_be_null => Some((upper_op, upper.clone())),
+                (_, Some(true)) if !upper_stats.can_be_null => Some((lower_op, lower.clone())),
                 _ => None,
             };
             if let Some((op, bound)) = remaining {
@@ -2644,10 +2652,17 @@ impl StatisticsPropagator {
                     }
                 }
             }
-            BoundExprKind::Between { input, lower, upper } => {
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
                 if let BoundExprKind::ColumnRef { binding, depth: 0 } = &input.kind {
-                    self.update_with_value(ComparisonOp::GreaterThanOrEqual, *binding, lower);
-                    self.update_with_value(ComparisonOp::LessThanOrEqual, *binding, upper);
+                    let (lower_op, upper_op) = between_ops(*lower_inclusive, *upper_inclusive);
+                    self.update_with_value(lower_op, *binding, lower);
+                    self.update_with_value(upper_op, *binding, upper);
                 }
             }
             BoundExprKind::Operator { op, children } => {
@@ -4616,4 +4631,20 @@ fn contains_throwing_variant_cast(expr: &BoundExpr) -> bool {
         return true;
     }
     expr.children().into_iter().any(contains_throwing_variant_cast)
+}
+
+/// `BoundBetweenExpression::LowerComparisonType` / `UpperComparisonType`.
+fn between_ops(lower_inclusive: bool, upper_inclusive: bool) -> (ComparisonOp, ComparisonOp) {
+    (
+        if lower_inclusive {
+            ComparisonOp::GreaterThanOrEqual
+        } else {
+            ComparisonOp::GreaterThan
+        },
+        if upper_inclusive {
+            ComparisonOp::LessThanOrEqual
+        } else {
+            ComparisonOp::LessThan
+        },
+    )
 }

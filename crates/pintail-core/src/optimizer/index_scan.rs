@@ -67,13 +67,20 @@ fn probe_of(key: &BoundExpr, conjuncts: &[BoundExpr]) -> Option<Probe> {
     let mut probe = Probe::default();
     let mut unused = false;
     for conjunct in conjuncts {
-        if let BoundExprKind::Between { input, lower, upper } = &conjunct.kind {
+        if let BoundExprKind::Between {
+            input,
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } = &conjunct.kind
+        {
             match (&lower.kind, &upper.kind) {
                 (BoundExprKind::Constant(low), BoundExprKind::Constant(high))
                     if same_expression(input, key) && !low.is_null() && !high.is_null() =>
                 {
-                    probe.low = Some((low.clone(), true));
-                    probe.high = Some((high.clone(), true));
+                    probe.low = Some((low.clone(), *lower_inclusive));
+                    probe.high = Some((high.clone(), *upper_inclusive));
                 }
                 _ => unused = true,
             }

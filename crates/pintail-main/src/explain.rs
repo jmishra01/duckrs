@@ -164,8 +164,16 @@ fn aggregate_text(aggregate: &BoundAggregate) -> String {
 fn scan_filter_lines_marked(filters: &[(BoundExpr, bool)]) -> String {
     use pintail_core::planner::expression::BoundExprKind as E;
     let text = |filter: &BoundExpr| match &filter.kind {
-        E::Between { input, lower, upper } if matches!(input.kind, E::ColumnRef { .. }) => {
-            format!("({input} >= {lower}) AND ({input} <= {upper})")
+        E::Between {
+            input,
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } if matches!(input.kind, E::ColumnRef { .. }) => {
+            let lower_op = if *lower_inclusive { ">=" } else { ">" };
+            let upper_op = if *upper_inclusive { "<=" } else { "<" };
+            format!("({input} {lower_op} {lower}) AND ({input} {upper_op} {upper})")
         }
         _ => filter_text(filter),
     };
@@ -682,8 +690,13 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             info
         }
         K::Filter { expressions } => {
-            let key = if physical { "Expression" } else { "Expressions" };
-            entry(key, lines(expressions.iter().map(filter_text)))
+            if physical {
+                entry("Expression", lines(expressions.iter().map(filter_text)))
+            } else {
+                // `LogicalOperator::ParamsToString` keeps the parentheses, which only the text renderer strips
+                // (`StripOuterParens`): JSON shows `((n > 1) AND (n < 8))`
+                entry("Expressions", lines(expressions.iter().map(|e| e.to_string())))
+            }
         }
         K::Projection { expressions, .. } => {
             if physical {

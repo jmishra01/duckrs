@@ -124,9 +124,11 @@ fn range(expr: &BoundExpr) -> Option<(BoundExpr, RangeBound, RangeBound)> {
             input,
             lower: low,
             upper: high,
+            lower_inclusive,
+            upper_inclusive,
         } => {
-            let lower = bound(low, input, true)?;
-            let upper = bound(high, input, true)?;
+            let lower = bound(low, input, *lower_inclusive)?;
+            let upper = bound(high, input, *upper_inclusive)?;
             Some(((**input).clone(), lower, upper))
         }
         BoundExprKind::Conjunction { and: true, children } => {
@@ -239,7 +241,7 @@ fn make_range(input: &BoundExpr, lower: &RangeBound, upper: &RangeBound) -> Boun
         (None, _) => comparison(upper_op, input, upper),
         (_, None) => comparison(lower_op, input, lower),
         (Some(low), Some(high)) => {
-            if matches!(input.kind, BoundExprKind::ColumnRef { .. }) || !(lower.inclusive && upper.inclusive) {
+            if matches!(input.kind, BoundExprKind::ColumnRef { .. }) {
                 BoundExpr::new(
                     BoundExprKind::Conjunction {
                         and: true,
@@ -253,6 +255,8 @@ fn make_range(input: &BoundExpr, lower: &RangeBound, upper: &RangeBound) -> Boun
                         input: Box::new(input.clone()),
                         lower: Box::new(BoundExpr::constant(low.clone())),
                         upper: Box::new(BoundExpr::constant(high.clone())),
+                        lower_inclusive: lower.inclusive,
+                        upper_inclusive: upper.inclusive,
                     },
                     pintail_common::types::LogicalType::BOOLEAN,
                 )
