@@ -1029,15 +1029,29 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             input: value,
             lower,
             upper,
+            lower_inclusive,
+            upper_inclusive,
         } => {
             let (v, l, u) = (execute(value, input)?, execute(lower, input)?, execute(upper, input)?);
             if v.logical_type().id() == LogicalTypeId::SqlNull {
                 return Ok(Vector::constant(&Value::null(LogicalType::BOOLEAN)));
             }
+            let (lower_op, upper_op) = (
+                if *lower_inclusive {
+                    ComparisonType::GreaterThanOrEqual
+                } else {
+                    ComparisonType::GreaterThan
+                },
+                if *upper_inclusive {
+                    ComparisonType::LessThanOrEqual
+                } else {
+                    ComparisonType::LessThan
+                },
+            );
             let mut at_least = Vector::new(LogicalType::BOOLEAN, count.max(1));
-            compare(&v, &l, &mut at_least, count, ComparisonType::GreaterThanOrEqual)?;
+            compare(&v, &l, &mut at_least, count, lower_op)?;
             let mut at_most = Vector::new(LogicalType::BOOLEAN, count.max(1));
-            compare(&v, &u, &mut at_most, count, ComparisonType::LessThanOrEqual)?;
+            compare(&v, &u, &mut at_most, count, upper_op)?;
             Ok(conjunction(&[at_least, at_most], true, count))
         }
         BoundExprKind::Case { checks, else_expr } => execute_case(checks, else_expr, &expr.return_type, input),
@@ -1333,9 +1347,16 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
             input: value,
             lower,
             upper,
+            lower_inclusive,
+            upper_inclusive,
         } => match value.kind {
             BoundExprKind::Reference(column) if constant(lower) && constant(upper) => {
-                (column, C::GreaterThanOrEqual, lower.as_ref(), Some(upper.as_ref()))
+                let op = if *lower_inclusive {
+                    C::GreaterThanOrEqual
+                } else {
+                    C::GreaterThan
+                };
+                (column, op, lower.as_ref(), Some((upper.as_ref(), *upper_inclusive)))
             }
             _ => return Ok(None),
         },
@@ -1344,9 +1365,11 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
     let values = input.column(column);
     let count = input.len();
     let low = execute(low, input)?;
-    let high = high.map(|high| execute(high, input)).transpose()?;
+    let high = high
+        .map(|(high, inclusive)| execute(high, input).map(|high| (high, inclusive)))
+        .transpose()?;
     let same_type = |v: &Vector| v.logical_type() == values.logical_type();
-    if !same_type(&low) || !high.as_ref().is_none_or(same_type) {
+    if !same_type(&low) || !high.as_ref().is_none_or(|(high, _)| same_type(high)) {
         return Ok(None);
     }
     fn run<T: NativeType + PartialOrd>(
@@ -1354,7 +1377,7 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
         count: usize,
         op: C,
         low: &Vector,
-        high: Option<&Vector>,
+        high: Option<&(Vector, bool)>,
     ) -> Option<(SelectionVector, usize)> {
         let constant = |v: &Vector| {
             let unified = v.to_unified(1);
@@ -1362,9 +1385,14 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
             unified.validity.is_valid(at).then(|| unified.data::<T>()[at])
         };
         let low = constant(low)?;
-        if let Some(high) = high {
+        if let Some((high, upper_inclusive)) = high {
             let high = constant(high)?;
-            return Some(executor::select::<T>(values, count, |a| a >= low && a <= high));
+            return Some(match (op == C::GreaterThanOrEqual, *upper_inclusive) {
+                (true, true) => executor::select::<T>(values, count, |a| a >= low && a <= high),
+                (true, false) => executor::select::<T>(values, count, |a| a >= low && a < high),
+                (false, true) => executor::select::<T>(values, count, |a| a > low && a <= high),
+                (false, false) => executor::select::<T>(values, count, |a| a > low && a < high),
+            });
         }
         Some(match op {
             C::Equal => executor::select::<T>(values, count, |a| a == low),

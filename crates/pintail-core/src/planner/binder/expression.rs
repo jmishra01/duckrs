@@ -4190,6 +4190,8 @@ impl Binder<'_> {
                 input: Box::new(input),
                 lower: Box::new(lower),
                 upper: Box::new(upper),
+                lower_inclusive: true,
+                upper_inclusive: true,
             },
             LogicalType::BOOLEAN,
         ))

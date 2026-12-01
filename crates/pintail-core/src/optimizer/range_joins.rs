@@ -190,17 +190,30 @@ fn extract(op: &mut LogicalOperator) {
     let mut residual = Vec::new();
     for conjunct in conjuncts {
         let pieces = match conjunct.kind {
-            BoundExprKind::Between { input, lower, upper } if matches!(input.kind, BoundExprKind::ColumnRef { .. }) => {
-                let pieces = vec![
-                    comparison(ComparisonOp::GreaterThanOrEqual, (*input).clone(), *lower.clone()),
-                    comparison(ComparisonOp::LessThanOrEqual, (*input).clone(), *upper.clone()),
-                ];
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } if matches!(input.kind, BoundExprKind::ColumnRef { .. }) => {
+                let BoundExprKind::Conjunction { children: pieces, .. } =
+                    BoundExpr::between_comparisons(&input, &lower, &upper, lower_inclusive, upper_inclusive).kind
+                else {
+                    unreachable!("two comparisons")
+                };
                 // only when the two of them are conditions: otherwise it stays as it was
                 if pieces.iter().all(|p| create_condition(p, &left, &right).is_some()) {
                     pieces
                 } else {
                     residual.push(BoundExpr {
-                        kind: BoundExprKind::Between { input, lower, upper },
+                        kind: BoundExprKind::Between {
+                            input,
+                            lower,
+                            upper,
+                            lower_inclusive,
+                            upper_inclusive,
+                        },
                         ..conjunct
                     });
                     continue;

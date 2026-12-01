@@ -1558,7 +1558,14 @@ fn not_conjunction_simplification(expr: &mut BoundExpr) -> bool {
         return false;
     }
     // C++ binds BETWEEN as `input >= lower AND input <= upper`
-    if let BoundExprKind::Between { input, lower, upper } = &children[0].kind {
+    if let BoundExprKind::Between {
+        input,
+        lower,
+        upper,
+        lower_inclusive,
+        upper_inclusive,
+    } = &children[0].kind
+    {
         let compare = |op, left: &BoundExpr, right: &BoundExpr| {
             BoundExpr::new(
                 BoundExprKind::Comparison {
@@ -1569,10 +1576,17 @@ fn not_conjunction_simplification(expr: &mut BoundExpr) -> bool {
                 LogicalType::BOOLEAN,
             )
         };
-        let either = vec![
-            compare(ComparisonOp::LessThan, input, lower),
-            compare(ComparisonOp::GreaterThan, input, upper),
-        ];
+        let below = if *lower_inclusive {
+            ComparisonOp::LessThan
+        } else {
+            ComparisonOp::LessThanOrEqual
+        };
+        let above = if *upper_inclusive {
+            ComparisonOp::GreaterThan
+        } else {
+            ComparisonOp::GreaterThanOrEqual
+        };
+        let either = vec![compare(below, input, lower), compare(above, input, upper)];
         *expr = BoundExpr::new(
             BoundExprKind::Conjunction {
                 and: false,
@@ -1704,13 +1718,17 @@ pub(crate) fn expressions_equal(a: &BoundExpr, b: &BoundExpr) -> bool {
                 input: i,
                 lower: l,
                 upper: u,
+                lower_inclusive: li,
+                upper_inclusive: ui,
             },
             K::Between {
                 input: j,
                 lower: m,
                 upper: v,
+                lower_inclusive: lj,
+                upper_inclusive: uj,
             },
-        ) => expressions_equal(i, j) && expressions_equal(l, m) && expressions_equal(u, v),
+        ) => li == lj && ui == uj && expressions_equal(i, j) && expressions_equal(l, m) && expressions_equal(u, v),
         (
             K::Function {
                 function: f,

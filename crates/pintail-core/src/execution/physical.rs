@@ -1106,9 +1106,15 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
                 input,
                 lower: low,
                 upper: high,
+                lower_inclusive,
+                upper_inclusive,
             } if column_of(input, position) => {
-                *lower = (*lower).max(constant_of(low, input)?);
-                *upper = (*upper).min(constant_of(high, input)?);
+                let low = constant_of(low, input)?;
+                let high = constant_of(high, input)?;
+                let low = if *lower_inclusive { low } else { low.checked_add(1)? };
+                let high = if *upper_inclusive { high } else { high.checked_sub(1)? };
+                *lower = (*lower).max(low);
+                *upper = (*upper).min(high);
                 Some(())
             }
             BoundExprKind::Comparison { op, left, right } => {

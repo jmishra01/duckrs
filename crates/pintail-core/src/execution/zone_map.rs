@@ -1661,12 +1661,28 @@ impl Group<'_> {
                 let before = max < prefix;
                 after || before
             }
-            BoundExprKind::Between { input, lower, upper } => {
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
                 let bound = |bound: &BoundExpr, op| match &bound.kind {
                     BoundExprKind::Constant(constant) => self.comparison_fails(op, input, constant),
                     _ => false,
                 };
-                bound(lower, ComparisonOp::GreaterThanOrEqual) || bound(upper, ComparisonOp::LessThanOrEqual)
+                let lower_op = if *lower_inclusive {
+                    ComparisonOp::GreaterThanOrEqual
+                } else {
+                    ComparisonOp::GreaterThan
+                };
+                let upper_op = if *upper_inclusive {
+                    ComparisonOp::LessThanOrEqual
+                } else {
+                    ComparisonOp::LessThan
+                };
+                bound(lower, lower_op) || bound(upper, upper_op)
             }
             BoundExprKind::Operator { op, children } => {
                 let zone = match children.first().map(|c| &c.kind) {
