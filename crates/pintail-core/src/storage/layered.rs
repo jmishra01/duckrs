@@ -222,6 +222,18 @@ impl TableSource for LayeredTable {
         Ok(DataChunk::from_columns(vectors, rows))
     }
 
+    fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
+        if let Some(base) = self.in_base(column, group) {
+            return match self.alive_rows(group) {
+                None => self.base.fetch_rows_of_part(group, base, rows),
+                Some(alive) => {
+                    let rows: Vec<u32> = rows.iter().map(|row| alive[*row as usize]).collect();
+                    self.base.fetch_rows_of_part(group, base, &rows)
+                }
+            };
+        }
+        self.fetch_rows(group, column, rows)
+    }
     fn fetch_rows(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
         if let Some(base) = self.in_base(column, group) {
             return match self.alive_rows(group) {

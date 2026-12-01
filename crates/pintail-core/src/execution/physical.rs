@@ -712,7 +712,7 @@ impl PhysicalTableScan {
         if self.filter.is_some() {
             let group_rows = state.source.group_rows(index);
             let rows = group_rows.min(state.rows.saturating_sub(group_start));
-            return self.scan_group_filtered(&*state.source, index, group_start, rows, &state.ids, emit);
+            return self.scan_group_filtered(&*state.source, index, group_start, rows, 0..rows, &state.ids, emit);
         }
         // the vectors that stand for columns nothing reads, made here rather than cloned from those the threads share:
         // a vector's clone counts in its buffer, which all threads would count in at once, chunk after chunk
@@ -843,6 +843,7 @@ impl PhysicalTableScan {
         group: usize,
         first_row: usize,
         group_rows: usize,
+        part: std::ops::Range<usize>,
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
@@ -917,13 +918,15 @@ impl PhysicalTableScan {
                     numbers.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
                     Ok(numbers)
                 }
+                // a part of the group reads only its rows, which the threads of the other parts don't
+                column if part.len() < group_rows => source.fetch_rows_of_part(group, column, selection),
                 column => source.fetch_rows(group, column, selection),
             }
         };
         // the vectors whose row ids the filters rule out are not read
-        let mut rows: Vec<u32> = Vec::with_capacity(group_rows);
-        for start in (0..group_rows).step_by(STANDARD_VECTOR_SIZE) {
-            let count = STANDARD_VECTOR_SIZE.min(group_rows - start);
+        let mut rows: Vec<u32> = Vec::with_capacity(part.len());
+        for start in part.clone().step_by(STANDARD_VECTOR_SIZE) {
+            let count = STANDARD_VECTOR_SIZE.min(part.end - start);
             if !self.vector_skips(ids, first_row + start, count) {
                 rows.extend(start as u32..(start + count) as u32);
             }
@@ -1287,6 +1290,26 @@ impl PhysicalOperator for PhysicalTableScan {
         // part `part` of the group's chunks, those of the parts before it coming first, so that the morsels keep the
         // order of the rows
         let (group, part) = (index / state.parts, index % state.parts);
+        // a filter reads only the rows the conjuncts before it kept: of a table of so few groups that most threads
+        // would wait for those reading them, each morsel filters its own vectors of the group, as many as it would
+        // have had of the chunks, reading only their rows (which costs more per row than a group read whole)
+        if self.filter.is_some() && state.shared.len() * 2 <= super::temporary::current().threads().max(1) {
+            if !state.groups.get(group).is_none_or(|g| *g) {
+                return Ok(());
+            }
+            let group_start = state.starts[group];
+            let rows = state
+                .source
+                .group_rows(group)
+                .min(state.rows.saturating_sub(group_start));
+            let vectors = rows.div_ceil(STANDARD_VECTOR_SIZE);
+            let from = (part * vectors / state.parts * STANDARD_VECTOR_SIZE).min(rows);
+            let to = ((part + 1) * vectors / state.parts * STANDARD_VECTOR_SIZE).min(rows);
+            if from == to {
+                return Ok(());
+            }
+            return self.scan_group_filtered(&*state.source, group, group_start, rows, from..to, &state.ids, emit);
+        }
         let result = self.shared_group(state, group).and_then(|chunks| {
             let (from, to) = (
                 part * chunks.len() / state.parts,
@@ -1438,10 +1461,18 @@ impl PhysicalOperator for PhysicalTableScan {
                     continue;
                 }
                 let group_rows = source.group_rows(group).min(rows - first_row);
-                self.scan_group_filtered(&*source, group, first_row, group_rows, ids, &mut |chunk| {
-                    pending.push_back(chunk);
-                    Ok(())
-                })?;
+                self.scan_group_filtered(
+                    &*source,
+                    group,
+                    first_row,
+                    group_rows,
+                    0..group_rows,
+                    ids,
+                    &mut |chunk| {
+                        pending.push_back(chunk);
+                        Ok(())
+                    },
+                )?;
             }
         }
         while *remaining > 0 {
