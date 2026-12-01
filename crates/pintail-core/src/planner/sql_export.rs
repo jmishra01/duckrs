@@ -2900,7 +2900,9 @@ impl Exporter<'_> {
                 scope,
                 &BoundExpr::between_comparisons(input, lower, upper, *lower_inclusive, *upper_inclusive),
             )?,
-            BoundExprKind::Between { input, lower, upper, .. } => ExprKind::Between {
+            BoundExprKind::Between {
+                input, lower, upper, ..
+            } => ExprKind::Between {
                 input: Box::new(self.expr(scope, input)?),
                 lower: Box::new(self.expr(scope, lower)?),
                 upper: Box::new(self.expr(scope, upper)?),

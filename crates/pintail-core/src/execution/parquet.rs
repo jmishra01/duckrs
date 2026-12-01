@@ -352,7 +352,15 @@ fn corrupt_file_error(path: &str, message: &str) -> Option<Error> {
 /// An error of the crate reading the file at `path`: what C++ says of the same corruption, if it is one.
 fn read_error(path: &str, prefix: &str, error: impl std::fmt::Display) -> Error {
     let message = error.to_string();
-    corrupt_file_error(path, &message).unwrap_or_else(|| invalid(format!("{prefix} \"{path}\": {message}")))
+    known_error(path, &message).unwrap_or_else(|| invalid(format!("{prefix} \"{path}\": {message}")))
+}
+
+/// What C++ says of the corruption behind an error of the crate: as the crate says it, then by looking at the pages
+/// (which only a read that failed does).
+fn known_error(path: &str, message: &str) -> Option<Error> {
+    corrupt_file_error(path, message)
+        .or_else(|| super::parquet_pages::page_error(path))
+        .or_else(|| super::parquet_pages::dictionary_error(message))
 }
 
 /// Runs the crate on a file that may be corrupt: it panics on some, which must stay one query's error.
@@ -363,7 +371,7 @@ fn guarded<T>(path: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("the file is corrupt");
-        Err(corrupt_file_error(path, reason).unwrap_or_else(|| {
+        Err(known_error(path, reason).unwrap_or_else(|| {
             invalid(format!(
                 "Invalid Parquet file \"{path}\": {reason}. Parquet file is likely corrupted"
             ))
@@ -376,14 +384,74 @@ fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<File>> {
     let builder = guarded(path, || {
         ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| read_error(path, "Invalid Parquet file", e))
     });
+    // a footer the crate can't parse, but C++ can: see `lenient_metadata`
+    let builder = builder.or_else(|error| {
+        use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        let Some(metadata) = lenient_metadata(path, None) else {
+            return Err(error);
+        };
+        let metadata =
+            ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new()).map_err(|_| error)?;
+        let file =
+            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata))
+    });
     // C++ checks what the footer says before anything reads it, and the crate stops at other things first
     if let Some(error) = footer_error(path) {
         return Err(error);
     }
-    let builder = builder?;
+    let builder = without_small_dictionary_offsets(path, builder?)?;
     check_schema_depth(builder.parquet_schema().root_schema(), path)?;
     check_variant_groups(builder.parquet_schema().root_schema(), path)?;
     Ok(builder)
+}
+
+/// `ColumnReader::PrepareRead` starts a chunk at its dictionary page only for a `dictionary_page_offset` of 4 or
+/// more (past the magic bytes), and otherwise at its first data page, where the crate would read from the offset.
+fn without_small_dictionary_offsets(
+    path: &str,
+    builder: ParquetRecordBatchReaderBuilder<File>,
+) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+    use parquet::file::metadata::ParquetMetaDataBuilder;
+    let small = |chunk: &parquet::file::metadata::ColumnChunkMetaData| {
+        chunk
+            .dictionary_page_offset()
+            .is_some_and(|offset| (0..4).contains(&offset))
+    };
+    let metadata = builder.metadata();
+    if !metadata
+        .row_groups()
+        .iter()
+        .any(|group| group.columns().iter().any(small))
+    {
+        return Ok(builder);
+    }
+    let mut fixed = ParquetMetaDataBuilder::new_from_metadata(metadata.as_ref().clone());
+    let groups = fixed
+        .take_row_groups()
+        .into_iter()
+        .map(|group| {
+            let columns = group
+                .columns()
+                .iter()
+                .map(|chunk| {
+                    if small(chunk) {
+                        chunk.clone().into_builder().set_dictionary_page_offset(None).build()
+                    } else {
+                        Ok(chunk.clone())
+                    }
+                })
+                .collect::<parquet::errors::Result<Vec<_>>>()?;
+            group.into_builder().set_column_metadata(columns).build()
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()
+        .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
+    let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed.set_row_groups(groups).build()), options)
+        .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
+    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata))
 }
 
 /// `MAX_PARQUET_SCHEMA_DEPTH`: deeper schemas would overflow the stack while being read.
@@ -1574,7 +1642,9 @@ fn bloom_rules_out(
             .iter()
             .all(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, path, normalized)),
         // `x BETWEEN c AND c` is `x = c` (or never true, with an exclusive bound)
-        E::Between { input, lower, upper, .. } => match (&input.kind, &lower.kind, &upper.kind) {
+        E::Between {
+            input, lower, upper, ..
+        } => match (&input.kind, &lower.kind, &upper.kind) {
             (E::Reference(_), E::Constant(low), E::Constant(high)) if low == high => {
                 let equal = crate::planner::expression::BoundExpr::new(
                     E::Comparison {
@@ -3467,14 +3537,14 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
     }
     let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let options = parquet::file::metadata::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
     let metadata = guarded(path, || {
         ParquetMetaDataReader::new()
-            .with_metadata_options(Some(
-                parquet::file::metadata::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false),
-            ))
+            .with_metadata_options(Some(options.clone()))
             .parse_and_finish(&file)
             .map_err(|e| read_error(path, "Invalid Parquet file", e))
-    })?;
+    })
+    .or_else(|error| lenient_metadata(path, Some(&options)).ok_or(error))?;
     Ok((metadata, size))
 }
 
@@ -4540,7 +4610,7 @@ fn logical_type_text(logical: &parquet::basic::LogicalType) -> Option<String> {
 }
 
 /// The footer of a file as Thrift values, for what the crate leaves out.
-fn raw_footer(path: &str) -> Option<ThriftValue> {
+pub(super) fn raw_footer(path: &str) -> Option<ThriftValue> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     let size = file.seek(SeekFrom::End(0)).ok()?;
@@ -4954,7 +5024,7 @@ pub const GEO_BBOX_TYPE: &str = "STRUCT(xmin DOUBLE, xmax DOUBLE, ymin DOUBLE, y
 
 /// A value of Thrift's compact protocol, as far as the page index needs.
 #[derive(Debug)]
-enum ThriftValue {
+pub(super) enum ThriftValue {
     Int(i64),
     Bool(bool),
     Binary(Vec<u8>),
@@ -4963,21 +5033,21 @@ enum ThriftValue {
 }
 
 impl ThriftValue {
-    fn field(&self, id: i16) -> Option<&ThriftValue> {
+    pub(super) fn field(&self, id: i16) -> Option<&ThriftValue> {
         match self {
             ThriftValue::Struct(fields) => fields.iter().find(|(i, _)| *i == id).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    fn int(&self) -> Option<i64> {
+    pub(super) fn int(&self) -> Option<i64> {
         match self {
             ThriftValue::Int(v) => Some(*v),
             _ => None,
         }
     }
 
-    fn items(&self) -> &[ThriftValue] {
+    pub(super) fn items(&self) -> &[ThriftValue] {
         match self {
             ThriftValue::List(items) => items,
             _ => &[],
@@ -4985,9 +5055,9 @@ impl ThriftValue {
     }
 }
 
-struct ThriftReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+pub(super) struct ThriftReader<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) at: usize,
 }
 
 impl ThriftReader<'_> {
@@ -5058,7 +5128,7 @@ impl ThriftReader<'_> {
         })
     }
 
-    fn structure(&mut self) -> Option<ThriftValue> {
+    pub(super) fn structure(&mut self) -> Option<ThriftValue> {
         let mut fields = Vec::new();
         let mut last = 0i16;
         loop {
@@ -5084,6 +5154,156 @@ fn read_thrift_struct(file: &mut File, offset: i64, length: i32) -> Option<Thrif
     let mut bytes = vec![0u8; usize::try_from(length).ok()?];
     file.read_exact(&mut bytes).ok()?;
     ThriftReader { bytes: &bytes, at: 0 }.structure()
+}
+
+/// The metadata of a footer the crate refuses because a field has another wire type than the Parquet spec gives it
+/// (a writer's own field 15 of `ColumnMetaData`, a `column_orders` written as a string): the code Thrift generates
+/// for C++ skips such a field (`iprot->skip(ftype)`), and the crate is given the footer without it.
+fn lenient_metadata(
+    path: &str,
+    options: Option<&parquet::file::metadata::ParquetMetaDataOptions>,
+) -> Option<ParquetMetaData> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let size = file.seek(SeekFrom::End(0)).ok()?;
+    file.seek(SeekFrom::Start(size.checked_sub(8)?)).ok()?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail).ok()?;
+    if &tail[4..] != b"PAR1" {
+        return None;
+    }
+    let length = u64::from(u32::from_le_bytes(tail[..4].try_into().ok()?));
+    file.seek(SeekFrom::Start(size.checked_sub(8 + length)?)).ok()?;
+    let mut footer = vec![0u8; usize::try_from(length).ok()?];
+    file.read_exact(&mut footer).ok()?;
+    let mut copier = ThriftCopier {
+        reader: ThriftReader { bytes: &footer, at: 0 },
+        out: Vec::with_capacity(footer.len()),
+        skipped: false,
+    };
+    copier.copy_struct(Spec::FileMetaData)?;
+    if !copier.skipped {
+        return None;
+    }
+    ParquetMetaDataReader::decode_metadata_with_options(&copier.out, options).ok()
+}
+
+/// The structs of the footer whose fields [`ThriftCopier`] checks.
+#[derive(Clone, Copy)]
+enum Spec {
+    FileMetaData,
+    RowGroup,
+    ColumnChunk,
+    ColumnMetaData,
+}
+
+impl Spec {
+    /// The compact type of a field of the spec, and the struct its value (or its list's elements) is.
+    fn field(self, id: i16) -> Option<(u8, Option<Spec>)> {
+        const BINARY: u8 = 8;
+        const LIST: u8 = 9;
+        const STRUCT: u8 = 12;
+        let (i16_, i32_, i64_) = (4, 5, 6);
+        Some(match (self, id) {
+            (Spec::FileMetaData, 1) => (i32_, None),
+            (Spec::FileMetaData, 2 | 5 | 7) => (LIST, None),
+            (Spec::FileMetaData, 3) => (i64_, None),
+            (Spec::FileMetaData, 4) => (LIST, Some(Spec::RowGroup)),
+            (Spec::FileMetaData, 6 | 9) => (BINARY, None),
+            (Spec::FileMetaData, 8) => (STRUCT, None),
+            (Spec::RowGroup, 1) => (LIST, Some(Spec::ColumnChunk)),
+            (Spec::RowGroup, 2 | 3 | 5 | 6) => (i64_, None),
+            (Spec::RowGroup, 4) => (LIST, None),
+            (Spec::RowGroup, 7) => (i16_, None),
+            (Spec::ColumnChunk, 1 | 9) => (BINARY, None),
+            (Spec::ColumnChunk, 2 | 4 | 6) => (i64_, None),
+            (Spec::ColumnChunk, 3) => (STRUCT, Some(Spec::ColumnMetaData)),
+            (Spec::ColumnChunk, 5 | 7) => (i32_, None),
+            (Spec::ColumnChunk, 8) => (STRUCT, None),
+            (Spec::ColumnMetaData, 1 | 4 | 15) => (i32_, None),
+            (Spec::ColumnMetaData, 2 | 3 | 8 | 13) => (LIST, None),
+            (Spec::ColumnMetaData, 5..=7 | 9..=11 | 14) => (i64_, None),
+            (Spec::ColumnMetaData, 12 | 16 | 17) => (STRUCT, None),
+            _ => return None,
+        })
+    }
+}
+
+/// Copies a Thrift struct without the fields of another wire type than [`Spec`] says. Every field it keeps gets a
+/// header with its full id, so that leaving one out doesn't change the ids of the ones after it.
+struct ThriftCopier<'a> {
+    reader: ThriftReader<'a>,
+    out: Vec<u8>,
+    skipped: bool,
+}
+
+impl ThriftCopier<'_> {
+    fn copy_struct(&mut self, spec: Spec) -> Option<()> {
+        let mut last = 0i16;
+        loop {
+            let header = self.reader.byte()?;
+            if header == 0 {
+                self.out.push(0);
+                return Some(());
+            }
+            let id = if header >> 4 == 0 {
+                self.reader.zigzag()? as i16
+            } else {
+                last + i16::from(header >> 4)
+            };
+            last = id;
+            let kind = header & 0x0f;
+            // TRUE and FALSE are the two kinds of a BOOL
+            let expected = spec.field(id);
+            if expected.is_some_and(|(want, _)| want != kind && !(want == 1 && kind == 2)) {
+                self.reader.value(kind)?;
+                self.skipped = true;
+                continue;
+            }
+            self.out.push(kind);
+            let zigzag = ((i64::from(id) << 1) ^ (i64::from(id) >> 63)) as u64;
+            push_varint(&mut self.out, zigzag);
+            match expected {
+                Some((12, Some(child))) => self.copy_struct(child)?,
+                Some((9, Some(child))) => self.copy_list(child)?,
+                _ => self.copy_raw(kind)?,
+            }
+        }
+    }
+
+    fn copy_list(&mut self, element: Spec) -> Option<()> {
+        let start = self.reader.at;
+        let header = self.reader.byte()?;
+        let size = if header >> 4 == 15 {
+            self.reader.varint()? as usize
+        } else {
+            (header >> 4) as usize
+        };
+        if header & 0x0f != 12 {
+            self.reader.at = start;
+            return self.copy_raw(9);
+        }
+        self.out.extend_from_slice(&self.reader.bytes[start..self.reader.at]);
+        for _ in 0..size {
+            self.copy_struct(element)?;
+        }
+        Some(())
+    }
+
+    fn copy_raw(&mut self, kind: u8) -> Option<()> {
+        let start = self.reader.at;
+        self.reader.value(kind)?;
+        self.out.extend_from_slice(&self.reader.bytes[start..self.reader.at]);
+        Some(())
+    }
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
 /// `parquet_page_index`: a row of SQL for each page of the column chunks with a page index

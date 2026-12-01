@@ -22,6 +22,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 pub mod multi_file;
 pub mod parquet;
+mod parquet_pages;
 pub mod parquet_schema;
 pub mod parquet_variant;
 pub mod parquet_writer;
