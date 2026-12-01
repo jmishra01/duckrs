@@ -2838,8 +2838,13 @@ impl Binder<'_> {
             ordinality = format!("ordinality{suffix}");
             suffix += 1;
         }
+        // the hidden columns of `json_each` and `json_tree` stay hidden columns after the ordinality
+        let json_table = matches!(&function.kind, ExprKind::Function(call)
+            if call.name.qualification.is_empty()
+                && matches!(call.name.name.to_lowercase().as_str(), "json_each" | "json_tree"));
+        let hidden = if json_table { ", \"json\", \"root\"" } else { "" };
         let select = parse_ast(&format!(
-            "SELECT *, row_number() OVER () AS {} FROM {function}",
+            "SELECT *, row_number() OVER () AS {}{hidden} FROM {function}",
             ast::sql_identifier(&ordinality)
         ))?
         .remove(0);
@@ -2850,7 +2855,18 @@ impl Binder<'_> {
             ExprKind::Function(call) => call.name.name.clone(),
             _ => "ordinality".to_string(),
         };
-        self.bind_rewritten(&select, table_ref, &name)
+        let plan = self.bind_rewritten(&select, table_ref, &name)?;
+        if json_table {
+            let binding = self.bind_context.bindings.last_mut().expect("just bound");
+            let visible = binding.names.len() - 2;
+            binding.virtual_columns = vec![
+                ("json".to_string(), binding.types[visible].clone(), visible),
+                ("root".to_string(), binding.types[visible + 1].clone(), visible + 1),
+            ];
+            binding.names.truncate(visible);
+            binding.types.truncate(visible);
+        }
+        Ok(plan)
     }
 
     pub(super) fn bind_unsampled_table_ref(&mut self, table_ref: &TableRef) -> Result<LogicalOperator> {

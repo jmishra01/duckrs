@@ -177,7 +177,10 @@ fn renumber_bindings(op: &mut LogicalOperator, renumbered: &HashMap<usize, HashM
     | K::AsOfJoin { conditions, .. }
     | K::MarkJoin { conditions, .. } = &mut op.kind
     {
-        let sides = conditions.iter_mut().flat_map(|c| [&mut c.left, &mut c.right]).collect();
+        let sides = conditions
+            .iter_mut()
+            .flat_map(|c| [&mut c.left, &mut c.right])
+            .collect();
         renumber_expressions(sides, renumbered);
     }
     renumber_expressions(op.expressions_mut(), renumbered);

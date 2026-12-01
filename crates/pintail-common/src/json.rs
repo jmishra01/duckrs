@@ -242,7 +242,13 @@ impl Parser<'_> {
                         _ => return self.fail("invalid escaped character in string"),
                     }
                 }
-                0..=0x1f => return self.fail("unexpected control character in string"),
+                // yyjson points at the character itself
+                0..=0x1f => {
+                    return Err(ParseError {
+                        position: self.at - 1,
+                        message: "unexpected control character in string",
+                    });
+                }
                 _ => out.push(c),
             }
         }

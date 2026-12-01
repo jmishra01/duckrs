@@ -6,9 +6,7 @@ use super::copy::{is_true, strings};
 use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, binder_error};
 use crate::execution::file_system::{self, Compression, read_file};
-use crate::execution::json_scan::{
-    Formats, JsonFormat, JsonScanData, infer_options, read_records, record_error, refine_type,
-};
+use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_records, record_error};
 use crate::function::json::{Json, TABLE_IN_OUT_COLUMNS, json_type};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintail_common::types::{LogicalType, LogicalTypeId};
@@ -47,6 +45,7 @@ impl Binder<'_> {
         let (mut auto_detect, mut ignore_errors) = (None, false);
         let (mut sample_size, mut maximum_depth) = (20480usize, -1i64);
         let mut map_inference = true;
+        let mut field_appearance = 0.1f64;
         let mut formats = Formats {
             missing_keys_are_null: true,
             map_threshold: Some(200),
@@ -214,7 +213,19 @@ impl Binder<'_> {
                     }
                     maximum_sample_files = if files < 0 { usize::MAX } else { files as usize };
                 }
-                "maximum_object_size" | "field_appearance_threshold" | "convert_strings_to_integers" => {}
+                "field_appearance_threshold" => {
+                    let threshold: f64 = value
+                        .try_to_string()?
+                        .parse()
+                        .map_err(|_| binder_error(format!("{option} must be a number")))?;
+                    if !(0.0..=1.0).contains(&threshold) {
+                        return Err(binder_error(
+                            "read_json_auto \"field_appearance_threshold\" parameter must be between 0 and 1",
+                        ));
+                    }
+                    field_appearance = threshold;
+                }
+                "maximum_object_size" | "convert_strings_to_integers" => {}
                 "union_by_name" => union_by_name = is_true(&value, &option)?,
                 "case_insensitive_keys" => formats.case_insensitive = is_true(&value, &option)?,
                 "geojson" => geojson = Some(is_true(&value, &option)?),
@@ -317,7 +328,7 @@ impl Binder<'_> {
                     match record {
                         Ok((record, _)) => sampled.push(record),
                         Err(_) if ignore_errors => {}
-                        Err(error) => return Err(record_error(path, &data, &error)),
+                        Err(error) => return Err(record_error(path, &data, detected, &error)),
                     }
                     taken += 1;
                     if taken >= sample_size {
@@ -328,9 +339,14 @@ impl Binder<'_> {
             // the schema of the sampled files is combined either way; union_by_name changes how files are read
             let _ = union_by_name;
             let references: Vec<&Json> = sampled.iter().collect();
-            let structure = infer_options(&references, formats.case_insensitive, geojson);
-            let ty = structure.logical_type_with(maximum_depth, map_inference);
-            let ty = refine_type(ty, &references, &formats);
+            let options = crate::execution::json_inference::InferOptions {
+                case_insensitive: formats.case_insensitive,
+                geojson,
+                max_depth: usize::try_from(maximum_depth).unwrap_or(usize::MAX),
+                field_appearance,
+                map_threshold: formats.map_threshold.filter(|_| map_inference),
+            };
+            let ty = crate::execution::json_inference::infer(&references, &options, &formats);
             if formats.date.is_none() {
                 formats.date = formats.detected_date.get().map(str::to_string);
             }
@@ -512,7 +528,7 @@ fn remove_duplicate_struct_keys(ty: &LogicalType, ignore_errors: bool) -> Result
 
 /// The named parameters of C++'s `read_json` (`AddReadJSONParameters`, `AddAutoDetectParameters`,
 /// `TableFunctionDefaults` and `MultiFileReader::AddParameters`).
-const READ_JSON_OPTIONS: &[&str] = &[
+pub(super) const READ_JSON_OPTIONS: &[&str] = &[
     "columns",
     "auto_detect",
     "geojson",
