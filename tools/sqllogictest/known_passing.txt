@@ -569,6 +569,7 @@ test/optimizer/issue_21011.test
 test/optimizer/issue_23294.test
 test/optimizer/issue_25819.test
 test/optimizer/issue_topn_window_elimination_cte_mixed_partition_types.test
+test/optimizer/join_dependent_filter.test
 test/optimizer/join_elimination.test
 test/optimizer/join_reorder_optimizer.test
 test/optimizer/joins/always_true_scan_filter_estimate.test
@@ -730,6 +731,7 @@ test/optimizer/statistics/statistics_least_greatest.test
 test/optimizer/statistics/statistics_null_comparison.test
 test/optimizer/statistics/statistics_numeric.test
 test/optimizer/statistics/statistics_numeric_comparison_pruning.test
+test/optimizer/statistics/statistics_removed_filter_column_pruning.test
 test/optimizer/statistics/statistics_root_replaced.test
 test/optimizer/statistics/statistics_setop.test
 test/optimizer/statistics/statistics_string_length.test
