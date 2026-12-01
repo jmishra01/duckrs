@@ -68,9 +68,9 @@ pub fn expression_cost(expr: &BoundExpr) -> u64 {
                 + expression_cost(else_expr)
         }
         BoundExprKind::Conjunction { children, .. } => 5 + children.iter().map(expression_cost).sum::<u64>(),
-        BoundExprKind::Between { input, lower, upper, .. } => {
-            expression_cost(input) + expression_cost(lower) + expression_cost(upper) + 10
-        }
+        BoundExprKind::Between {
+            input, lower, upper, ..
+        } => expression_cost(input) + expression_cost(lower) + expression_cost(upper) + 10,
         BoundExprKind::Comparison { left, right, .. } => expression_cost(left) + 5 + expression_cost(right),
         BoundExprKind::Cast { child, .. } => {
             let (source, target) = (&child.return_type, &expr.return_type);

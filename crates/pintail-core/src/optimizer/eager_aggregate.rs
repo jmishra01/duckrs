@@ -387,7 +387,9 @@ fn decidable(filter: &BoundExpr) -> bool {
         BoundExprKind::Comparison { left, right, .. } => {
             (operand(left) && constant(right)) || (constant(left) && operand(right))
         }
-        BoundExprKind::Between { input, lower, upper, .. } => numeric_column(input) && constant(lower) && constant(upper),
+        BoundExprKind::Between {
+            input, lower, upper, ..
+        } => numeric_column(input) && constant(lower) && constant(upper),
         BoundExprKind::Operator {
             op: BoundOperator::IsNotNull,
             children,

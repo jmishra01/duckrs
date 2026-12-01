@@ -439,7 +439,9 @@ impl BoundExpr {
             | BoundExprKind::TopNFilter { child, .. } => vec![child],
             BoundExprKind::Subquery { child, correlated, .. } => child.iter().map(|c| &**c).chain(correlated).collect(),
             BoundExprKind::Comparison { left, right, .. } => vec![left, right],
-            BoundExprKind::Between { input, lower, upper, .. } => vec![input, lower, upper],
+            BoundExprKind::Between {
+                input, lower, upper, ..
+            } => vec![input, lower, upper],
             BoundExprKind::ListLambda {
                 list,
                 initial,
@@ -478,7 +480,9 @@ impl BoundExpr {
                 child.iter_mut().map(|c| &mut **c).chain(correlated).collect()
             }
             BoundExprKind::Comparison { left, right, .. } => vec![left, right],
-            BoundExprKind::Between { input, lower, upper, .. } => vec![input, lower, upper],
+            BoundExprKind::Between {
+                input, lower, upper, ..
+            } => vec![input, lower, upper],
             BoundExprKind::ListLambda {
                 list,
                 initial,
