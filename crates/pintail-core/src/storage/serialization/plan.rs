@@ -25,7 +25,8 @@ use super::generated::enums::catalog_type;
 use super::to_stored;
 use crate::catalog::{ColumnDefinition, LogicalColumn, TableCatalogEntry};
 use crate::planner::expression::{
-    BoundAggregate, BoundExpr, BoundExprKind, BoundOperator, BoundWindow, LambdaKind, SequenceOp, WindowFunction,
+    BoundAggregate, BoundExpr, BoundExprKind, BoundOperator, BoundWindow, ColumnBinding, LambdaKind, SequenceOp,
+    WindowFunction,
 };
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, JoinCondition, LogicalOperator,
@@ -79,6 +80,123 @@ pub fn chunk_get_columns(plan: &mut LogicalOperator) -> HashMap<usize, Vec<usize
             (table_index, columns)
         })
         .collect()
+}
+
+/// What `RemoveUnusedColumns` leaves of a table scan: `column_ids` only the columns it outputs or filters on, and
+/// the bindings of the plan above renumbered to them. pintail keeps all of a scan's `column_ids` and says which it
+/// outputs, since subquery plans refer to them; a plan without those gets the scans DuckDB serializes. The plan
+/// must not have its bindings resolved yet.
+pub fn compact_table_scans(plan: &mut LogicalOperator) {
+    if has_unrenumberable(plan) {
+        return;
+    }
+    let mut renumbered: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
+    compact_scans(plan, &mut renumbered);
+    if !renumbered.is_empty() {
+        renumber_bindings(plan, &renumbered);
+    }
+}
+
+/// A subquery's plan or a LATERAL join's right side may refer to a scan's bindings where this pass cannot renumber them.
+fn has_unrenumberable(op: &LogicalOperator) -> bool {
+    if matches!(op.kind, K::LateralJoin { .. }) {
+        return true;
+    }
+    let mut shallow = LogicalOperator::new(op.kind.clone(), Vec::new());
+    let mut found = false;
+    for expr in shallow.expressions_mut() {
+        expr.walk_mut(&mut |e| found |= matches!(e.kind, BoundExprKind::Subquery { .. }));
+    }
+    found || op.children.iter().any(has_unrenumberable)
+}
+
+fn compact_scans(op: &mut LogicalOperator, renumbered: &mut HashMap<usize, HashMap<usize, usize>>) {
+    for child in &mut op.children {
+        compact_scans(child, renumbered);
+    }
+    let K::Get {
+        table_index,
+        column_ids,
+        filters,
+        zone_filters,
+        optional_filters,
+        projection,
+        extracts,
+        ..
+    } = &mut op.kind
+    else {
+        return;
+    };
+    let output: Vec<usize> = projection.clone().unwrap_or_else(|| (0..column_ids.len()).collect());
+    let table = *table_index;
+    let columns_of = |filter: &BoundExpr| {
+        let mut columns = BTreeSet::new();
+        filter.clone().walk_mut(&mut |e| {
+            if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind
+                && binding.table_index == table
+            {
+                columns.insert(binding.column_index);
+            }
+        });
+        columns
+    };
+    let mut read: BTreeSet<usize> = output.iter().copied().collect();
+    for filter in filters.iter().chain(optional_filters.iter()) {
+        read.extend(columns_of(filter));
+    }
+    // a zone filter copies a filter above the scan, which reads its columns: one whose columns nothing reads any more
+    // is of a filter statistics removed, and goes with it
+    zone_filters.retain(|filter| columns_of(filter).is_subset(&read));
+    if read.len() == column_ids.len() || read.iter().any(|&p| p >= column_ids.len()) {
+        return;
+    }
+    let read: Vec<usize> = read.into_iter().collect();
+    let positions: HashMap<usize, usize> = read.iter().enumerate().map(|(new, &old)| (old, new)).collect();
+    *column_ids = read.iter().map(|&p| column_ids[p]).collect();
+    if !extracts.is_empty() {
+        *extracts = read.iter().map(|&p| extracts[p].clone()).collect();
+    }
+    *projection = (output != read).then(|| output.iter().map(|p| positions[p]).collect());
+    renumbered.insert(*table_index, positions);
+}
+
+fn renumber_bindings(op: &mut LogicalOperator, renumbered: &HashMap<usize, HashMap<usize, usize>>) {
+    let renumber = |binding: &mut ColumnBinding| {
+        if let Some(positions) = renumbered.get(&binding.table_index)
+            && let Some(&new) = positions.get(&binding.column_index)
+        {
+            binding.column_index = new;
+        }
+    };
+    if let K::ColumnSelect { keep: bindings } | K::EmptyResult { bindings, .. } = &mut op.kind {
+        bindings.iter_mut().for_each(renumber);
+    }
+    // the join conditions read one child each, so they are not among its expressions
+    if let K::Join { conditions, .. }
+    | K::DelimJoin { conditions, .. }
+    | K::AsOfJoin { conditions, .. }
+    | K::MarkJoin { conditions, .. } = &mut op.kind
+    {
+        let sides = conditions.iter_mut().flat_map(|c| [&mut c.left, &mut c.right]).collect();
+        renumber_expressions(sides, renumbered);
+    }
+    renumber_expressions(op.expressions_mut(), renumbered);
+    for child in &mut op.children {
+        renumber_bindings(child, renumbered);
+    }
+}
+
+fn renumber_expressions(expressions: Vec<&mut BoundExpr>, renumbered: &HashMap<usize, HashMap<usize, usize>>) {
+    for expr in expressions {
+        expr.walk_mut(&mut |e| {
+            if let BoundExprKind::ColumnRef { binding, .. } = &mut e.kind
+                && let Some(positions) = renumbered.get(&binding.table_index)
+                && let Some(&new) = positions.get(&binding.column_index)
+            {
+                binding.column_index = new;
+            }
+        });
+    }
 }
 
 fn collect_chunk_gets(op: &LogicalOperator, chunks: &mut HashMap<usize, usize>) {

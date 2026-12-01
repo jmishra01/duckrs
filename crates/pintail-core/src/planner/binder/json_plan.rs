@@ -114,6 +114,7 @@ impl Binder<'_> {
             }
             // what DuckDB's projection pushdown leaves of a scan of a collection
             let chunk_columns = if optimize_plan {
+                plan::compact_table_scans(&mut logical);
                 plan::chunk_get_columns(&mut logical)
             } else {
                 Default::default()

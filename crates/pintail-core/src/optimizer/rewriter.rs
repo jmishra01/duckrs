@@ -690,8 +690,7 @@ fn tables_read(expr: &BoundExpr, tables: &mut BTreeSet<usize>) -> bool {
     expr.children().into_iter().all(|child| tables_read(child, tables))
 }
 
-/// `ExtractConjunctedExpressions`: the conjuncts of `expr` that read one table, by that table. They
-/// leave out what can fail: they would run on rows the OR might not have got to.
+/// `ExtractConjunctedExpressions`: the conjuncts of `expr` that read one table, by that table, unless volatile.
 fn conjuncts_per_table(expr: &BoundExpr, result: &mut BTreeMap<usize, Vec<BoundExpr>>) {
     if let BoundExprKind::Conjunction { and: true, children } = &expr.kind {
         for child in children {
@@ -700,7 +699,7 @@ fn conjuncts_per_table(expr: &BoundExpr, result: &mut BTreeMap<usize, Vec<BoundE
         return;
     }
     let mut tables = BTreeSet::new();
-    if tables_read(expr, &mut tables) && tables.len() == 1 && !expr.is_volatile() && !can_throw(expr) {
+    if tables_read(expr, &mut tables) && tables.len() == 1 && !expr.is_volatile() {
         result
             .entry(*tables.first().expect("just checked"))
             .or_default()
