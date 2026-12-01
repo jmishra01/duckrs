@@ -126,6 +126,27 @@ pub fn unary<A: NativeType, R: NativeType>(
     let Ok(()) = never;
 }
 
+/// [`unary`] of a function that gives the same result for the same value and does nothing else: of a dictionary
+/// vector with no more entries than rows (a string column read with its dictionary), `f` runs once per entry and the
+/// result is a dictionary vector of the results, with the input's rows.
+pub fn unary_pure<A: NativeType, R: NativeType>(input: &Vector, result: &mut Vector, count: usize, f: impl Fn(A) -> R) {
+    if let Some((dictionary, child)) = input.dictionary()
+        && child.vector_type() == VectorType::Flat
+        && let Some(indices) = dictionary.indices()
+        && indices.len() >= count
+    {
+        let entries = indices[..count].iter().max().map_or(0, |&max| max as usize + 1);
+        if entries <= count {
+            let mut values = Vector::new(result.logical_type().clone(), entries.max(1));
+            unary(child, &mut values, entries, &f);
+            values.slice(dictionary, count);
+            *result = values;
+            return;
+        }
+    }
+    unary(input, result, count, f);
+}
+
 /// Like [`unary`], but `f` may return `None` to make a row NULL.
 pub fn unary_nullable<A: NativeType, R: NativeType>(
     input: &Vector,
