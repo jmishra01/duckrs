@@ -319,6 +319,127 @@ fn flatten_exists(
     Ok(output.with_alias(expr.alias.clone()))
 }
 
+/// `PlanExtremumRewrite`: an uncorrelated `x < ANY (SELECT y ...)` (or `>`, `<=`, `>=`) of one column compares `x`
+/// with the extreme `y`, of a cross product with `min` or `max`, `count_star()` and `count(y)` of the subquery:
+/// `CASE WHEN count_star IS NULL THEN FALSE WHEN count_star = 0 THEN FALSE WHEN x IS NULL THEN NULL WHEN x < max(y)
+/// THEN TRUE WHEN count_star > count(y) THEN NULL ELSE FALSE END`. Strings and nested values stay as they are: C++
+/// takes their extreme under the comparison's collation.
+fn flatten_extremum(expr: &BoundExpr, left: &mut LogicalOperator, next_table_index: &mut usize) -> Flat<BoundExpr> {
+    let BoundExprKind::Subquery {
+        subquery,
+        child: Some(child),
+        ..
+    } = &expr.kind
+    else {
+        return Err(Unsupported);
+    };
+    let BoundSubquery {
+        kind: SubqueryKind::Any(op),
+        raw: Some(raw),
+        row: false,
+        ..
+    } = subquery.as_ref()
+    else {
+        return Err(Unsupported);
+    };
+    let is_min = match op {
+        ComparisonOp::GreaterThan | ComparisonOp::GreaterThanOrEqual => true,
+        ComparisonOp::LessThan | ComparisonOp::LessThanOrEqual => false,
+        _ => return Err(Unsupported),
+    };
+    let compare_type = child.return_type.clone();
+    let plain = !matches!(
+        compare_type.physical_type(),
+        pintail_common::types::PhysicalType::Varchar
+            | pintail_common::types::PhysicalType::Struct
+            | pintail_common::types::PhysicalType::List
+            | pintail_common::types::PhysicalType::Array
+    ) && compare_type.collation().is_none();
+    let left_bindings = left.column_bindings();
+    let right_bindings = raw.column_bindings();
+    if !plain
+        || !is_local(child, &left_bindings)
+        || right_bindings.len() != 1
+        || right_bindings.iter().any(|b| left_bindings.contains(b))
+    {
+        return Err(Unsupported);
+    }
+    let column = BoundExpr::column_ref(right_bindings[0], raw.types()[0].clone(), "");
+    let functions = BuiltinFunctions::get();
+    let aggregate = |name: &str, children: Vec<BoundExpr>| {
+        let set = functions.aggregate(name).ok_or(Unsupported)?;
+        bind_aggregate_function(set, children, None, false).map_err(|_| Unsupported)
+    };
+    let extremum = aggregate(if is_min { "min" } else { "max" }, vec![column.clone()])?;
+    let extremum_type = extremum.return_type.clone();
+    let aggregates = vec![extremum, aggregate("count_star", Vec::new())?, aggregate("count", vec![column])?];
+    let aggregate_index = take_index(next_table_index);
+    let right = LogicalOperator::new(
+        K::Aggregate {
+            group_index: take_index(next_table_index),
+            aggregate_index,
+            groupings_index: take_index(next_table_index),
+            groups: Vec::new(),
+            aggregates,
+            grouping_sets: Vec::new(),
+            grouping_functions: Vec::new(),
+            perfect_hash: None,
+            domain_cap: None,
+        },
+        vec![raw.clone()],
+    );
+    let output = |at: usize, ty: LogicalType| BoundExpr::column_ref(ColumnBinding::new(aggregate_index, at), ty, "");
+    let count_star = output(1, LogicalType::BIGINT);
+    let count_child = output(2, LogicalType::BIGINT);
+    let extremum = output(0, extremum_type).cast_to(&compare_type, false);
+    let x = (**child).clone();
+    let boolean = |value: Option<bool>| match value {
+        Some(value) => BoundExpr::constant(Value::boolean(value)),
+        None => BoundExpr::constant(Value::null(LogicalType::BOOLEAN)),
+    };
+    let compare = |op, left: BoundExpr, right: BoundExpr| {
+        BoundExpr::new(
+            BoundExprKind::Comparison {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            LogicalType::BOOLEAN,
+        )
+    };
+    let is_null = |value: BoundExpr| {
+        BoundExpr::new(
+            BoundExprKind::Operator {
+                op: BoundOperator::IsNull,
+                children: vec![value],
+            },
+            LogicalType::BOOLEAN,
+        )
+    };
+    let case = |when: BoundExpr, then: BoundExpr, otherwise: BoundExpr| {
+        BoundExpr::new(
+            BoundExprKind::Case {
+                checks: vec![(when, then)],
+                else_expr: Box::new(otherwise),
+            },
+            LogicalType::BOOLEAN,
+        )
+    };
+    let mut result = boolean(Some(false));
+    result = case(compare(ComparisonOp::GreaterThan, count_star.clone(), count_child), boolean(None), result);
+    result = case(compare(*op, x.clone(), extremum), boolean(Some(true)), result);
+    result = case(is_null(x), boolean(None), result);
+    result = case(
+        compare(ComparisonOp::Equal, count_star.clone(), BoundExpr::constant(Value::bigint(0))),
+        boolean(Some(false)),
+        result,
+    );
+    result = case(is_null(count_star), boolean(Some(false)), result);
+    let outer = std::mem::replace(left, LogicalOperator::new(K::CrossProduct, Vec::new()));
+    *left = LogicalOperator::new(K::CrossProduct, vec![outer, right]);
+    Ok(result.with_alias(expr.alias.clone()))
+}
+
 /// `PlanUncorrelatedSubquery` for `x IN (...)`, the case that gains from a join; the other ANY
 /// comparisons run once as they are. A MARK join puts whether a right row equals `x` next to each left row.
 fn flatten_in(expr: &BoundExpr, left: &mut LogicalOperator, next_table_index: &mut usize) -> Flat<BoundExpr> {
@@ -464,6 +585,9 @@ fn flatten_subquery(expr: &BoundExpr, left: &mut LogicalOperator, next_table_ind
         return flatten_exists(expr, raw, left, next_table_index);
     }
     if correlated.is_empty() {
+        if let Ok(output) = flatten_extremum(expr, left, next_table_index) {
+            return Ok(output);
+        }
         return flatten_in(expr, left, next_table_index);
     }
     let BoundSubquery {

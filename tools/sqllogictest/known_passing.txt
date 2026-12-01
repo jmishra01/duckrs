@@ -717,11 +717,13 @@ test/optimizer/statistics/statistics_coalesce.test
 test/optimizer/statistics/statistics_contains.test
 test/optimizer/statistics/statistics_count_not_null_join_pruning.test
 test/optimizer/statistics/statistics_count_not_null_pruning.test
+test/optimizer/statistics/statistics_early_join_range.test
 test/optimizer/statistics/statistics_exp_libm.test
 test/optimizer/statistics/statistics_filter_context.test
 test/optimizer/statistics/statistics_filter_multicolumn.test
 test/optimizer/statistics/statistics_filter_pruning.test
 test/optimizer/statistics/statistics_is_null.test
+test/optimizer/statistics/statistics_join.test
 test/optimizer/statistics/statistics_join_always_matches_layout.test
 test/optimizer/statistics/statistics_join_arbitrary_condition.test
 test/optimizer/statistics/statistics_join_multicolumn.test
@@ -3038,6 +3040,7 @@ test/sql/join/asof/test_asof_join_varchar.test
 test/sql/join/asof/test_asof_limit.test
 test/sql/join/asof/test_asof_semi_anti_mark.test
 test/sql/join/boolean_match_selection.test
+test/sql/join/comparison_operand_extraction.test
 test/sql/join/cross_product/test_cross_product.test
 test/sql/join/delim_join_reuse.test
 test/sql/join/empty_joins.test
