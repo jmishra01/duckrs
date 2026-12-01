@@ -84,6 +84,12 @@ fn logical_name(op: &LogicalOperator) -> &'static str {
         K::CrossProduct => "CROSS_PRODUCT",
         K::AsOfJoin { .. } => "ASOF_JOIN",
         K::PositionalJoin => "POSITIONAL_JOIN",
+        // `LogicalAnyJoin`: a join on a condition that is no list of comparisons
+        K::Join {
+            conditions,
+            predicate: Some(_),
+            ..
+        } if conditions.is_empty() => "ANY_JOIN",
         K::MarkJoin { .. } | K::Join { .. } => "COMPARISON_JOIN",
         K::Insert { .. } => "INSERT",
         K::Delete { .. } => "DELETE",
@@ -690,13 +696,10 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             info
         }
         K::Filter { expressions } => {
-            if physical {
-                entry("Expression", lines(expressions.iter().map(filter_text)))
-            } else {
-                // `LogicalOperator::ParamsToString` keeps the parentheses, which only the text renderer strips
-                // (`StripOuterParens`): JSON shows `((n > 1) AND (n < 8))`
-                entry("Expressions", lines(expressions.iter().map(|e| e.to_string())))
-            }
+            // `LogicalOperator::ParamsToString` and `PhysicalFilter::ParamsToString` keep the parentheses, which only
+            // the text renderer strips (`StripOuterParens`): JSON shows `((n > 1) AND (n < 8))` and `(k <= 999)`
+            let key = if physical { "Expression" } else { "Expressions" };
+            entry(key, lines(expressions.iter().map(|e| e.to_string())))
         }
         K::Projection { expressions, .. } => {
             if physical {

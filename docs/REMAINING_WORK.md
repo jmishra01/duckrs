@@ -391,7 +391,17 @@ Each item gives the number of failing files in `test/` that it should fix, where
     it at bind time (extracts, substring, unary `+`/`-`, `list_value`, ICU date parts of TIMESTAMPTZ)
   - [x] `CanThrow` of aggregates and window functions: `sum`/`avg` of HUGEINT and wide DECIMAL, `string_agg`, the
     `n` variants of min/max/arg_min/arg_max, `ntile`, ... (common subplans, window pushdown)
-- [ ] 15. Statistics propagation (`optimizer/statistics`: 3 of 52 failing, 2026-12-01)
+- [ ] 15. Statistics propagation (`optimizer/statistics`: 1 of 52 failing, 2026-12-01)
+  - [x] a physical FILTER keeps its parentheses outside the text renderer (`PhysicalFilter::ParamsToString`), so JSON
+    shows `(k <= 999)` (`statistics_early_join_range`)
+  - [x] `PlanExtremumRewrite`: an uncorrelated `x < ANY (subquery)` (`>`, `<=`, `>=`, and ALL through them) of one
+    column is a cross product with min or max, `count_star()` and `count` of the subquery and a CASE, which filter
+    pushdown makes a join; logical EXPLAIN names a join on a predicate alone `ANY_JOIN` (`statistics_join`,
+    `comparison_operand_extraction`)
+  - [ ] the same rewrite of strings and nested values, with the extreme taken under the comparison's collation
+  - [ ] `current_domain_semi_anti` (line 224): estimates match C++'s formula (left 1,000, right 2,000 through a generic
+    join), yet C++ keeps the SEMI join where pintail's build side flips it to RIGHT_SEMI; needs C++'s numbers to
+    compare
   - [x] `json_serialize_plan` writes a table scan as `RemoveUnusedColumns` leaves it: `column_ids` only what it outputs
     or filters on, with the bindings above renumbered, and without the zone filters of filters statistics removed
     (`statistics_removed_filter_column_pruning`)
