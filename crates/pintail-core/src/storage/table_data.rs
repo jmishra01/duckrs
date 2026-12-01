@@ -1342,6 +1342,15 @@ impl TableSource for DiskTable {
         }
         Ok(result)
     }
+    fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
+        if let Some(vector) = self.fetch_fixed_rows(group, column, rows)? {
+            return Ok(vector);
+        }
+        if let Some(vector) = self.fetch_string_rows(group, column, rows)? {
+            return Ok(vector);
+        }
+        self.fetch_rows(group, column, rows)
+    }
     fn fetch_rows(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
         // rows one by one only pay off when few are wanted; otherwise the column is decoded whole
         let group_rows = self.table.row_groups[group].tuple_count as usize;

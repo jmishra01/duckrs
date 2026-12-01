@@ -221,6 +221,11 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
         }
         Ok(vector)
     }
+    /// [`Self::fetch_rows`] of rows of only a part of the group, which one of the threads that share it reads: on its
+    /// own where the source can, so that the threads don't each read the whole group.
+    fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
+        self.fetch_rows(group, column, rows)
+    }
     /// All of it.
     fn read_all(&self) -> Result<ColumnDataCollection>;
     /// What the file says about the values of the table's columns, without reading them.
