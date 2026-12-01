@@ -228,16 +228,31 @@ impl FilterCombiner {
             };
         }
         match &expr.kind {
-            BoundExprKind::Between { input, lower, upper } if lower.is_foldable() || upper.is_foldable() => {
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } if lower.is_foldable() || upper.is_foldable() => {
+                let lower_op = if *lower_inclusive {
+                    ComparisonOp::GreaterThanOrEqual
+                } else {
+                    ComparisonOp::GreaterThan
+                };
+                let upper_op = if *upper_inclusive {
+                    ComparisonOp::LessThanOrEqual
+                } else {
+                    ComparisonOp::LessThan
+                };
                 let lower_comparison =
-                    comparison(ComparisonOp::GreaterThanOrEqual, (**input).clone(), (**lower).clone())
-                        .with_alias(expr.alias.clone());
+                    comparison(lower_op, (**input).clone(), (**lower).clone()).with_alias(expr.alias.clone());
                 let result = self.add_bound_comparison(&lower_comparison);
                 if result != FilterResult::Success {
                     return result;
                 }
-                let upper_comparison = comparison(ComparisonOp::LessThanOrEqual, (**input).clone(), (**upper).clone())
-                    .with_alias(expr.alias.clone());
+                let upper_comparison =
+                    comparison(upper_op, (**input).clone(), (**upper).clone()).with_alias(expr.alias.clone());
                 self.add_bound_comparison(&upper_comparison)
             }
             BoundExprKind::Comparison { .. } => self.add_bound_comparison(expr),
@@ -490,14 +505,14 @@ impl FilterCombiner {
                 }
                 match (lower, upper) {
                     (Some(lower), Some(upper)) => {
-                        let inclusive =
-                            lower.op == ComparisonOp::GreaterThanOrEqual && upper.op == ComparisonOp::LessThanOrEqual;
+                        let lower_inclusive = lower.op == ComparisonOp::GreaterThanOrEqual;
+                        let upper_inclusive = upper.op == ComparisonOp::LessThanOrEqual;
                         let alias = if lower.alias == upper.alias {
                             lower.alias.clone()
                         } else {
                             String::new()
                         };
-                        if inclusive && lower.constant == upper.constant {
+                        if lower_inclusive && upper_inclusive && lower.constant == upper.constant {
                             result.push(
                                 comparison(
                                     ComparisonOp::Equal,
@@ -506,22 +521,20 @@ impl FilterCombiner {
                                 )
                                 .with_alias(alias),
                             );
-                        } else if inclusive {
+                        } else {
                             result.push(
                                 BoundExpr::new(
                                     BoundExprKind::Between {
                                         input: Box::new(entry.clone()),
                                         lower: Box::new(BoundExpr::constant(lower.constant.clone())),
                                         upper: Box::new(BoundExpr::constant(upper.constant.clone())),
+                                        lower_inclusive,
+                                        upper_inclusive,
                                     },
                                     LogicalType::BOOLEAN,
                                 )
                                 .with_alias(alias),
                             );
-                        } else {
-                            // a BETWEEN with an exclusive bound is its two comparisons here
-                            result.push(bound(lower, entry));
-                            result.push(bound(upper, entry));
                         }
                     }
                     (Some(info), None) | (None, Some(info)) => result.push(bound(info, entry)),

@@ -182,11 +182,14 @@ pub enum BoundExprKind {
         checks: Vec<(BoundExpr, BoundExpr)>,
         else_expr: Box<BoundExpr>,
     },
-    /// `BoundBetweenExpression`, inclusive on both sides.
+    /// `BoundBetweenExpression`. A BETWEEN of SQL is inclusive on both sides; the filter combiner folds
+    /// two comparisons into one with the bounds they had (`lower_inclusive`, `upper_inclusive`).
     Between {
         input: Box<BoundExpr>,
         lower: Box<BoundExpr>,
         upper: Box<BoundExpr>,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
     },
     /// `nextval`, `currval` or `setval` with the sequence bound (`NextvalBindData`); `arguments`
     /// are the ones after its name. It changes state, so it never folds.
@@ -346,6 +349,44 @@ pub struct BoundExpr {
 }
 
 impl BoundExpr {
+    /// A BETWEEN as its two comparisons, `input >(=) lower AND input <(=) upper`
+    /// (`BoundBetweenExpression::LowerComparisonType` / `UpperComparisonType`).
+    pub fn between_comparisons(
+        input: &BoundExpr,
+        lower: &BoundExpr,
+        upper: &BoundExpr,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
+    ) -> BoundExpr {
+        let compare = |op, bound: &BoundExpr| {
+            BoundExpr::new(
+                BoundExprKind::Comparison {
+                    op,
+                    left: Box::new(input.clone()),
+                    right: Box::new(bound.clone()),
+                },
+                LogicalType::BOOLEAN,
+            )
+        };
+        let lower_op = if lower_inclusive {
+            ComparisonOp::GreaterThanOrEqual
+        } else {
+            ComparisonOp::GreaterThan
+        };
+        let upper_op = if upper_inclusive {
+            ComparisonOp::LessThanOrEqual
+        } else {
+            ComparisonOp::LessThan
+        };
+        BoundExpr::new(
+            BoundExprKind::Conjunction {
+                and: true,
+                children: vec![compare(lower_op, lower), compare(upper_op, upper)],
+            },
+            LogicalType::BOOLEAN,
+        )
+    }
+
     pub fn new(kind: BoundExprKind, return_type: LogicalType) -> Self {
         Self {
             kind,
@@ -398,7 +439,7 @@ impl BoundExpr {
             | BoundExprKind::TopNFilter { child, .. } => vec![child],
             BoundExprKind::Subquery { child, correlated, .. } => child.iter().map(|c| &**c).chain(correlated).collect(),
             BoundExprKind::Comparison { left, right, .. } => vec![left, right],
-            BoundExprKind::Between { input, lower, upper } => vec![input, lower, upper],
+            BoundExprKind::Between { input, lower, upper, .. } => vec![input, lower, upper],
             BoundExprKind::ListLambda {
                 list,
                 initial,
@@ -437,7 +478,7 @@ impl BoundExpr {
                 child.iter_mut().map(|c| &mut **c).chain(correlated).collect()
             }
             BoundExprKind::Comparison { left, right, .. } => vec![left, right],
-            BoundExprKind::Between { input, lower, upper } => vec![input, lower, upper],
+            BoundExprKind::Between { input, lower, upper, .. } => vec![input, lower, upper],
             BoundExprKind::ListLambda {
                 list,
                 initial,
@@ -710,7 +751,25 @@ impl fmt::Display for BoundExpr {
                     }
                 }
             }
-            BoundExprKind::Between { input, lower, upper } => write!(f, "({input} BETWEEN {lower} AND {upper})"),
+            // `BetweenToString`: exclusive bounds print as the comparisons they are
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive: true,
+                upper_inclusive: true,
+            } => write!(f, "({input} BETWEEN {lower} AND {upper})"),
+            BoundExprKind::Between {
+                input,
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => write!(
+                f,
+                "{}",
+                BoundExpr::between_comparisons(input, lower, upper, *lower_inclusive, *upper_inclusive)
+            ),
             BoundExprKind::Case { checks, else_expr } => {
                 f.write_str("CASE")?;
                 for (when, then) in checks {

@@ -1573,8 +1573,8 @@ fn bloom_rules_out(
         E::Conjunction { and: false, children } => children
             .iter()
             .all(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, path, normalized)),
-        // `x BETWEEN c AND c` is `x = c`
-        E::Between { input, lower, upper } => match (&input.kind, &lower.kind, &upper.kind) {
+        // `x BETWEEN c AND c` is `x = c` (or never true, with an exclusive bound)
+        E::Between { input, lower, upper, .. } => match (&input.kind, &lower.kind, &upper.kind) {
             (E::Reference(_), E::Constant(low), E::Constant(high)) if low == high => {
                 let equal = crate::planner::expression::BoundExpr::new(
                     E::Comparison {
