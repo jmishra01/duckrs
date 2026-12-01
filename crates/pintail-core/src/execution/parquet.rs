@@ -2741,12 +2741,15 @@ impl Partitioning {
     }
 }
 
-/// `RETURN_FILES`, `RETURN_STATS` and `WRITE_EMPTY_FILE`.
+/// `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES` and `WRITE_EMPTY_FILE`.
 #[derive(Debug, Clone)]
 pub struct CopyOutputOptions {
     pub return_files: bool,
     pub return_stats: bool,
     pub write_empty_file: bool,
+    /// `RETURN_COLUMN_TYPES`: the `columns` value every row of the result ends with, the name and type of each
+    /// column of the query
+    pub column_types: Option<Value>,
 }
 
 impl Default for CopyOutputOptions {
@@ -2755,8 +2758,17 @@ impl Default for CopyOutputOptions {
             return_files: false,
             return_stats: false,
             write_empty_file: true,
+            column_types: None,
         }
     }
+}
+
+/// `GetCopyFunctionReturnLogicalTypes` of `columns`: the name and type of each copied column.
+pub fn column_types_type() -> LogicalType {
+    LogicalType::list(LogicalType::struct_type(vec![
+        ("name".to_string(), LogicalType::VARCHAR),
+        ("type".to_string(), LogicalType::new(LogicalTypeId::Type)),
+    ]))
 }
 
 /// The files written, and the partition values of the files being written, by path.
@@ -2876,19 +2888,47 @@ impl CopyOutputOptions {
                 column.set_value(row, value)?;
             }
         }
-        Ok(DataChunk::from_columns(columns, files.len()))
+        // `ReturnNoFileStatistics`: with the columns, no file (WRITE_EMPTY_FILE false, or a PARTITION_BY without
+        // rows) is still a row: no filename, no rows, and nothing else
+        let rows = if files.is_empty() && self.column_types.is_some() {
+            for column in columns.iter_mut() {
+                let ty = column.logical_type().clone();
+                column.set_value(0, &Value::null(ty))?;
+            }
+            columns[1].set_value(0, &Value::bigint(0))?;
+            1
+        } else {
+            files.len()
+        };
+        self.push_column_types(&mut columns, rows)?;
+        Ok(DataChunk::from_columns(columns, rows))
     }
 
     /// The types of what the COPY returns.
     pub fn types(&self) -> Vec<LogicalType> {
-        if self.return_stats {
-            return Self::stats_types();
-        }
-        if self.return_files {
+        let mut types = if self.return_stats {
+            Self::stats_types()
+        } else if self.return_files {
             vec![LogicalType::BIGINT, LogicalType::list(LogicalType::VARCHAR)]
         } else {
             vec![LogicalType::BIGINT]
+        };
+        if self.column_types.is_some() {
+            types.push(column_types_type());
         }
+        types
+    }
+
+    /// `ReturnColumnTypes`: the `columns` value as the last column of each of `rows` rows.
+    fn push_column_types(&self, columns: &mut Vec<Vector>, rows: usize) -> Result<()> {
+        if let Some(value) = &self.column_types {
+            let mut vector = Vector::new(column_types_type(), rows.max(1));
+            for row in 0..rows {
+                vector.set_value(row, value)?;
+            }
+            columns.push(vector);
+        }
+        Ok(())
     }
 
     /// The row a COPY returns: the rows, and with RETURN_FILES the files.
@@ -2903,6 +2943,7 @@ impl CopyOutputOptions {
             list.set_value(0, &Value::list(LogicalType::VARCHAR, items)?)?;
             columns.push(list);
         }
+        self.push_column_types(&mut columns, 1)?;
         Ok(DataChunk::from_columns(columns, 1))
     }
 }

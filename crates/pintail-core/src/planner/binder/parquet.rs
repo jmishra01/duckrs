@@ -1045,6 +1045,7 @@ impl Binder<'_> {
         }
         options.rotation = partition.rotation(&path, "parquet", file_size_bytes, row_groups_per_file, per_thread)?;
         options.output = output.build(options.partitioning.is_some(), per_thread, ordered, None)?;
+        options.output.column_types = output.column_types(&bound.names, &bound.types)?;
         options.writer.return_stats = options.output.return_stats;
         let (result_names, return_type) = copy_result(&options.output);
         let result_types = options.output.types();

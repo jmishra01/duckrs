@@ -1245,8 +1245,8 @@ fn create_node(
         variant: false,
     };
     match ty.id() {
-        T::Struct | T::Tuple => {
-            // `TupleType::NamedChildren`: TUPLE children are `element1`, `element2`, ...
+        T::Struct | T::Tuple | T::Union => {
+            // `TupleType::NamedChildren`: unnamed children (TUPLE members, the UNION tag) are `element1`, ...
             let fields: Vec<(String, LogicalType)> = ty
                 .struct_children()
                 .iter()
@@ -1408,9 +1408,6 @@ fn create_node(
                 children,
                 can_have_nulls,
             });
-        }
-        T::Union => {
-            return Err(crate::unported(format!("writing {ty} to a Parquet file")));
         }
         _ => {}
     }
