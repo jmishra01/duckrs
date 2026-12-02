@@ -582,6 +582,8 @@ struct CountSink {
     /// a line that was longer: where it starts, and how long it is
     long_line: Option<(usize, usize)>,
     line_start: usize,
+    /// `buffer_size`, which the file is read in: a line that is not done when a buffer starts is checked there
+    buffer_size: Option<usize>,
     per_count: std::collections::BTreeMap<usize, usize>,
 }
 
@@ -679,6 +681,12 @@ impl ColumnCountScanner {
         }
     }
 
+    /// The scan reads buffers of `size` bytes (`CSVBufferManager`), at whose starts the line being read is checked.
+    pub fn with_buffer_size(mut self, size: Option<usize>) -> Self {
+        self.sink.buffer_size = size.filter(|size| *size > 0);
+        self
+    }
+
     /// How long the line that was too long is.
     pub fn long_line(&self) -> Option<usize> {
         self.sink.long_line.map(|(_, size)| size)
@@ -712,14 +720,43 @@ impl ColumnCountScanner {
     }
 
     /// `ColumnCountScanner::ParseChunk`
+    /// `ColumnCountScanner::FinalizeChunkProcess`: each buffer the scan moves into checks the line not yet done,
+    /// inside quotes too, so a line that is too long fails there, before what comes later in it. Whether a buffer
+    /// starts after the open line passed the limit, up to `end`.
+    fn line_too_long_at_buffer(&mut self, end: usize) -> bool {
+        let Some(size) = self.sink.buffer_size else {
+            return false;
+        };
+        let start = self.sink.line_start;
+        let limit = start.saturating_add(self.sink.maximum_line_size);
+        // the first buffer that starts past the limit
+        let boundary = (limit / size + 1).saturating_mul(size);
+        if boundary > end {
+            return false;
+        }
+        self.sink.long_line.get_or_insert((start, boundary - start));
+        self.sink.error = true;
+        true
+    }
+
     pub fn parse_chunk(&mut self, data: &[u8]) {
         self.sink.rows.clear();
         self.machine.process(data, &mut self.sink);
+        if self.sink.error && self.sink.long_line.is_none() {
+            let end = self.machine.position.min(data.len().saturating_sub(1));
+            if self.line_too_long_at_buffer(end) {
+                self.sink.rows.clear();
+            }
+            return;
+        }
         if self.sink.rows.len() >= self.sink.limit || self.sink.error {
             return;
         }
         if self.machine.position >= data.len() && !self.machine.finished {
             self.machine.finished = true;
+            if self.line_too_long_at_buffer(data.len().saturating_sub(1)) {
+                return;
+            }
             if self.machine.quoted_current() && self.machine.states[0] != State::Unquoted {
                 self.sink.error = true;
                 return;
