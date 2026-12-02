@@ -21,7 +21,7 @@ use crate::execution::external_sort::SortSpill;
 use crate::execution::group_table::GroupTable;
 use crate::execution::run_plan;
 use crate::execution::temporary::{self, PartitionedSpill, SpillFile};
-use crate::function::aggregates::{AggregateState, combine_states, value_keys};
+use crate::function::aggregates::{AggregateState, ClusteredRows, combine_states, value_keys};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -5521,6 +5521,8 @@ impl PhysicalAggregate {
             let ids = self.find_groups(set, vectors, chunk.len(), state)?;
             // the rows of the aggregates without a filter are the same: made once, if one needs them
             let mut all_rows: Option<Vec<(usize, usize)>> = None;
+            // the rows in the order of their groups, made once for the aggregates that add a group's values together
+            let mut clustered: Option<Option<ClusteredRows>> = None;
             let ungrouped = set.groups.is_empty();
             for (i, (aggregate, input)) in self.aggregates.iter().zip(inputs).enumerate() {
                 if input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none() {
@@ -5529,6 +5531,21 @@ impl PhysicalAggregate {
                         && aggregate
                             .function
                             .update_all(input.input.as_ref(), chunk.len(), &mut state.states[i][0])?
+                    {
+                        continue;
+                    }
+                    let groups = state.states[i].len();
+                    let clustered = clustered
+                        .get_or_insert_with(|| ClusteredRows::new(&ids, groups))
+                        .as_ref()
+                        .filter(|_| !ungrouped);
+                    if let Some(clustered) = clustered
+                        && aggregate.function.update_clustered(
+                            input.input.as_ref(),
+                            chunk.len(),
+                            clustered,
+                            &mut state.states[i],
+                        )?
                     {
                         continue;
                     }
