@@ -638,6 +638,7 @@ test/optimizer/projection_pullup.test
 test/optimizer/projection_pullup_nested.test
 test/optimizer/projection_pullup_nested_plan.test
 test/optimizer/projection_pullup_projection_map.test
+test/optimizer/pullup_filters.test
 test/optimizer/pullup_join_expression.test
 test/optimizer/pullup_join_expression_errors.test
 test/optimizer/pullup_join_expression_semantics.test

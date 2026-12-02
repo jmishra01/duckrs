@@ -13,7 +13,7 @@ use pintail_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort
 use pintail_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
 use pintail_common::value::{Value, ValueData};
 use pintail_common::vector::{SelectionVector, Vector};
-use pintail_common::{Error, ErrorKind, Result};
+use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::fmt;
 use std::sync::Arc;
 
@@ -1920,6 +1920,115 @@ fn to_aggregate_state(args: &pintail_common::vector::DataChunk, result: &mut Vec
 /// Groups up to this many have their sums of a chunk in arrays of their own, which go into their states at once.
 const LOCAL_SUM_GROUPS: usize = 1024;
 
+/// `ClusteredAggr`: the rows of a chunk in the order of their group, made once and read by every aggregate. The
+/// rows of group `g` are `order[bounds[g]..bounds[g + 1]]`, in their order in the chunk, so that an aggregate adds
+/// the values of a group together in registers, not each into the state of its row's group.
+pub struct ClusteredRows {
+    order: Vec<u32>,
+    bounds: Vec<u32>,
+}
+
+impl ClusteredRows {
+    /// For rows `0..ids.len()` of groups `ids`, where there are few groups for the rows: none where there are more
+    /// than a quarter as many as rows, or more than [`LOCAL_SUM_GROUPS`].
+    pub fn new(ids: &[usize], groups: usize) -> Option<Self> {
+        if groups == 0 || groups > LOCAL_SUM_GROUPS || groups * 4 > ids.len() {
+            return None;
+        }
+        // counted in turn in one of four banks: rows of a group often come in runs, and an increment would otherwise
+        // wait for the one of the row before
+        let mut banks = [
+            vec![0u32; groups],
+            vec![0u32; groups],
+            vec![0u32; groups],
+            vec![0u32; groups],
+        ];
+        let mut four = ids.chunks_exact(4);
+        for ids in four.by_ref() {
+            for bank in 0..4 {
+                banks[bank][ids[bank]] += 1;
+            }
+        }
+        for &group in four.remainder() {
+            banks[0][group] += 1;
+        }
+        let mut bounds = Vec::with_capacity(groups + 1);
+        let mut next = vec![0u32; groups];
+        let mut start = 0u32;
+        bounds.push(0);
+        for group in 0..groups {
+            next[group] = start;
+            start += banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group];
+            bounds.push(start);
+        }
+        let mut order = vec![0u32; ids.len()];
+        for (row, &group) in ids.iter().enumerate() {
+            order[next[group] as usize] = row as u32;
+            next[group] += 1;
+        }
+        Some(Self { order, bounds })
+    }
+
+    fn groups(&self) -> usize {
+        self.bounds.len() - 1
+    }
+
+    fn rows(&self, group: usize) -> &[u32] {
+        &self.order[self.bounds[group] as usize..self.bounds[group + 1] as usize]
+    }
+}
+
+/// `I64VectorSumSafe`: values whose bits past the lowest `63 - log2(STANDARD_VECTOR_SIZE)` are all the sign's add up,
+/// at most `STANDARD_VECTOR_SIZE` of them, without leaving an `int64_t`.
+const SUM_OVERFLOW_MASK: u64 = !((1u64 << (63 - STANDARD_VECTOR_SIZE.trailing_zeros())) - 1);
+
+/// The sum of the values of `rows`, positions in `data` through `sel`, in 64 bits where every value is small enough
+/// that they can't overflow it, and in 128 otherwise.
+fn clustered_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, rows: &[u32]) -> i128 {
+    let mut sums = [0i64; 4];
+    let mut bits = 0u64;
+    let mut add = |bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        sums[bank] = sums[bank].wrapping_add(value);
+    };
+    let mut four = rows.chunks_exact(4);
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            for rows in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[rows[bank] as usize].into());
+                }
+            }
+            for &row in four.remainder() {
+                add(0, data[row as usize].into());
+            }
+        }
+        (_, Some(indices)) => {
+            for rows in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[indices[rows[bank] as usize] as usize].into());
+                }
+            }
+            for &row in four.remainder() {
+                add(0, data[indices[row as usize] as usize].into());
+            }
+        }
+        (sel, None) => {
+            for &row in rows {
+                add(0, data[sel.get(row as usize)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        // four sums of at most `STANDARD_VECTOR_SIZE` values each that fit: their total fits in 128 bits
+        sums.iter().map(|&sum| i128::from(sum)).sum()
+    } else {
+        rows.iter()
+            .map(|&row| i128::from(Into::<i64>::into(data[sel.get(row as usize)])))
+            .sum()
+    }
+}
+
 fn add_integers<T: NativeType + Into<i128>>(
     input: &Vector,
     count: usize,
@@ -2242,6 +2351,72 @@ impl AggregateFunction {
             }
             _ => Ok(false),
         }
+    }
+
+    /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
+    /// order of their groups (`UpdateStatesClustered`): counts, and the sums of integers of 64 bits or fewer without
+    /// NULLs. False, with `states` untouched, for the others and where a total would overflow, which then take their
+    /// rows as pairs (and the error of the row that overflows).
+    pub fn update_clustered(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() || states.len() != clustered.groups() || clustered.order.len() != count {
+            return Ok(false);
+        }
+        let Some(input) = input else {
+            if self.kind != CountStar {
+                return Ok(false);
+            }
+            for (group, state) in states.iter_mut().enumerate() {
+                if let AggregateState::Count(n) = state {
+                    *n += clustered.rows(group).len() as i64;
+                }
+            }
+            return Ok(true);
+        };
+        if !matches!(
+            self.kind,
+            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+        ) {
+            return Ok(false);
+        }
+        let u = input.to_unified(count);
+        if !u.validity.all_valid() {
+            return Ok(false);
+        }
+        let mut totals = Vec::with_capacity(states.len());
+        for (group, state) in states.iter().enumerate() {
+            let AggregateState::Integer { sum, .. } = state else {
+                return Ok(false);
+            };
+            let rows = clustered.rows(group);
+            let added = match input.physical_type() {
+                PhysicalType::Int16 => clustered_sum(u.data::<i16>(), &u.sel, rows),
+                PhysicalType::Int32 => clustered_sum(u.data::<i32>(), &u.sel, rows),
+                PhysicalType::Int64 => clustered_sum(u.data::<i64>(), &u.sel, rows),
+                _ => return Ok(false),
+            };
+            let Some(total) = sum.checked_add(added) else {
+                return Ok(false);
+            };
+            // the `int64_t` sum: the rows in turn give the error of the one past it
+            if self.kind == SumNoOverflow && i64::try_from(total).is_err() {
+                return Ok(false);
+            }
+            totals.push(total);
+        }
+        for (group, (state, total)) in states.iter_mut().zip(totals).enumerate() {
+            if let AggregateState::Integer { sum, count } = state {
+                *sum = total;
+                *count += clustered.rows(group).len() as u64;
+            }
+        }
+        Ok(true)
     }
 
     /// `update`, with the `value_keys` of `input` when the caller has them. A window updates one
