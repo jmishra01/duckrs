@@ -7,6 +7,7 @@
 //! the calling thread.
 
 pub mod art;
+pub mod copy_batch;
 pub mod csv;
 pub mod csv_sniffer;
 pub mod csv_state_machine;
@@ -355,6 +356,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 filter,
                 prune,
                 logger: crate::logging::current_file_logger(),
+                opened: Default::default(),
             })
         }
         LogicalOperatorKind::CopyToParquet { path, names, options } => Box::new(parquet::PhysicalCopyToParquet::new(

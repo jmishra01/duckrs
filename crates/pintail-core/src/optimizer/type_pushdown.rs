@@ -71,6 +71,7 @@ pub fn push_down_types(plan: &mut LogicalOperator) {
 /// A copy of the scan's data, to change its types in.
 pub(super) fn clone_scan(scan: &CsvScanData) -> CsvScanData {
     CsvScanData {
+        function_name: scan.function_name.clone(),
         files: scan.files.clone(),
         options: scan.options.clone(),
         names: scan.names.clone(),

@@ -2175,11 +2175,13 @@ test/sql/copy/parquet/writer/write_map.test
 test/sql/copy/parquet/writer/write_stats_big_string.test
 test/sql/copy/parquet/writer/write_stats_null_count.test
 test/sql/copy/parquet/writer/write_struct.test
+test/sql/copy/partitioned/hive_filter_pushdown.test
 test/sql/copy/partitioned/hive_partition_append.test
 test/sql/copy/partitioned/hive_partition_case_insensitive_column.test
 test/sql/copy/partitioned/hive_partition_compression.test
 test/sql/copy/partitioned/hive_partition_duplicate_name.test
 test/sql/copy/partitioned/hive_partition_escape.test
+test/sql/copy/partitioned/hive_partition_join_pushdown.test
 test/sql/copy/partitioned/hive_partition_recursive_cte.test
 test/sql/copy/partitioned/hive_partitioned_delayed_flush.test
 test/sql/copy/partitioned/hive_partitioned_write.test
@@ -2193,6 +2195,7 @@ test/sql/copy/partitioned/partition_path.test
 test/sql/copy/partitioned/partition_path_json.test
 test/sql/copy/partitioned/partitioned_asof_join.test
 test/sql/copy/partitioned/partitioned_early_finalize.test
+test/sql/copy/partitioned/partitioned_file_rotation.test
 test/sql/copy/partitioned/partitioned_flush_join_race.test
 test/sql/copy/partitioned/partitioned_full_outer_hash_join.test
 test/sql/copy/partitioned/partitioned_iejoin.test
@@ -2202,6 +2205,9 @@ test/sql/copy/partitioned/partitioned_outer_asof_join.test
 test/sql/copy/partitioned/partitioned_row_group_size_bytes_boundary.test
 test/sql/copy/partitioned/partitioned_window.test
 test/sql/copy/partitioned/partitioned_write_backpressure.test
+test/sql/copy/partitioned/partitioned_write_batch_limits.test
+test/sql/copy/partitioned/partitioned_written_batch_bytes.test
+test/sql/copy/partitioned/partitioned_written_key_edges.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
 test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test

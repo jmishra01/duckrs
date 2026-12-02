@@ -228,6 +228,8 @@ pub struct CsvFile {
 /// What the binder found out, and what the scan needs.
 #[derive(Debug)]
 pub struct CsvScanData {
+    /// the function called (`read_csv`, `read_csv_auto`), which EXPLAIN names
+    pub function_name: String,
     pub files: Vec<CsvFile>,
     pub options: CsvReadOptions,
     /// the columns that come from the files
