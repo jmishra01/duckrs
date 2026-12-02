@@ -1,0 +1,206 @@
+# pintail-server: design draft
+
+Status: draft, 2026-12-03. Not agreed yet. Nothing is built.
+
+## 1. Goal
+
+Run PintailDB as a network service on one machine. Clients connect over the network, run SQL
+and get results back. This is "Level 1" of the cloud plan: one server process, one or more
+databases, many concurrent clients. The engine stays single-node and in-process.
+
+Out of scope for this document: data on object storage (S3), stateless compute and distributed
+queries. Section 9 says what this design must leave room for.
+
+## 2. Requirements
+
+**Must have**
+- Standard clients work unchanged: `psql`, JDBC/ODBC Postgres drivers, BI tools (DBeaver,
+  Grafana, Metabase).
+- Many concurrent sessions. Each session has its own transaction state and settings.
+- Authentication and TLS.
+- Per-query limits: timeout and memory, so one client can't take down the server.
+- Cancel a running query from the client (Ctrl-C in `psql`).
+- Graceful shutdown: stop accepting connections, let running queries finish or cancel them,
+  then checkpoint.
+
+**Should have**
+- A fast columnar path for data tools (Python, Polars, Spark) via Arrow Flight SQL.
+- Metrics (Prometheus) and structured logs.
+- Separate databases per tenant.
+
+**Not in this version**
+- Replication, high availability, more than one writer process per database file.
+- Splitting a query across machines.
+
+## 3. Where it sits in the crate graph
+
+```
+common → parser → core (catalog … execution) → main → pintail → server
+                                                              ↘ cli, capi
+```
+
+- New crate **`crates/pintail-server`**, a library plus a `pintail-server` binary.
+- It depends on `pintail` (the public `Database` / `Connection` API), never on `pintail-core`
+  internals. If the server needs something the public API lacks, add it to `pintail` (or
+  `pintail-main`) first.
+- Networking dependencies (`tokio`, `rustls`, `pgwire`, `arrow-flight`, `tonic`) are allowed
+  **only** in this crate. No engine crate gets an async runtime.
+- No `unsafe` (`CLAUDE.md` §3: the server is not on the allowed list).
+- Wait for the planned `pintail-core` crate split (`CLAUDE.md` §1) before landing this, or at
+  least make sure the server only uses the `pintail` crate's API, so the split doesn't touch it.
+
+## 4. Protocols
+
+| Protocol | For | Crate | Phase |
+|---|---|---|---|
+| Postgres wire v3 | psql, drivers, BI tools | `pgwire` | 1 |
+| Arrow Flight SQL | Python/Polars/Spark, bulk transfer | `arrow-flight` (gRPC via `tonic`) | 2 |
+| HTTP + JSON | curl, simple apps, health checks | `axum` or `hyper` | health/metrics in 1, queries later |
+
+**Why the Postgres protocol first:** every language and BI tool already speaks it, so we get
+clients for free. Costs:
+- Row-oriented: results are converted from `DataChunk` to rows (text or binary format per
+  column). This is a cold, per-row path that lives in the server, so it is fine under
+  `CLAUDE.md` §2, but convert from typed vectors where possible, not via `Value` for each cell.
+- Type mapping: Pintail types → Postgres OIDs. Types with no Postgres equivalent (`HUGEINT`,
+  `UNION`, `MAP`, `STRUCT`, `LIST`) are sent as text (or as `numeric` for `HUGEINT`).
+- Catalog queries: BI tools query `pg_catalog` and `information_schema`. DuckDB already has a
+  `pg_catalog` compatibility layer; check how much of it Pintail has before promising tool support.
+
+**Arrow Flight SQL** second: results are already columnar, and `pintail` already has
+`arrow_export.rs` / `Connection::query_arrow`, so batches go out with almost no conversion.
+
+Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
+- `Q` → `Connection::query` (one or more statements, via `extract_statements`).
+- `Parse` → `Connection::prepare`; `Bind` + `Execute` → `Connection::execute` with the bound
+  values. Prepared statements are kept per session by name.
+
+## 5. Process and threading model
+
+```
+             tokio runtime (network only, few threads)
+  ┌────────────────────────────────────────────────────────┐
+  │ listener → TLS → auth → Session task (one per client)  │
+  └─────────────┬──────────────────────────▲───────────────┘
+                │ QueryRequest (channel)   │ DataChunks / errors (bounded channel)
+  ┌─────────────▼──────────────────────────┴───────────────┐
+  │ worker for this session (blocking thread)              │
+  │   owns pintail::Connection                             │
+  │   runs query → engine uses its own thread pool         │
+  └────────────────────────────────────────────────────────┘
+```
+
+- **One `Database` per database file**, opened read-write once and shared (`Arc`) by every
+  session that uses it. A registry maps database names to open `Database`s.
+- **One `Connection` per session.** A `Connection` keeps transaction state and settings, and its
+  methods take `&mut self`, so each one is owned by exactly one blocking worker. The tokio task
+  never touches it directly; it sends requests over a channel.
+- **Engine parallelism stays as it is.** A query uses the engine's own threads (`threads`
+  setting). The server sets a server-wide cap so that N concurrent queries × `threads` doesn't
+  oversubscribe the machine (see §7).
+- **Backpressure:** results flow through a bounded channel. If the client reads slowly, the worker
+  waits instead of buffering the whole result in memory.
+
+### Gap: real streaming results
+
+`Connection::stream` returns a `ChunkedResult`, but today it wraps an already materialized
+`QueryResult`: the whole result is in memory before the first chunk goes out. For a server
+that is the biggest risk (one `SELECT * FROM big_table` uses memory for the whole table).
+
+Needed in `pintail-main` / `pintail` before production: a streaming result that pulls chunks
+from the executor as the client reads them (DuckDB's `StreamQueryResult` / `PendingQueryResult`).
+Until then: cap result size with a setting, and return an error past it.
+
+## 6. Sessions, auth and tenancy
+
+- **Session state:** the `Connection`, named prepared statements, open portals, current database,
+  user, start time, and a cancel handle (§7).
+- **Authentication, phase 1:** username + password via SCRAM-SHA-256 (what Postgres uses), with
+  users in a config file holding salted hashes, never plain text. Phase 2: tokens (JWT/OIDC) for
+  cloud deployments.
+- **TLS:** `rustls`, required by default; plain TCP only with an explicit flag for local use.
+- **Tenancy:** one database file per tenant, picked by the `database` field of the Postgres
+  startup message, under one data directory. A user is allowed only the databases the config lists.
+- **Sandboxing:** a remote client must not read the server's files. For every session, set
+  `enable_external_access = false`, or restrict paths with the existing `FileAccess` /
+  `allowed_paths` / `allowed_directories` settings, and lock the configuration
+  (`lock_configuration = true`) so the client can't undo it with `SET`. Also block `ATTACH` of
+  arbitrary paths and `INSTALL` / `LOAD`. Check each of these against the Pintail code before
+  relying on it.
+
+## 7. Resource limits and cancellation
+
+- **Timeout:** the engine already has `max_execution_time` (a deadline set with
+  `pintail_common::interrupt::with_deadline`, checked by `interrupt::check()`). The server sets a
+  default per user or tenant.
+- **Cancel:** missing in the engine. `interrupt` holds only a deadline per thread; nothing can stop
+  a running query from outside. Add a cancel flag (an `Arc<AtomicBool>` checked next to the deadline
+  in `interrupt::check()`) to `pintail-common`, plus a `Connection::interrupt_handle()` that the server
+  keeps per session. The Postgres `CancelRequest` (sent on a new connection with the session's key)
+  and Flight's cancel both set it.
+- **Memory:** `memory_limit` is per database in the engine. The server sets it per database file
+  and keeps the sum below the machine's RAM. Spilling goes to a per-database temp directory.
+- **Concurrency:** a server-wide limit on running queries (a semaphore). Further queries wait in a
+  queue with a timeout, so a burst of queries doesn't start 200 × `threads` workers.
+- **Max result size:** until streaming lands (§5).
+
+## 8. Operations
+
+- **Config:** one TOML file: listen addresses, TLS cert and key, data directory, users, per-tenant
+  limits. Command-line flags override it.
+- **Shutdown:** on SIGTERM, stop accepting connections, wait up to a grace period, cancel what is
+  left, then `CHECKPOINT` each database and close it.
+- **Health:** HTTP `/healthz` (process up) and `/readyz` (databases open).
+- **Metrics:** Prometheus `/metrics`: sessions, running and queued queries, query latency, bytes
+  sent, memory used, spill bytes.
+- **Logs:** structured (`tracing`), one line per query with user, database, duration and rows,
+  never the parameter values (they can hold personal data).
+- **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
+- **Backups:** `CHECKPOINT` + copy of the file, or `EXPORT DATABASE`, on a schedule.
+
+## 9. Leaving room for later levels
+
+- **Object storage (Level 2):** file access in the engine is free functions today
+  (`execution/file_system.rs`: `read_range`, `read_file`, `glob`, ...), not a trait. Reading
+  Parquet/CSV from S3, and keeping database files on S3, needs a `FileSystem` trait in
+  `pintail-core/src/storage/` (or `pintail-common`) with local and remote implementations. That
+  is engine work on its own branch, not part of the server. The existing `secret/` module in
+  `pintail-main` (`CREATE SECRET`) is where S3 credentials would come from.
+- **Stateless compute:** a database registry that can open a database from a remote path, so a
+  server can start anywhere.
+- **Distributed queries:** not planned. Nothing in this design blocks a coordinator built on top
+  later.
+
+## 10. Engine changes this needs (outside the server crate)
+
+Each one goes on its own branch and is useful without the server:
+
+1. **Cancel flag** in `pintail_common::interrupt` + `Connection::interrupt_handle()`.
+2. **Streaming query result** in `pintail-main` / `pintail` (pull chunks as the client reads).
+3. **Check sandbox settings** (`enable_external_access`, `allowed_paths`, `lock_configuration`)
+   and finish what is missing.
+4. **Check the `pg_catalog` / `information_schema` coverage** that BI tools need.
+5. Later: the **`FileSystem` trait** (§9).
+
+## 11. Phases
+
+| Phase | Delivers |
+|---|---|
+| 0 | Engine items 1 and 2 from §10 |
+| 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
+| 2 | Arrow Flight SQL endpoint |
+| 3 | Token auth (OIDC), audit log, per-tenant quotas |
+| 4 | Object storage (separate design, see §9) |
+
+**Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets
+the same results as the CLI; Ctrl-C cancels a long query; 50 concurrent clients run without
+going over the memory limit; `cargo clippy --workspace --all-targets -- -D warnings` passes.
+
+## 12. Open questions
+
+1. Postgres protocol first, or Flight SQL first if the first users are data tools, not BI tools?
+2. One process for all tenants, or one process (container) per tenant? The second is simpler to
+   isolate and to limit, the first uses the machine better.
+3. Can a read-only replica be served from the same file by another process (`read_only = true`),
+   for scaling reads on one machine?
+4. Name of the binary: `pintail-server` or `pintaild`?

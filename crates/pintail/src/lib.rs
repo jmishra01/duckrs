@@ -11,6 +11,8 @@ pub use pintail_common::types::{LogicalType, LogicalTypeId};
 pub use pintail_common::value::Value;
 pub use pintail_common::vector::DataChunk;
 pub use pintail_common::{Error, ErrorKind, Result};
+pub use pintail_common::interrupt::InterruptHandle;
+pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::Replacement;
 pub use pintail_main::MaterializedQueryResult as QueryResult;
@@ -269,6 +271,25 @@ impl Connection {
         record_batches(&result, batch_rows)
     }
 
+    /// Runs `sql` and gives `on_item` the columns of the last statement's result ([`StreamItem::Columns`], once),
+    /// then its rows a chunk at a time ([`StreamItem::Chunk`]), as C++'s `StreamQueryResult` does. A SELECT hands its
+    /// rows over while it runs, so they are never all in memory: the query waits while `on_item` is
+    /// [`STREAM_BUFFER_CHUNKS`] chunks behind. Any other statement's result is gathered first, then given the same way.
+    /// An error from `on_item` stops the query, and is what this returns.
+    pub fn query_stream(&mut self, sql: &str, mut on_item: impl FnMut(StreamItem) -> Result<()>) -> Result<()> {
+        self.context.query_stream(sql, &mut on_item)
+    }
+
+    /// [`Self::query_stream`] for a prepared statement, with values for its parameters `1`, `2`, ...
+    pub fn execute_stream(
+        &mut self,
+        statement: &PreparedStatement,
+        values: &[Value],
+        mut on_item: impl FnMut(StreamItem) -> Result<()>,
+    ) -> Result<()> {
+        self.context.execute_prepared_stream(&statement.data, values, &mut on_item)
+    }
+
     /// Runs `sql` and gives its rows a chunk at a time ([`ChunkedResult::fetch`], as C++'s `QueryResult::Fetch`).
     /// The rows are all there when it returns: the chunks are those of the materialized result.
     pub fn stream(&mut self, sql: &str) -> Result<ChunkedResult> {
@@ -308,6 +329,13 @@ impl Connection {
     /// `duckdb_register_config_option`); one of that name registered before is an error.
     pub fn register_config_option(&self, option: settings::ExtensionOption) -> Result<()> {
         self.context.add_extension_option(option)
+    }
+
+    /// `Connection::Interrupt`, from another thread: a handle whose [`InterruptHandle::interrupt`] stops the query
+    /// this connection runs with an `INTERRUPT` error ("Interrupted!"). Interrupting while nothing runs stops the next
+    /// statement inside an open transaction; a statement that starts a transaction of its own clears it first.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.context.interrupt_handle()
     }
 
     /// `ClientContext::GetConnectionId`: what tells this connection apart from the others of the process.
