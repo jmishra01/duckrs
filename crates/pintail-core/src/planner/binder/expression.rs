@@ -4020,6 +4020,7 @@ impl Binder<'_> {
                     ),
                     export: Some(ty.clone()),
                     user: None,
+                    proven_no_overflow: false,
                 };
                 aggregate.function = Arc::new(sorted);
                 aggregate.children = vec![pack];

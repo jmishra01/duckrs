@@ -53,6 +53,9 @@ pub struct AggregateFunction {
     pub export: Option<LogicalType>,
     /// the callbacks of a user-defined aggregate ([`AggregateKind::User`])
     pub user: Option<super::udf::UserAggregate>,
+    /// a `sum_no_overflow` that statistics proved fits in an `int64_t` (`SumPropagateStats`): its
+    /// partial sums do too, so it adds in 64 bits and checks nothing
+    pub proven_no_overflow: bool,
 }
 
 impl fmt::Display for AggregateFunction {
@@ -98,6 +101,7 @@ impl AggregateFunctionSet {
                     kind,
                     export: None,
                     user: None,
+                    proven_no_overflow: false,
                 })
             })
             .collect();
@@ -1556,6 +1560,7 @@ pub fn export_state(
         kind: function.kind,
         export: Some(ty.clone()),
         user: function.user.clone(),
+        proven_no_overflow: false,
     };
     Ok((exported, ty))
 }
@@ -2043,6 +2048,80 @@ fn add_integers<T: NativeType + Into<i128>>(
     Ok(())
 }
 
+/// `IntegerSumOperation` of a `sum_no_overflow` that statistics proved fits in an `int64_t`: no sum of
+/// some of its values can leave it either, so the sums are of 64 bits and nothing is checked.
+fn add_proven<T: NativeType + Into<i64>>(
+    input: &Vector,
+    count: usize,
+    rows: &[(usize, usize)],
+    states: &mut [AggregateState],
+) {
+    let u = input.to_unified(count);
+    let data = u.data::<T>();
+    let validity = &u.validity;
+    let groups = states.len();
+    if groups <= LOCAL_SUM_GROUPS && rows.len() >= groups {
+        // rows in turn go to one of `BANKS` sums of their group, so that an addition doesn't wait for the one of
+        // the row before, which is often of the same group
+        const BANKS: usize = 4;
+        let mut sums = vec![0i64; BANKS * groups];
+        let mut seen = vec![0u64; BANKS * groups];
+        let mut add = |row: usize, group: usize, value: T| {
+            let slot = (row & (BANKS - 1)) * groups + group;
+            sums[slot] += value.into();
+            seen[slot] += 1;
+        };
+        match (&u.sel, validity.all_valid()) {
+            (SelectionVector::Identity, true) => {
+                for &(row, group) in rows {
+                    add(row, group, data[row]);
+                }
+            }
+            (sel, true) => match sel.indices() {
+                Some(indices) => {
+                    for &(row, group) in rows {
+                        add(row, group, data[indices[row] as usize]);
+                    }
+                }
+                None => {
+                    for &(row, group) in rows {
+                        add(row, group, data[sel.get(row)]);
+                    }
+                }
+            },
+            (sel, false) => {
+                for &(row, group) in rows {
+                    let index = sel.get(row);
+                    if validity.is_valid(index) {
+                        add(row, group, data[index]);
+                    }
+                }
+            }
+        }
+        for (group, state) in states.iter_mut().enumerate() {
+            let AggregateState::Integer { sum, count } = state else {
+                unreachable!("an integer state");
+            };
+            for bank in 0..BANKS {
+                *sum += i128::from(sums[bank * groups + group]);
+                *count += seen[bank * groups + group];
+            }
+        }
+        return;
+    }
+    for &(row, group) in rows {
+        let index = u.sel.get(row);
+        if !validity.is_valid(index) {
+            continue;
+        }
+        let AggregateState::Integer { sum, count } = &mut states[group] else {
+            unreachable!("an integer state");
+        };
+        *sum += i128::from(data[index].into());
+        *count += 1;
+    }
+}
+
 /// `BignumOperation`: the running sum of `sum` over BIGNUM.
 fn add_bignums(left: &Value, right: &Value) -> Result<Value> {
     let (ValueData::Bytes(a), ValueData::Bytes(b)) = (left.data(), right.data()) else {
@@ -2231,6 +2310,11 @@ impl AggregateFunction {
                     }
                 }
             }
+            // statistics proved that every sum fits in an `int64_t`
+            SumNoOverflow | SumDecimal if self.proven_no_overflow => match input.physical_type() {
+                PhysicalType::Int32 => add_proven::<i32>(input, count, rows, states),
+                _ => add_proven::<i64>(input, count, rows, states),
+            },
             // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
             SumNoOverflow => {
                 match input.physical_type() {
