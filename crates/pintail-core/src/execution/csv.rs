@@ -737,7 +737,31 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
         .collect();
     // the state machine, from where it runs on
     let mut exact: Option<(Machine, usize)> = None;
+    // a file that quotes the plain way needs only its quotes and line feeds looked at, for as long as it does
+    let mut fast = FastRowEnds::new(&file.dialect);
     loop {
+        if exact.is_none()
+            && let Some(plain) = &mut fast
+        {
+            let from = if offset == 0 { begin } else { 0 };
+            if plain.scan(&data, from, offset, size, bytes_per_thread, &mut at, &mut starts) {
+                offset += data.len();
+                if offset >= size || data.is_empty() {
+                    break;
+                }
+                data = read(offset)?;
+                continue;
+            }
+            // not plain after all: the state machine goes on from the last part found
+            fast = None;
+            let last = *starts.last().expect("one part");
+            at = last + bytes_per_thread;
+            if last < offset {
+                (offset, data) = (last, read(last)?);
+            }
+            let machine = Machine::with_transitions(file.dialect.clone(), machine.transitions(), 0);
+            exact = Some((machine, last - offset));
+        }
         if exact.is_none() {
             let from = if offset == 0 { begin } else { 0 };
             if quotes
@@ -803,6 +827,173 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
         starts,
         end: size,
     })
+}
+
+/// Where parts start in a file that quotes its values the plain way, found from its quotes and line ends alone:
+/// the bytes between them are passed over (`memchr`), where the state machine looks at every byte. A quote opens a
+/// value at the start of a field; in the value, two quotes are a quote, and a quote before the delimiter or the end
+/// of a line closes it; a line ends as the file's lines do, with a `\n` or with a `\r\n`. Anything else (a quote
+/// in the middle of a value, something after the closing quote, a `\r` or a `\n` that is not the file's line end)
+/// is not for this: [`FastRowEnds::scan`] says so, and the state machine, which knows all of it, takes over from the
+/// last part found. So the parts are the state machine's, which a test checks on texts of every such kind.
+struct FastRowEnds {
+    quote: u8,
+    delimiter: u8,
+    /// lines end with `\r\n` (`NewLine::CarryOn`), not with `\n`
+    carry_on: bool,
+    /// two quotes in a value are a quote: the quote is the escape too (with no escape, they are not plain)
+    doubles: bool,
+    /// in a quoted value
+    quoted: bool,
+    /// the last byte of the buffer before was a quote in a quoted value: what it is shows in this buffer
+    pending_quote: bool,
+    /// the last byte of the buffer before was a `\r` outside of a value: a `\n` has to follow
+    expect_feed: bool,
+    /// the byte before this buffer; a line feed before the first, which starts at a row
+    before: u8,
+    /// where in the file the line being read starts: an empty line ends no row, as the state machine has it
+    line_start: Option<usize>,
+}
+
+impl FastRowEnds {
+    /// The scanner for `dialect`, if it quotes the plain way: a quote that is its own escape (or none), a delimiter
+    /// of one byte, no comments, lines that end with `\n` or `\r\n`.
+    fn new(dialect: &super::csv_state_machine::Dialect) -> Option<Self> {
+        let quote = dialect.quote?;
+        let &[delimiter] = dialect.delimiter.as_slice() else {
+            return None;
+        };
+        let carry_on = match dialect.new_line {
+            NewLine::SingleN => false,
+            NewLine::CarryOn => true,
+            _ => return None,
+        };
+        let plain = dialect.escape.is_none_or(|escape| escape == quote)
+            && dialect.comment.is_none()
+            && !matches!(quote, b'\n' | b'\r')
+            && !matches!(delimiter, b'\n' | b'\r')
+            && quote != delimiter;
+        plain.then_some(Self {
+            quote,
+            delimiter,
+            carry_on,
+            doubles: dialect.escape == Some(quote),
+            quoted: false,
+            pending_quote: false,
+            expect_feed: false,
+            before: b'\n',
+            line_start: None,
+        })
+    }
+
+    /// What follows a quote in a quoted value: `Some(true)` for the quote it escapes, `Some(false)` for the end of
+    /// the value (what ends the line is looked at as the bytes outside of values are), `None` for what is not plain.
+    fn after_quote(&self, data: &[u8], at: usize) -> Option<bool> {
+        match data.get(at).copied() {
+            // the end of the file closes it
+            None => Some(false),
+            Some(byte) if byte == self.quote => self.doubles.then_some(true),
+            Some(byte) if byte == self.delimiter || byte == b'\n' || byte == b'\r' => Some(false),
+            Some(_) => None,
+        }
+    }
+
+    /// Goes over `data`, the buffer at `offset` of a file of `size` bytes, from `from`: the starts of the rows at or
+    /// past `next` go onto `starts`, each `bytes_per_thread` or more after the one before. `false` if the buffer is
+    /// not plain: what `starts` has by then are starts of rows all the same.
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &mut self,
+        data: &[u8],
+        from: usize,
+        offset: usize,
+        size: usize,
+        bytes_per_thread: usize,
+        next: &mut usize,
+        starts: &mut Vec<usize>,
+    ) -> bool {
+        let mut at = from.min(data.len());
+        if at == data.len() {
+            return true;
+        }
+        let line_start = *self.line_start.get_or_insert(offset + at);
+        let mut line_start = line_start;
+        if std::mem::take(&mut self.expect_feed) && data[at] != b'\n' {
+            return false;
+        }
+        if std::mem::take(&mut self.pending_quote) {
+            match self.after_quote(data, at) {
+                Some(true) => at += 1,
+                Some(false) => self.quoted = false,
+                None => return false,
+            }
+        }
+        while at < data.len() {
+            if self.quoted {
+                let Some(found) = memchr::memchr(self.quote, &data[at..]) else {
+                    break;
+                };
+                let quote = at + found;
+                if quote + 1 == data.len() && offset + data.len() < size {
+                    // what follows is in the next buffer
+                    self.pending_quote = true;
+                    break;
+                }
+                match self.after_quote(data, quote + 1) {
+                    Some(true) => at = quote + 2,
+                    Some(false) => {
+                        self.quoted = false;
+                        at = quote + 1;
+                    }
+                    None => return false,
+                }
+                continue;
+            }
+            // outside of a value: a quote opens one, and a line end ends a row
+            let Some(found) = memchr::memchr3(self.quote, b'\n', b'\r', &data[at..]).map(|found| at + found) else {
+                break;
+            };
+            let before = if found == 0 { self.before } else { data[found - 1] };
+            match data[found] {
+                b'\r' => {
+                    // only as the first byte of the file's line end
+                    if !self.carry_on {
+                        return false;
+                    }
+                    match data.get(found + 1) {
+                        Some(b'\n') => {}
+                        Some(_) => return false,
+                        None if offset + data.len() < size => self.expect_feed = true,
+                        None => return false,
+                    }
+                }
+                b'\n' => {
+                    if self.carry_on && before != b'\r' {
+                        return false;
+                    }
+                    let end = offset + found - usize::from(self.carry_on);
+                    let start = offset + found + 1;
+                    // (a row, not an empty line)
+                    if end > line_start && start >= *next && start < size {
+                        starts.push(start);
+                        *next = start + bytes_per_thread;
+                    }
+                    line_start = start;
+                }
+                // a quote opens a value only where a field starts
+                _ => {
+                    if before != self.delimiter && before != b'\n' {
+                        return false;
+                    }
+                    self.quoted = true;
+                }
+            }
+            at = found + 1;
+        }
+        self.before = data[data.len() - 1];
+        self.line_start = Some(line_start);
+        true
+    }
 }
 
 /// Where parts start in a file the state machine runs over a buffer at a time: after the `\n` of the first row end
@@ -2247,6 +2438,118 @@ impl CsvWriteOptions {
 mod tests {
     use super::super::csv_sniffer::sniff;
     use super::*;
+
+    /// The starts of rows the state machine finds in `data`, every one of them.
+    fn machine_row_starts(data: &[u8], dialect: &Dialect) -> Option<Vec<usize>> {
+        let mut starts = Vec::new();
+        let mut ends = RowEnds {
+            offset: 0,
+            next: 0,
+            size: data.len(),
+            bytes_per_thread: 1,
+            carry_on: dialect.new_line == NewLine::CarryOn,
+            starts: &mut starts,
+            invalid: false,
+        };
+        Machine::new(dialect.clone(), 0).process(data, &mut ends);
+        (!ends.invalid).then_some(starts)
+    }
+
+    /// The starts of rows [`FastRowEnds`] finds in `data`, read in buffers of `buffer` bytes, and whether it went
+    /// through all of it.
+    fn fast_row_starts(data: &[u8], dialect: &Dialect, buffer: usize) -> (Vec<usize>, bool) {
+        let mut fast = FastRowEnds::new(dialect).expect("a plain dialect");
+        let (mut starts, mut next) = (Vec::new(), 0);
+        for (index, part) in data.chunks(buffer).enumerate() {
+            if !fast.scan(part, 0, index * buffer, data.len(), 1, &mut next, &mut starts) {
+                return (starts, false);
+            }
+        }
+        (starts, true)
+    }
+
+    /// What `FastRowEnds` goes through, it cuts into rows where the state machine does, whatever the buffers; where
+    /// it stops, what it found by then are the state machine's first starts.
+    #[test]
+    fn fast_row_starts_are_the_state_machines() {
+        let alphabet = b"ab,,\"\"\"\n\n\r 1";
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut whole, mut stopped) = (0, 0);
+        for case in 0..200_000 {
+            let length = 1 + (random() % 28) as usize;
+            let data: Vec<u8> = (0..length)
+                .map(|_| alphabet[(random() % alphabet.len() as u64) as usize])
+                .collect();
+            let dialect = Dialect {
+                delimiter: b",".to_vec(),
+                quote: Some(b'"'),
+                escape: if case % 3 == 0 { None } else { Some(b'"') },
+                comment: None,
+                new_line: if case % 2 == 0 {
+                    NewLine::SingleN
+                } else {
+                    NewLine::CarryOn
+                },
+                strict: case % 4 < 2,
+            };
+            let buffer = 1 + (random() % 9) as usize;
+            let (fast, all) = fast_row_starts(&data, &dialect, buffer);
+            let text = String::from_utf8_lossy(&data);
+            // what the state machine refuses is not plain
+            let Some(machine) = machine_row_starts(&data, &dialect) else {
+                assert!(
+                    !all,
+                    "{text:?} in buffers of {buffer}, {dialect:?}: the state machine refuses it"
+                );
+                continue;
+            };
+            if all {
+                whole += 1;
+                assert_eq!(fast, machine, "{text:?} in buffers of {buffer}, {dialect:?}");
+            } else {
+                stopped += 1;
+                assert!(
+                    machine.starts_with(&fast),
+                    "{text:?} in buffers of {buffer}, {dialect:?}: {fast:?} before it stopped, {machine:?}"
+                );
+            }
+        }
+        // both ways are taken often, or this checks little
+        assert!(whole > 20_000 && stopped > 20_000, "{whole} whole, {stopped} stopped");
+    }
+
+    /// A file as it is written with quotes: values with delimiters, quotes and line ends in them.
+    #[test]
+    fn fast_row_starts_of_quoted_values() {
+        let files: [(&[u8], NewLine); 2] = [
+            (b"a,\"b\nc\",\"d\"\"e\"\n1,\"\",3\n\"x,y\"\n\n4,5,6\n", NewLine::SingleN),
+            (
+                b"a,\"b\r\nc\",\"d\"\"e\"\r\n1,\"\",3\r\n\"x,y\"\r\n\r\n4,5,6\r\n",
+                NewLine::CarryOn,
+            ),
+        ];
+        for (data, new_line) in files {
+            let dialect = Dialect {
+                new_line,
+                ..dialect(b",")
+            };
+            let machine = machine_row_starts(data, &dialect).expect("a valid file");
+            for buffer in 1..data.len() + 1 {
+                assert_eq!(
+                    fast_row_starts(data, &dialect, buffer),
+                    (machine.clone(), true),
+                    "buffers of {buffer}"
+                );
+            }
+            assert_eq!(machine.len(), 3, "{machine:?}");
+        }
+    }
 
     /// `count_lines` counts as a walk over the bytes does: every `\r`, and every `\n` that does not follow one.
     #[test]
