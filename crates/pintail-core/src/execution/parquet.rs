@@ -2258,13 +2258,17 @@ fn batch_chunk(
         }
         let vector = match array.as_binary_opt::<i32>() {
             Some(wkb) if file_type.id() == LogicalTypeId::Geometry => geometry_vector(wkb, file_type, count)?,
-            _ => {
-                let mut vector = Vector::new(file_type.clone(), count);
-                for row in 0..count {
-                    vector.set_value(row, &array_value(array, row, file_type)?)?;
+            // a column of values that are the same in Arrow comes over at once
+            _ => match super::parquet_typed::typed_vector(array, file_type, count) {
+                Some(vector) => vector,
+                None => {
+                    let mut vector = Vector::new(file_type.clone(), count);
+                    for row in 0..count {
+                        vector.set_value(row, &array_value(array, row, file_type)?)?;
+                    }
+                    vector
                 }
-                vector
-            }
+            },
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
