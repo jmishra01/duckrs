@@ -372,7 +372,11 @@ fn flatten_extremum(expr: &BoundExpr, left: &mut LogicalOperator, next_table_ind
     };
     let extremum = aggregate(if is_min { "min" } else { "max" }, vec![column.clone()])?;
     let extremum_type = extremum.return_type.clone();
-    let aggregates = vec![extremum, aggregate("count_star", Vec::new())?, aggregate("count", vec![column])?];
+    let aggregates = vec![
+        extremum,
+        aggregate("count_star", Vec::new())?,
+        aggregate("count", vec![column])?,
+    ];
     let aggregate_index = take_index(next_table_index);
     let right = LogicalOperator::new(
         K::Aggregate {
@@ -426,11 +430,19 @@ fn flatten_extremum(expr: &BoundExpr, left: &mut LogicalOperator, next_table_ind
         )
     };
     let mut result = boolean(Some(false));
-    result = case(compare(ComparisonOp::GreaterThan, count_star.clone(), count_child), boolean(None), result);
+    result = case(
+        compare(ComparisonOp::GreaterThan, count_star.clone(), count_child),
+        boolean(None),
+        result,
+    );
     result = case(compare(*op, x.clone(), extremum), boolean(Some(true)), result);
     result = case(is_null(x), boolean(None), result);
     result = case(
-        compare(ComparisonOp::Equal, count_star.clone(), BoundExpr::constant(Value::bigint(0))),
+        compare(
+            ComparisonOp::Equal,
+            count_star.clone(),
+            BoundExpr::constant(Value::bigint(0)),
+        ),
         boolean(Some(false)),
         result,
     );

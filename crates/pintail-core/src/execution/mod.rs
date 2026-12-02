@@ -17,6 +17,7 @@ pub mod group_table;
 pub mod interrupt;
 pub mod join;
 pub mod join_filter;
+pub mod json_inference;
 pub mod json_scan;
 pub mod match_recognize;
 pub mod metric_catalog;

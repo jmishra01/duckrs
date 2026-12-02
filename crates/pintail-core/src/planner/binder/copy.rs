@@ -2014,6 +2014,28 @@ impl Binder<'_> {
         let mut arguments = vec![string_literal(path), format!("columns := {{{}}}", fields.join(", "))];
         let options = self.copy_options(info)?;
         Self::check_copy_options(&options, true)?;
+        // `TableFunctionMultiFileWrapper::ParseCopyOption`: COPY takes the named parameters of `read_json`, and one
+        // value for each but those of type ANY
+        if self.copy_json {
+            for (name, value) in &options {
+                let quoted = pintail_parser::ast::sql_quoted_identifier(name);
+                if !super::json::READ_JSON_OPTIONS.contains(&name.as_str()) {
+                    return Err(Error::new(
+                        ErrorKind::NotImplemented,
+                        format!("Unsupported option for COPY FROM: {quoted}"),
+                    ));
+                }
+                let any = matches!(
+                    name.as_str(),
+                    "columns" | "records" | "filename" | "hive_types" | "schema" | "column_statistics"
+                );
+                if !any && value.logical_type().id() == LogicalTypeId::Tuple {
+                    return Err(binder_error(format!(
+                        "COPY parameter {quoted} expects a single argument"
+                    )));
+                }
+            }
+        }
         // `read_json`'s format parameters are VARCHARs: an option given without a value is none
         if self.copy_json
             && let Some((name, value)) = options.iter().find(|(name, value)| {
@@ -2585,6 +2607,41 @@ impl Binder<'_> {
             options.partitioning.as_mut(),
         )?;
         self.set_max_open_files(options.partitioning.as_mut());
+        // the types of what the plan produces, which the projections below change
+        let mut plan_types = bound.types.clone();
+        // `CreateValuesTimestamp`: a TIMESTAMP_MS or TIMESTAMP_S is cast to a TIMESTAMP to be formatted
+        if self.copy_json
+            && geojson.is_none()
+            && raw_timestamp_format.is_some()
+            && plan_types.iter().any(|ty| timestamp_formatted_type(ty).is_some())
+        {
+            let plan = std::mem::replace(
+                &mut bound.plan,
+                LogicalOperator::new(LogicalOperatorKind::DummyScan { table_index: 0 }, vec![]),
+            );
+            let bindings = plan.column_bindings();
+            let mut expressions = Vec::with_capacity(plan_types.len());
+            for (at, ty) in plan_types.iter_mut().enumerate() {
+                let name = bound.names[at].clone();
+                let column = crate::planner::expression::BoundExpr::column_ref(bindings[at], ty.clone(), name.clone());
+                let expr = match timestamp_formatted_type(ty) {
+                    Some(target) => {
+                        *ty = target.clone();
+                        column.cast_to(&target, false)
+                    }
+                    None => column,
+                };
+                expressions.push(expr.with_alias(name));
+            }
+            let table_index = self.generate_table_index();
+            bound.plan = LogicalOperator::new(
+                LogicalOperatorKind::Projection {
+                    table_index,
+                    expressions,
+                },
+                vec![plan],
+            );
+        }
         // `JSONCopyPartitionColumnExpression`: the formats also apply to the partition values
         if self.copy_json
             && let Some(partitioning) = &options.partitioning
@@ -2597,7 +2654,7 @@ impl Binder<'_> {
             bound.plan = self.format_json_partitions(
                 plan,
                 &bound.names,
-                &bound.types,
+                &plan_types,
                 &partitioning.columns,
                 options.date_format.as_deref(),
                 raw_timestamp_format.as_deref(),
@@ -2717,6 +2774,37 @@ impl Binder<'_> {
             },
             vec![plan],
         ))
+    }
+}
+
+/// `ty` with its TIMESTAMP_MS and TIMESTAMP_S, also those in structs and lists, TIMESTAMPs: what the JSON writer
+/// formats them as (`CreateValuesTimestamp`). `None` when it has none.
+fn timestamp_formatted_type(ty: &LogicalType) -> Option<LogicalType> {
+    match ty.id() {
+        LogicalTypeId::TimestampMs | LogicalTypeId::TimestampSec => Some(LogicalType::TIMESTAMP),
+        LogicalTypeId::List => Some(LogicalType::list(timestamp_formatted_type(ty.child_type()?)?)),
+        LogicalTypeId::Array => Some(LogicalType::array(
+            timestamp_formatted_type(ty.child_type()?)?,
+            ty.array_size()?,
+        )),
+        LogicalTypeId::Struct => {
+            let children = ty.struct_children();
+            let mapped: Vec<Option<LogicalType>> = children
+                .iter()
+                .map(|(_, child)| timestamp_formatted_type(child))
+                .collect();
+            if mapped.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(LogicalType::struct_type(
+                children
+                    .iter()
+                    .zip(mapped)
+                    .map(|((name, child), mapped)| (name.clone(), mapped.unwrap_or_else(|| child.clone())))
+                    .collect(),
+            ))
+        }
+        _ => None,
     }
 }
 

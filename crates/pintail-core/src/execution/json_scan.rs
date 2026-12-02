@@ -170,12 +170,32 @@ fn lines_of(data: &[u8], raw: bool) -> Vec<Record> {
                     position: stop,
                     message: "unexpected content after document",
                 }),
-                Err(error) => Err(error),
+                Err(error) => Err(run_on_error(data, first, end, raw).unwrap_or(error)),
             });
         }
         start = end + 1;
     }
     records
+}
+
+/// `JSONReader::ParseJSON`: yyjson reads a line with the rest of the buffer after it, so a line it can't parse
+/// fails where the document would, past the end of the line: a string left open runs into the newline (an
+/// unexpected control character), and a document that only ends on a later line is "unexpected end of data" at
+/// the newline. Not for a line that starts with a number, which it reads alone, nor for an error on a later line,
+/// whose record [`record_error`] could not find.
+fn run_on_error(data: &[u8], first: usize, end: usize, raw: bool) -> Option<ParseError> {
+    if data.get(first).is_some_and(|c| c.is_ascii_digit() || *c == b'-') {
+        return None;
+    }
+    match parse_prefix_with(data, first, raw) {
+        Err(error) if error.position <= end => Some(error),
+        Err(_) => None,
+        Ok((_, stop)) if stop > end => Some(ParseError {
+            position: end,
+            message: "unexpected end of data. Try auto-detecting the JSON format",
+        }),
+        Ok(_) => None,
+    }
 }
 
 fn concatenated(data: &[u8], raw: bool) -> Vec<Record> {
@@ -340,7 +360,7 @@ fn detect_format(data: &[u8]) -> JsonFormat {
 }
 
 /// `JSONReader::ThrowParseError`
-pub fn record_error(path: &str, data: &[u8], error: &ParseError) -> Error {
+pub fn record_error(path: &str, data: &[u8], format: JsonFormat, error: &ParseError) -> Error {
     let file_error = |message: String| Error::new(ErrorKind::InvalidInput, message);
     match error.message {
         NOT_AN_ARRAY => {
@@ -361,16 +381,24 @@ pub fn record_error(path: &str, data: &[u8], error: &ParseError) -> Error {
         }
         _ => {}
     }
-    let line = data[..error.position.min(data.len())]
-        .iter()
-        .filter(|&&c| c == b'\n')
-        .count()
-        + 1;
+    let before = &data[..error.position.min(data.len())];
+    let (byte, line) = if format == JsonFormat::NewlineDelimited {
+        // `AddParseError`: the byte within the record, which starts after the last newline before the error, and the
+        // records before it, counted 1 too many twice (`AddError` and `ThrowErrorsIfPossible` each add 1)
+        let start = before.iter().rposition(|&c| c == b'\n').map_or(0, |at| at + 1);
+        let start = skip_space(&data[..error.position.min(data.len())], start);
+        let records = before[..before.iter().rposition(|&c| c == b'\n').unwrap_or(0)]
+            .split(|&c| c == b'\n')
+            .filter(|line| line.iter().any(|&c| !is_space(c)))
+            .count();
+        (error.position - start + 1, records + 2)
+    } else {
+        (error.position + 1, before.iter().filter(|&&c| c == b'\n').count() + 1)
+    };
     Error::new(
         ErrorKind::InvalidInput,
         format!(
-            "Malformed JSON in file \"{path}\", at byte {} in line {line}: {}.",
-            error.position + 1,
+            "Malformed JSON in file \"{path}\", at byte {byte} in line {line}: {}.",
             error.message
         ),
     )
@@ -907,7 +935,7 @@ impl PhysicalOperator for PhysicalJsonScan {
                         state.record += 1;
                         rows.push(scan.types.iter().map(|ty| Value::null(ty.clone())).collect());
                     }
-                    Some(Err(error)) => return Err(record_error(path, &state.data, &error)),
+                    Some(Err(error)) => return Err(record_error(path, &state.data, state.format, &error)),
                 }
             }
             if rows.is_empty() {
