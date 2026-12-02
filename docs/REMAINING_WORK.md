@@ -553,9 +553,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
     (`secure_view_join_filter_pushdown`)
   - [x] a row group whose cut string minimum equals a constant of 12 bytes, where every string is longer, is
     skipped for `=`, `<` and `<=` (`StringStats::CheckZonemap`, `string_stats_merge`)
-  - [ ] column statistics of strings are lost when a database file is opened again: `v < 'aaa'` below the
-    minimum gives an Empty Result in the session that wrote the table, but scans (0 of 2 row groups) after a
-    reopen, where C++ still gives an Empty Result
+  - [x] column statistics of strings kept when a database file is opened again: the bounds read back are the
+    prefixes the file keeps, a cut minimum followed by a 0 byte and a cut maximum by 0xFF, so `v < 'aaa'` below the
+    minimum is still an Empty Result after a reopen
+  - [x] a filter of a string column against a constant on a scan is decided as `ExpressionFilter::CheckStatistics`
+    does when the ranges don't settle it (`StringStats::CheckZonemap`): a cut bound compares by the bytes it keeps,
+    a constant equal to a cut minimum where all strings are longer is below them; `l >= 'bbbbbbbbbbbc'` and
+    `l <= repeat('b', 12)` of strings of 13 bytes and more are an Empty Result, in memory and after a reopen
+    (checked against the C++ reference CLI, 20 predicates)
   - [x] common subplans: a `sum` statistics made a `sum_no_overflow` can't throw, and combines with other
     aggregates as C++, which shares subplans before statistics, has it (`test_common_subplan_matching_plan`);
     `pragma_table_info` / `pragma_show` of a view or of what isn't a table of the catalog is volatile and not
