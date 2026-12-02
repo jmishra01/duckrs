@@ -1760,8 +1760,40 @@ impl Group<'_> {
     }
 
     /// Whether `expr op constant` can not hold in the group.
+    /// `StringStats::CheckZonemap`: whether `constant` equals the cut minimum of the strings of the column `expr`,
+    /// with as many bytes, where every string of the group is longer; then the bound is the constant followed by a
+    /// 0 byte, above it. A minimum of all the bytes kept, below the fewest bytes of the strings, was cut.
+    fn below_cut_min(&self, expr: &BoundExpr, constant: &Value) -> bool {
+        let BoundExprKind::Reference(index) = expr.kind else {
+            return false;
+        };
+        let pintail_common::value::ValueData::Bytes(constant) = constant.data() else {
+            return false;
+        };
+        let Some(ColumnZone {
+            min: Some(min),
+            lengths: Some((fewest, _)),
+            elements: None,
+            ..
+        }) = self.zone(index)
+        else {
+            return false;
+        };
+        let pintail_common::value::ValueData::Bytes(min) = min.data() else {
+            return false;
+        };
+        min.len() == STRING_STATISTICS_BYTES && fewest > min.len() as u64 && *min == *constant
+    }
+
     fn comparison_fails(&self, op: ComparisonOp, expr: &BoundExpr, constant: &Value) -> bool {
         let is = |op, a: &Value, b: &Value| compare_values(op, a, b) == Some(true);
+        if matches!(
+            op,
+            ComparisonOp::Equal | ComparisonOp::LessThan | ComparisonOp::LessThanOrEqual
+        ) && self.below_cut_min(expr, constant)
+        {
+            return true;
+        }
         match (op, self.range(expr)) {
             (ComparisonOp::DistinctFrom | ComparisonOp::NotDistinctFrom, _) => false,
             (_, _) if constant.is_null() => true,
