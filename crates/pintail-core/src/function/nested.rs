@@ -228,8 +228,9 @@ fn element_type(name: &str, children: &[BoundExpr]) -> Result<LogicalType> {
     let mut element = LogicalType::SQLNULL;
     for child in children {
         let ty = expression_return_type(child);
-        // the first type that is not NULL is the element's, an aggregate state's too (`ResolveTemplate`)
-        if element.id() == pintail_common::types::LogicalTypeId::SqlNull {
+        // an aggregate state after only NULLs is the element type (`ResolveTemplate`), which the maximum of the
+        // two types does not give
+        if element.id() == pintail_common::types::LogicalTypeId::SqlNull && ty.is_aggregate_state() {
             element = ty;
             continue;
         }
@@ -256,8 +257,9 @@ fn bind_unpivot_list(children: Vec<BoundExpr>) -> Result<BoundExpr> {
     let mut element = LogicalType::SQLNULL;
     for child in &children {
         let ty = expression_return_type(child);
-        // the first type that is not NULL is the element's, an aggregate state's too (`ResolveTemplate`)
-        if element.id() == pintail_common::types::LogicalTypeId::SqlNull {
+        // an aggregate state after only NULLs is the element type (`ResolveTemplate`), which the maximum of the
+        // two types does not give
+        if element.id() == pintail_common::types::LogicalTypeId::SqlNull && ty.is_aggregate_state() {
             element = ty;
             continue;
         }
