@@ -99,17 +99,22 @@ fn try_rewrite(
     else {
         return None;
     };
-    // `projection <- UNNEST <- dummy scan`, the plan of a subquery without FROM
-    let K::Projection {
-        table_index: projection_index,
+    // `projection <- UNNEST <- dummy scan`, the plan of a subquery without FROM, with projections between the two
+    // (`ResolveDelimSlots` through multi-projection paths)
+    let mut projections = Vec::new();
+    let mut below = right.as_ref();
+    while let K::Projection {
+        table_index,
         expressions,
-    } = &right.kind
-    else {
-        return None;
-    };
-    let [unnest] = right.children.as_slice() else {
-        return None;
-    };
+    } = &below.kind
+    {
+        let [child] = below.children.as_slice() else {
+            return None;
+        };
+        projections.push((*table_index, expressions.clone()));
+        below = child;
+    }
+    let unnest = below;
     let K::Unnest {
         table_index: unnest_index,
         expressions: unnested,
@@ -117,13 +122,15 @@ fn try_rewrite(
     else {
         return None;
     };
-    if !matches!(
-        unnest.children.as_slice(),
-        [LogicalOperator {
-            kind: K::DummyScan { .. },
-            ..
-        }]
-    ) {
+    if projections.is_empty()
+        || !matches!(
+            unnest.children.as_slice(),
+            [LogicalOperator {
+                kind: K::DummyScan { .. },
+                ..
+            }]
+        )
+    {
         return None;
     }
     // the columns of the dummy scan stand for nothing on the left side
@@ -139,26 +146,70 @@ fn try_rewrite(
         }
         found
     };
-    if reads_dummy(expressions) || reads_dummy(unnested) {
+    if reads_dummy(unnested) || projections.iter().any(|(_, expressions)| reads_dummy(expressions)) {
         return None;
     }
     let mut unnested = unnested.clone();
-    let mut expressions = expressions.clone();
-    for expr in unnested.iter_mut().chain(expressions.iter_mut()) {
+    for expr in unnested.iter_mut() {
         if !substitute(expr, bindings, correlated) {
             return None;
         }
     }
-    let (projection_index, unnest_index) = (*projection_index, *unnest_index);
+    for (_, expressions) in &mut projections {
+        for expr in expressions.iter_mut() {
+            if !substitute(expr, bindings, correlated) {
+                return None;
+            }
+        }
+    }
+    let unnest_index = *unnest_index;
     let left = op.children.pop().expect("a lateral join has a left side");
     let (left_bindings, left_types) = (left.column_bindings(), left.types());
-    let unnest = LogicalOperator::new(
+    let mut plan = LogicalOperator::new(
         K::Unnest {
             table_index: unnest_index,
             expressions: unnested,
         },
         vec![left],
     );
+    // where each column of the left side is read from: the UNNEST passes them on, and each projection below the
+    // top one passes them on after its own columns
+    let mut left_at: HashMap<ColumnBinding, ColumnBinding> = left_bindings.iter().map(|b| (*b, *b)).collect();
+    let remap = |expressions: &mut Vec<BoundExpr>, left_at: &HashMap<ColumnBinding, ColumnBinding>| {
+        for expr in expressions.iter_mut() {
+            expr.walk_mut(&mut |e| {
+                if let BoundExprKind::ColumnRef { binding, depth: 0 } = &mut e.kind
+                    && let Some(at) = left_at.get(binding)
+                {
+                    *binding = *at;
+                }
+            });
+        }
+    };
+    let (projection_index, mut expressions) = projections.remove(0);
+    while let Some((index, mut lower)) = projections.pop() {
+        remap(&mut lower, &left_at);
+        let width = lower.len();
+        for (at, (binding, ty)) in left_bindings.iter().zip(&left_types).enumerate() {
+            lower.push(BoundExpr::new(
+                BoundExprKind::ColumnRef {
+                    binding: left_at[binding],
+                    depth: 0,
+                },
+                ty.clone(),
+            ));
+            left_at.insert(*binding, ColumnBinding::new(index, width + at));
+        }
+        plan = LogicalOperator::new(
+            K::Projection {
+                table_index: index,
+                expressions: lower,
+            },
+            vec![plan],
+        );
+    }
+    remap(&mut expressions, &left_at);
+    let unnest = plan;
     // the columns of the join, the left side's first
     let table_index = *next;
     *next += 1;
@@ -166,7 +217,7 @@ fn try_rewrite(
     for (at, (binding, ty)) in left_bindings.iter().zip(left_types).enumerate() {
         columns.push(BoundExpr::new(
             BoundExprKind::ColumnRef {
-                binding: *binding,
+                binding: left_at[binding],
                 depth: 0,
             },
             ty,

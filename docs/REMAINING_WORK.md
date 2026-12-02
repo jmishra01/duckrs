@@ -645,15 +645,18 @@ Each item gives the number of failing files in `test/` that it should fix, where
     transaction, whether the query reads it or not; RETURNING rows as a table; WITH before INSERT/UPDATE/DELETE;
     prepared; EXPLAIN as C++'s `PIPELINE_DEPENDENT` CTE; refused below the top level and in views
   - [ ] the EXPLAIN shapes of materialized CTEs, and their runtime filters
-- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 5 of 115 failing, 2026-12-02)
+- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 4 of 115 failing, 2026-12-02)
   - [x] `row(a, b) IN (SELECT x, y ...)` is a hash MARK join with a condition per column, not a nested loop join on
     a row predicate: a row without a match is NULL only where some build row compares to it as unknown, neither
     equal nor unequal in a column (`InitializeUncorrelatedMarkJoin`, `MarkJoinChunkHasUnknown`); a row that is not
     equal to itself (a NULL key, a UNION of NULL) is one that can, and only those rows are compared one by one
     (`test_multi_column_mark_join_nulls`, which timed out; 60 random IN / NOT IN queries match the C++ reference)
-  - [ ] what the 5 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
-    `lateral_nested_domain_filter`, which times out), an UNNEST kept over a constant list
-    (`lateral_unnest_intermediate_projection`), the correlation key plan of a correlated aggregate
+  - [x] `UnnestRewriter` through projections: a LATERAL subquery that is a chain of projections over an UNNEST of
+    the left row's columns is an UNNEST over the left side, each projection below the top one passing the left
+    side's columns on after its own (`ResolveDelimSlots` through multi-projection paths,
+    `lateral_unnest_intermediate_projection`)
+  - [ ] what the 4 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
+    `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 46 failing)
