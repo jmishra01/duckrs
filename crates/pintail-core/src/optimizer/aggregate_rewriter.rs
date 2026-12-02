@@ -400,13 +400,44 @@ fn rewrite_aggregate_callbacks(op: &mut LogicalOperator) {
     for child in &mut op.children {
         rewrite_aggregate_callbacks(child);
     }
-    if let K::Aggregate { aggregates, .. } = &mut op.kind {
+    if let K::Aggregate {
+        aggregates,
+        groups,
+        grouping_sets,
+        ..
+    } = &mut op.kind
+    {
         for aggregate in aggregates.iter_mut() {
+            // `OrderedAggregateOptimizer`: the ORDER BY without what does not change it, then the direct rewrite
+            if aggregate.function.export.is_some() {
+                continue;
+            }
+            simplify_order(&mut aggregate.order_by, groups, grouping_sets);
             if let Some(rewritten) = rewrite_ordered_first(aggregate) {
                 *aggregate = rewritten;
             }
         }
     }
+}
+
+/// `BoundOrderModifier::Simplify`: a key that came before, in any direction, orders nothing more, nor does a group
+/// of the aggregate (one value per group) unless a grouping set leaves it out.
+fn simplify_order(
+    order_by: &mut Vec<(BoundExpr, pintail_common::sort_key::OrderModifiers)>,
+    groups: &[BoundExpr],
+    grouping_sets: &[std::collections::BTreeSet<usize>],
+) {
+    let mut seen: Vec<BoundExpr> = Vec::new();
+    order_by.retain(|(expr, _)| {
+        if seen.iter().any(|e| equals(e, expr)) {
+            return false;
+        }
+        seen.push(expr.clone());
+        match groups.iter().position(|g| equals(g, expr)) {
+            Some(at) => grouping_sets.iter().any(|set| !set.contains(&at)),
+            None => true,
+        }
+    });
 }
 
 /// `RewriteOrderedFirst`: `first`, `last` or `any_value` with an ORDER BY is the argument at the smallest (largest)
