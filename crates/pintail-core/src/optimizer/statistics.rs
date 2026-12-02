@@ -3527,7 +3527,8 @@ impl StatisticsPropagator {
                     *op = result;
                     return;
                 }
-                // `SumPropagateStats`: a sum of INTEGER or BIGINT that fits in an int64 needs no wider state
+                // `SumPropagateStats`: a sum of INTEGER, BIGINT or a DECIMAL of either that fits in an int64
+                // needs no wider state
                 if let K::Aggregate { aggregates, .. } = &mut op.kind {
                     for index in no_overflow {
                         let aggregate = &mut aggregates[index];
@@ -3540,7 +3541,16 @@ impl StatisticsPropagator {
                             )
                             && bound.return_type == aggregate.return_type
                         {
-                            aggregate.function = bound.function;
+                            let function = &bound.function;
+                            aggregate.function = Arc::new(crate::function::aggregates::AggregateFunction {
+                                name: function.name.clone(),
+                                arguments: function.arguments.clone(),
+                                return_type: function.return_type.clone(),
+                                kind: function.kind,
+                                export: function.export.clone(),
+                                user: function.user.clone(),
+                                proven_no_overflow: true,
+                            });
                             aggregate.proven_no_overflow = true;
                         }
                     }
@@ -4063,22 +4073,30 @@ impl StatisticsPropagator {
     }
 
     /// `SumPropagateStats`: a sum of integers lies between the smallest and largest value times the rows.
-    /// `SumPropagateStats`: whether a sum of INTEGER or BIGINT values provably fits in an int64.
+    /// `SumPropagateStats`: whether a sum of INTEGER or BIGINT values, or of DECIMALs stored as either,
+    /// provably fits in an int64.
     fn sum_fits_in_int64(&mut self, aggregate: &BoundAggregate, rows: Option<u64>) -> bool {
         let [child] = aggregate.children.as_slice() else {
             return false;
         };
-        if aggregate.function.name != "sum"
-            || aggregate.distinct
-            || !matches!(child.return_type.id(), LogicalTypeId::Integer | LogicalTypeId::BigInt)
-        {
+        // `has_no_overflow_variant`: INT32 and INT64 have one
+        let stored_narrow = match child.return_type.id() {
+            LogicalTypeId::Integer | LogicalTypeId::BigInt => true,
+            LogicalTypeId::Decimal => matches!(
+                child.return_type.physical_type(),
+                pintail_common::types::PhysicalType::Int32 | pintail_common::types::PhysicalType::Int64
+            ),
+            _ => false,
+        };
+        if aggregate.function.name != "sum" || aggregate.distinct || !stored_narrow {
             return false;
         }
         let Some(rows) = rows else {
             return false;
         };
         let stats = self.expression(&mut child.clone(), false);
-        let as_int = |value: &Option<Value>| value.as_ref()?.try_to_string().ok()?.parse::<i128>().ok();
+        // the unscaled integer of a DECIMAL
+        let as_int = |value: &Option<Value>| value.as_ref()?.as_i128();
         let (Some(low), Some(high)) = (as_int(&stats.min), as_int(&stats.max)) else {
             return false;
         };
