@@ -1123,9 +1123,25 @@ pub(super) fn column_statistics(
         (Some(3), _) => Some(Box::new(crate::catalog::VariantStatistics::Inconsistent)),
         _ => None,
     };
+    // strings keep their bounds as prefixes: a cut minimum's followed by a 0 byte is below all of them, and a cut
+    // maximum's followed by 0xFF (a byte UTF-8 never has) above all that start with it
+    let string_bound = |is_min: bool| {
+        let strings = stored.strings.as_ref().filter(|strings| strings.has_bounds)?;
+        if !matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) {
+            return None;
+        }
+        // a cut bound differs from its prefix, which tells it was cut (`TRUNCATED_STATS`); a cut minimum was longer
+        let mut bytes = if is_min { strings.min.clone() } else { strings.max.clone() };
+        match is_min {
+            true if !strings.min_exact => bytes.push(0),
+            false if !strings.max_exact => bytes.push(0xFF),
+            _ => {}
+        }
+        Value::new(ty.clone(), pintail_common::value::ValueData::Bytes(bytes)).ok()
+    };
     Ok(ColumnStatistics {
-        min: bound(ty, stored.min.as_ref())?,
-        max: bound(ty, stored.max.as_ref())?,
+        min: bound(ty, stored.min.as_ref())?.or_else(|| string_bound(true)),
+        max: bound(ty, stored.max.as_ref())?.or_else(|| string_bound(false)),
         can_be_null: stored.has_null,
         can_be_valid: stored.has_no_null,
         geometry: stored.geometry,
