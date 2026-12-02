@@ -34,6 +34,7 @@ use pintail_core::catalog::{DatabaseList, DatabaseListing};
 use pintail_core::execution::alter::{execute_alter, execute_create_index};
 use pintail_core::execution::expression_executor::evaluate_scalar;
 use pintail_core::execution::physical::PhysicalResultCollector;
+use pintail_core::execution::result_stream::{ResultSender, StreamItem, result_stream};
 use pintail_core::execution::{create_plan, execute_plan_with};
 use pintail_core::optimizer::join_order::estimate_plan;
 use pintail_core::optimizer::{OptimizerOptions, optimize};
@@ -1822,6 +1823,11 @@ pub struct ClientContext {
     /// an internal connection an external resource callback runs on, within a statement of another connection:
     /// that statement holds the locks of the database already
     nested: bool,
+    /// where a streaming call wants the result of its last statement (`ClientContext::PendingQuery` with
+    /// `allow_stream_result`), until that statement starts
+    stream_request: Option<ResultSender>,
+    /// where the SELECT running now sends its rows as it gives them, until its result collector takes it
+    result_stream: Option<ResultSender>,
     /// its temporary objects, which the `temp` catalog holds in C++
     temp: Arc<SchemaCatalogEntry>,
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
@@ -2133,6 +2139,8 @@ impl ClientContext {
             replacement_scans: Default::default(),
             connection_secrets: Arc::default(),
             nested: false,
+            stream_request: None,
+            result_stream: None,
             temp: SessionTemp::new_schema(),
             log_target,
             log_target_id,
@@ -2582,6 +2590,83 @@ impl ClientContext {
     }
 
     /// `ClientContext::GetConnectionId`.
+    /// `ClientContext::PendingQuery` with `allow_stream_result` + `StreamQueryResult::Fetch`: runs `sql` and gives
+    /// `on_item` the columns of the last statement's result, then its rows a chunk at a time. A SELECT hands them
+    /// over while it runs, so its rows are never all in memory; any other statement's result is gathered first.
+    /// An error from `on_item` stops the query and is what this returns.
+    pub fn query_stream(&mut self, sql: &str, on_item: &mut dyn FnMut(StreamItem) -> Result<()>) -> Result<()> {
+        self.stream_with(|context| context.query(sql), on_item)
+    }
+
+    /// [`Self::query_stream`] for a prepared statement, with values for parameters `1`, `2`, ...
+    pub fn execute_prepared_stream(
+        &mut self,
+        prepared: &PreparedStatementData,
+        values: &[Value],
+        on_item: &mut dyn FnMut(StreamItem) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_with(|context| context.execute_prepared(prepared, values), on_item)
+    }
+
+    /// Runs `run` on a thread of its own while this thread gives `on_item` what its result collector sends.
+    fn stream_with(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<MaterializedQueryResult> + Send,
+        on_item: &mut dyn FnMut(StreamItem) -> Result<()>,
+    ) -> Result<()> {
+        /// Drops what the query could still send to, even when it panics, so that the reader stops waiting.
+        struct EndStream<'a>(&'a mut ClientContext);
+        impl Drop for EndStream<'_> {
+            fn drop(&mut self) {
+                self.0.stream_request = None;
+                self.0.result_stream = None;
+            }
+        }
+        let (sender, receiver) = result_stream();
+        self.stream_request = Some(sender);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let end = EndStream(self);
+                run(&mut *end.0)
+            });
+            let mut streamed = false;
+            let mut stopped = None;
+            for item in receiver.iter() {
+                streamed |= matches!(item, StreamItem::Columns { .. });
+                if let Err(error) = on_item(item) {
+                    stopped = Some(error);
+                    break;
+                }
+            }
+            // a query still sending finds no reader, and stops
+            drop(receiver);
+            let result = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if let Some(error) = stopped {
+                return Err(error);
+            }
+            let result = result?;
+            if streamed {
+                return Ok(());
+            }
+            on_item(StreamItem::Columns {
+                names: result.names,
+                types: result.types,
+            })?;
+            let collection = &result.collection;
+            (0..collection.chunk_count())
+                .map(|index| collection.chunk(index))
+                .filter(|chunk| !chunk.is_empty())
+                .try_for_each(|chunk| on_item(StreamItem::Chunk(chunk.clone())))
+        })
+    }
+
+    /// Hands the stream a streaming call asked for to `statement`, if it is a query that can send its rows as it
+    /// runs; any other statement drops it, and its result is gathered.
+    fn arm_result_stream(&mut self, statement: &Statement) {
+        let request = self.stream_request.take();
+        self.result_stream = request.filter(|_| matches!(statement, Statement::Select(_)));
+    }
+
     /// `ClientContext::Interrupt`, from another thread: a handle that stops the query the connection runs.
     pub fn interrupt_handle(&self) -> pintail_core::execution::interrupt::InterruptHandle {
         self.interrupt.clone()
@@ -2750,7 +2835,12 @@ impl ClientContext {
             collection: ColumnDataCollection::new(Vec::new()),
         };
         self.current_query = sql.to_string();
-        for (statement, text) in &statements {
+        let last = statements.len().saturating_sub(1);
+        for (index, (statement, text)) in statements.iter().enumerate() {
+            // a streaming call streams the result of the last statement, if it is a query
+            if index == last {
+                self.arm_result_stream(statement);
+            }
             self.begin_statement_logging(text)?;
             let target = self.log_target.clone();
             // `QueryProfiler::StartQuery`: a statement that starts with profiling on is profiled
@@ -3253,9 +3343,11 @@ impl ClientContext {
         self.pending_profile = None;
         self.last_profile = None;
         let profiler = profiled.map(|_| Arc::new(pintail_core::execution::profiler::OperatorProfiler::default()));
+        self.arm_result_stream(&prepared.statement);
         let result = pintail_core::execution::profiler::with_profiler(profiler.clone(), || {
             self.run_statement(&prepared.statement)
         });
+        self.result_stream = None;
         self.prepared_collation = collation;
         self.parameters = None;
         if let (Some(start), Some(profiler)) = (profiled, &profiler)
@@ -6284,7 +6376,22 @@ impl ClientContext {
         pintail_core::execution::check_plan(&plan)?;
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());
-        let collector = PhysicalResultCollector::new(plan);
+        // the query a streaming call asked for sends its rows as it gives them, unless it is one a trigger runs
+        let stream = (matches!(statement, Statement::Select(_))
+            && pintail_core::planner::trigger_scope::current().is_none()
+            && plan.types() == bound.types.as_slice())
+        .then(|| self.result_stream.take())
+        .flatten();
+        let collector = match stream {
+            Some(sender) => {
+                sender.send(StreamItem::Columns {
+                    names: bound.names.clone(),
+                    types: bound.types.clone(),
+                })?;
+                PhysicalResultCollector::streaming(plan, sender)
+            }
+            None => PhysicalResultCollector::new(plan),
+        };
         let threads = self.thread_count();
         let analyze_start = std::time::Instant::now();
         let mut operator_profiler = profiling.and_then(|_| pintail_core::execution::profiler::current());

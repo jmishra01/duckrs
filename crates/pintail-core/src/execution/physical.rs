@@ -19,6 +19,7 @@ use crate::catalog::{
 };
 use crate::execution::external_sort::SortSpill;
 use crate::execution::group_table::GroupTable;
+use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
 use crate::execution::temporary::{self, PartitionedSpill, SpillFile};
 use crate::function::aggregates::{AggregateState, ClusteredRows, combine_states, value_keys};
@@ -41,7 +42,7 @@ use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintail_parser::ast::{JoinType, SampleMethod, SampleOptions, sql_identifier};
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6425,10 +6426,47 @@ pub struct PhysicalResultCollector {
     batches: Mutex<Vec<(usize, ColumnDataCollection)>>,
     /// how many rows threads gathered
     parallel_rows: AtomicUsize,
+    /// where the rows go instead of `result`, for a streaming result (`PhysicalBufferedCollector`)
+    stream: Option<StreamTarget>,
 }
 
 /// The rows of each morsel a thread gathered, in the order it gathered them.
 type LocalBatches = Vec<(usize, ColumnDataCollection)>;
+
+/// The reader of a streaming result, and the morsels threads finished ahead of those before them, which wait until
+/// those are sent so that the reader gets the rows in the order one thread would have given them
+/// (`BatchedBufferedData`).
+#[derive(Debug)]
+struct StreamTarget {
+    sender: ResultSender,
+    order: Mutex<StreamOrder>,
+}
+
+#[derive(Debug, Default)]
+struct StreamOrder {
+    /// the morsel whose rows go next
+    next: usize,
+    /// the rows of morsels finished before `next` was
+    ready: BTreeMap<usize, Vec<DataChunk>>,
+}
+
+impl StreamTarget {
+    fn send(&self, chunk: DataChunk) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.sender.send(StreamItem::Chunk(chunk))
+    }
+
+    /// Sends the rows of the morsels that are next in order, as long as they are finished.
+    fn send_ready(&self, order: &mut StreamOrder) -> Result<()> {
+        while let Some(chunks) = order.ready.remove(&order.next) {
+            order.next += 1;
+            chunks.into_iter().try_for_each(|chunk| self.send(chunk))?;
+        }
+        Ok(())
+    }
+}
 
 impl PhysicalResultCollector {
     pub fn new(child: Box<dyn PhysicalOperator>) -> Self {
@@ -6439,7 +6477,25 @@ impl PhysicalResultCollector {
             children: vec![child],
             batches: Mutex::default(),
             parallel_rows: AtomicUsize::new(0),
+            stream: None,
         }
+    }
+
+    /// A collector that sends the rows to `sender` as the query gives them, instead of keeping them in `result`
+    /// (`PhysicalBufferedCollector`).
+    pub fn streaming(child: Box<dyn PhysicalOperator>, sender: ResultSender) -> Self {
+        Self {
+            stream: Some(StreamTarget {
+                sender,
+                order: Mutex::default(),
+            }),
+            ..Self::new(child)
+        }
+    }
+
+    /// Whether the rows went to a stream rather than into `result`.
+    pub fn is_streaming(&self) -> bool {
+        self.stream.is_some()
     }
 }
 
@@ -6457,6 +6513,9 @@ impl PhysicalOperator for PhysicalResultCollector {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            return stream.send(flat_copy(chunk));
+        }
         let mut result = self.result.lock();
         result.append(chunk);
         check_buffered(&result)
@@ -6465,9 +6524,20 @@ impl PhysicalOperator for PhysicalResultCollector {
         true
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        if self.stream.is_some() {
+            return Box::new(Vec::<DataChunk>::new());
+        }
         Box::new(LocalBatches::new())
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if self.stream.is_some() {
+            // the rows of the morsel this thread is on, until it finishes it
+            let local: &mut Vec<DataChunk> = local.downcast_mut().expect("streaming collector local state");
+            if !chunk.is_empty() {
+                local.push(flat_copy(chunk));
+            }
+            return Ok(());
+        }
         let local: &mut LocalBatches = local.downcast_mut().expect("collector local state");
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.types.clone())));
@@ -6476,12 +6546,34 @@ impl PhysicalOperator for PhysicalResultCollector {
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(&self.types, rows)
     }
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
+        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("streaming collector local state");
+        let chunks = std::mem::take(local);
+        let mut order = stream.order.lock();
+        order.ready.insert(batch, chunks);
+        stream.send_ready(&mut order)
+    }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        if self.stream.is_some() {
+            // `batch_done_local` sent or queued every morsel the thread finished
+            return Ok(());
+        }
         let local = *local.downcast::<LocalBatches>().expect("collector local state");
         self.batches.lock().extend(local);
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            // every morsel is finished, so those still queued go in their order
+            let mut order = stream.order.lock();
+            for (_, chunks) in std::mem::take(&mut order.ready) {
+                chunks.into_iter().try_for_each(|chunk| stream.send(chunk))?;
+            }
+            return Ok(());
+        }
         let mut batches = std::mem::take(&mut *self.batches.lock());
         batches.sort_by_key(|(batch, _)| *batch);
         let mut result = self.result.lock();
@@ -6490,6 +6582,13 @@ impl PhysicalOperator for PhysicalResultCollector {
         }
         Ok(())
     }
+}
+
+/// A chunk of its own for the reader of a stream, its vectors flat as a gathered result's are.
+fn flat_copy(chunk: &DataChunk) -> DataChunk {
+    let mut copy = chunk.clone();
+    copy.flatten();
+    copy
 }
 
 /// `Dynamic Filters` of a scan: the join filters among the conjuncts of its filter, once their joins gave them.

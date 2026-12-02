@@ -31,6 +31,7 @@ pub mod parquet_variant;
 pub mod parquet_writer;
 pub mod physical;
 pub mod profiler;
+pub mod result_stream;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;
