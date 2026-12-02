@@ -26,6 +26,7 @@ pub mod multi_file;
 pub mod parquet;
 mod parquet_pages;
 pub mod parquet_schema;
+mod parquet_typed;
 pub mod parquet_variant;
 pub mod parquet_writer;
 pub mod physical;
