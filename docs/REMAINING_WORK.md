@@ -533,8 +533,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] `projection_placement` line 272: `d.i = f.i OR d.i = f.i + 1000000` stays an ANY_JOIN in C++ (the OR is
     simplified to `i = i` by statistics after the join is planned), pintail makes it a comparison join, and passes
     one more column below it (`#0, #1, s` against `#0, s`)
-  - [ ] EXPLAIN shapes: projection placement (`projection_placement`), filter pullup join order with
-    `filter_pullup` disabled (`pullup_filters`), both keys of Q20's DELIM join restricting lineitem
+  - [x] with `filter_pullup` disabled the join order adds no equalities of columns equal to the same column and
+    keeps every equality that applies to a join as a condition, as C++'s does (`pullup_filters`)
+  - [ ] the join order makes those equalities itself (`add_implied_equalities`) and keeps one condition per set of
+    equal columns at a join, which C++'s doesn't: there `FilterPullup` and the pushdown's `FilterCombiner` make
+    every pair, and each one that applies is a condition. Dropping it needs the one-per-set rule made sound
+    first (after a cross product of `b` and `c`, a join to `a` needs both `a = b` and `a = c`)
+  - [ ] EXPLAIN shapes: projection placement (`projection_placement`), both keys of Q20's DELIM join restricting lineitem
     (`deliminator`, shelved 2026-12-02, see below), recursive CTE join order, grouping sets of the common aggregate
   - [ ] shelved (2026-12-02): `delim_join_as_cte`. C++ (setting on by default, deprecated) rewrites every DELIM_JOIN
     into a materialized CTE `__duckdb_delim_N` while flattening dependent joins
