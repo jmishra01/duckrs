@@ -510,7 +510,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
         },
         // `PhysicalTableScan::ParamsToString` of `read_csv`
         K::CsvScan { scan, .. } => {
-            let mut info = entry("Function", "READ_CSV".to_string());
+            let mut info = entry("Function", scan.function_name.to_uppercase());
             if let Some(columns) = &scan.projection {
                 let mut names = scan.names.clone();
                 if scan.filename {
@@ -1170,6 +1170,9 @@ pub(super) fn physical_tree(
     }
     if analyze && let Some((scanned, total)) = op.row_groups_scanned() {
         info.push(("Row Groups Scanned".to_string(), format!("{scanned} / {total}")));
+    }
+    if analyze && let Some(files) = op.files_read() {
+        info.push(("Total Files Read".to_string(), files.to_string()));
     }
     INFOS.with(|infos| {
         if let Some(infos) = infos.borrow_mut().as_mut() {

@@ -214,6 +214,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         None
     }
 
+    /// `Total Files Read`: how many files a scan of files opened.
+    fn files_read(&self) -> Option<usize> {
+        None
+    }
+
     /// `Dynamic Filters`: what the joins above gave a table scan, once they did.
     fn dynamic_filters(&self) -> Option<String> {
         None

@@ -954,7 +954,13 @@ impl Binder<'_> {
         if let Some(error) = &arguments.finalize_error {
             return Err(error.clone());
         }
-        if let Some(names) = &arguments.names {
+        if let Some(names) = &arguments.names
+            && (arguments.hive.wanted == Some(true) || arguments.union_by_name)
+        {
+            // `ReplaceNames` of a multi-file scan: just the replacement, of the columns the file has
+            let count = names.len().min(sniffed.names.len());
+            sniffed.names[..count].clone_from_slice(&names[..count]);
+        } else if let Some(names) = &arguments.names {
             // more names than columns: with null_padding, VARCHAR columns the rows are padded with
             if names.len() > sniffed.names.len() && arguments.options.null_padding {
                 while sniffed.names.len() < names.len() {
@@ -1305,6 +1311,7 @@ impl Binder<'_> {
             None
         };
         let scan = CsvScanData {
+            function_name: name.to_string(),
             files,
             rejects,
             hive,
@@ -1365,6 +1372,7 @@ impl Binder<'_> {
             generated: Vec::new(),
         });
         let scan = CsvScanData {
+            function_name: name.to_string(),
             files: Vec::new(),
             options: arguments.options,
             names,

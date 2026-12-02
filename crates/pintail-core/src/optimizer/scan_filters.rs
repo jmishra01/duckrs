@@ -727,6 +727,10 @@ impl FileList for crate::execution::parquet::ParquetScanData {
         crate::execution::parquet::ParquetScanData::known_value(self, at, path)
     }
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize) {
+        // without union_by_name or maximum_files_for_stats, only the first file was opened
+        if keep.first() == Some(&false) && !self.union_by_name && self.files_for_stats == 0 {
+            self.initial_reader_pruned = true;
+        }
         let mut keep = keep.iter();
         self.files.retain(|_| keep.next().copied().unwrap_or(true));
         self.file_filters.push_str(file_filters);

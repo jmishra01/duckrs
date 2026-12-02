@@ -473,6 +473,7 @@ impl Binder<'_> {
             generated: Vec::new(),
         });
         let scan = ParquetScanData {
+            initial_reader_pruned: false,
             files,
             names,
             types,
