@@ -438,8 +438,8 @@ fn order_text(orders: &[BoundOrderByNode]) -> String {
     }))
 }
 
-/// A physical aggregate or projection reads its child by position: a column without a name shows as one
-/// (`BoundReferenceExpression::ToString`).
+/// A physical aggregate or projection, and one of the optimized logical plan, reads its child by position: a column
+/// without a name shows as one (`BoundReferenceExpression::ToString`).
 fn resolve_unnamed(op: &LogicalOperator) -> Option<LogicalOperator> {
     if !matches!(op.kind, K::Aggregate { .. } | K::Projection { .. }) {
         return None;
@@ -825,12 +825,13 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
     }
 }
 
-/// The tree of a logical plan.
-pub(super) fn logical_tree(op: &LogicalOperator, estimate: Option<&PlanEstimate>) -> ExplainNode {
+/// The tree of a logical plan. C++ renders the optimized plan after `ColumnBindingResolver`, so there a column
+/// without a name shows by its position (`#0`), and in the plan before optimization by its binding (`#[0.0]`).
+pub(super) fn logical_tree(op: &LogicalOperator, estimate: Option<&PlanEstimate>, resolved: bool) -> ExplainNode {
     let aligned = estimate.filter(|e| e.children.len() == op.children.len());
     // C++ has this inside of the operators, so plans do not show it
     if matches!(op.kind, K::ColumnSelect { .. }) {
-        return logical_tree(&op.children[0], aligned.map(|e| &e.children[0]));
+        return logical_tree(&op.children[0], aligned.map(|e| &e.children[0]), resolved);
     }
     // `HidesChildren`: nothing of what is inside a secure view is shown
     let hidden = matches!(op.kind, K::SecureView { .. });
@@ -839,15 +840,18 @@ pub(super) fn logical_tree(op: &LogicalOperator, estimate: Option<&PlanEstimate>
         .iter()
         .enumerate()
         .filter(|_| !hidden)
-        .map(|(at, child)| logical_tree(child, aligned.map(|e| &e.children[at])))
+        .map(|(at, child)| logical_tree(child, aligned.map(|e| &e.children[at]), resolved))
         .collect();
     // `LogicalRecursiveCTE`: the recursive part is its second child, which pintail keeps apart
     if let K::RecursiveCte { recursive, .. } = &op.kind {
-        children.push(logical_tree(recursive, estimate.and_then(|e| e.children.get(1))));
+        children.push(logical_tree(recursive, estimate.and_then(|e| e.children.get(1)), resolved));
     }
     ExplainNode {
         name: logical_name(op).to_string(),
-        info: operator_info(op, false),
+        info: match resolved.then(|| resolve_unnamed(op)).flatten() {
+            Some(op) => operator_info(&op, false),
+            None => operator_info(op, false),
+        },
         estimate: estimate.map(|e| e.cardinality),
         rows: None,
         children,
