@@ -513,7 +513,7 @@ impl GroupTable {
         if let (true, Some((first, second, last))) = (found, ascending) {
             let known = usize::from(self.ordered_len > 0 && first == self.last_key);
             let base = self.ordered_len - known;
-            let new_rows = leaders[known..].to_vec();
+            let mut new_rows = leaders[known..].to_vec();
             if !new_rows.is_empty() {
                 if self.cut || self.ordered.is_empty() {
                     // the first new group: the second run when the first goes on from the last group
@@ -530,9 +530,13 @@ impl GroupTable {
                 if new_rows.len() == count {
                     stretch.values.append(groups);
                 } else {
+                    // the selection takes the rows and gives them back, so that they are not copied for it
+                    let rows = std::sync::Arc::new(new_rows);
                     let mut firsts = groups.clone();
-                    firsts.slice(&SelectionVector::from_vec(new_rows.clone()), new_rows.len());
+                    firsts.slice(&SelectionVector::Explicit(std::sync::Arc::clone(&rows)), rows.len());
                     stretch.values.append(&firsts);
+                    drop(firsts);
+                    new_rows = std::sync::Arc::try_unwrap(rows).unwrap_or_else(|shared| shared.to_vec());
                 }
                 stretch.last = last;
                 self.ordered_len += new_rows.len();
