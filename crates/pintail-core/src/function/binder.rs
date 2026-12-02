@@ -591,8 +591,38 @@ fn histogram_bin_arguments(name: &str, mut children: Vec<BoundExpr>) -> Result<V
 }
 
 /// `FunctionBinder::BindAggregateFunction`: selects the overload and casts the arguments. ANY
-/// and DECIMAL parameters take the argument as it is, and may decide the return type.
+/// and DECIMAL parameters take the argument as it is, and may decide the return type. The arguments of an aggregate
+/// of several that pintail runs one value per row of are packed into one STRUCT ([`pack_aggregate_arguments`]), as
+/// its execution reads them.
 pub fn bind_aggregate_function(
+    set: &AggregateFunctionSet,
+    children: Vec<BoundExpr>,
+    filter: Option<BoundExpr>,
+    distinct: bool,
+) -> Result<BoundAggregate> {
+    let mut aggregate = bind_aggregate_function_unpacked(set, children, filter, distinct)?;
+    pack_aggregate_arguments(&mut aggregate)?;
+    Ok(aggregate)
+}
+
+/// The arguments of a holistic aggregate (and a client's) of several, packed into one STRUCT: its state keeps one
+/// value per row (`CAPIAggregateUpdate` takes a chunk of the arguments). An aggregate in a plan keeps its arguments
+/// apart, as C++'s does; the physical aggregate packs them.
+pub fn pack_aggregate_arguments(aggregate: &mut BoundAggregate) -> Result<()> {
+    let packed = matches!(
+        aggregate.function.kind,
+        AggregateKind::User | AggregateKind::Holistic(_)
+    );
+    if packed && aggregate.children.len() > 1 {
+        let children = std::mem::take(&mut aggregate.children);
+        let names = (0..children.len()).map(|i| format!("a{i}")).collect();
+        aggregate.children = vec![bind_struct_pack(names, children)?];
+    }
+    Ok(())
+}
+
+/// [`bind_aggregate_function`] with the arguments apart, as an aggregate of a plan has them.
+pub fn bind_aggregate_function_unpacked(
     set: &AggregateFunctionSet,
     children: Vec<BoundExpr>,
     filter: Option<BoundExpr>,
@@ -633,20 +663,9 @@ pub fn bind_aggregate_function(
         })
         .collect();
     let mut return_type = function.resolve_return_type(children.first().map(|c| &c.return_type));
-    let mut children = children;
-    // `CAPIAggregateUpdate` takes a chunk of the arguments, which come to the state as one STRUCT
-    if function.kind == AggregateKind::User && children.len() > 1 {
-        let names = (0..children.len()).map(|i| format!("a{i}")).collect();
-        children = vec![bind_struct_pack(names, children)?];
-    }
     if let AggregateKind::Holistic(kind) = function.kind {
         let types: Vec<LogicalType> = children.iter().map(|c| c.return_type.clone()).collect();
         return_type = kind.return_type(&return_type, &types);
-        // the state keeps one value per row
-        if children.len() > 1 {
-            let names = (0..children.len()).map(|i| format!("a{i}")).collect();
-            children = vec![bind_struct_pack(names, children)?];
-        }
     }
     Ok(BoundAggregate {
         function,

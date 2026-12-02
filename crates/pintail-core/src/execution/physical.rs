@@ -4011,6 +4011,12 @@ impl PhysicalAggregate {
         grouping_functions: &[Vec<usize>],
         children: Vec<Box<dyn PhysicalOperator>>,
     ) -> Self {
+        // the arguments of an aggregate of the plan, packed as its execution reads them
+        let mut aggregates = aggregates;
+        for aggregate in &mut aggregates {
+            crate::function::binder::pack_aggregate_arguments(aggregate)
+                .expect("packing arguments of a bound aggregate");
+        }
         let mut sets: Vec<GroupingSet> = grouping_sets
             .iter()
             .map(|set| GroupingSet::new(set.iter().copied().collect(), grouping_functions))

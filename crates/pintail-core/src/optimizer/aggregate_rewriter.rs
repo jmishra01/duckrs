@@ -470,7 +470,9 @@ fn rewrite_ordered_first(aggregate: &BoundAggregate) -> Option<BoundAggregate> {
     let mut children = aggregate.children.clone();
     children.push(key);
     let set = BuiltinFunctions::get().aggregate(name)?;
-    let rewritten = bind_aggregate_function(set, children, aggregate.filter.clone(), false).ok()?;
+    let rewritten =
+        crate::function::binder::bind_aggregate_function_unpacked(set, children, aggregate.filter.clone(), false)
+            .ok()?;
     (rewritten.return_type == aggregate.return_type).then_some(rewritten)
 }
 

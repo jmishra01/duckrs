@@ -358,12 +358,16 @@ fn holistic_arguments(a: &BoundAggregate) -> Vec<BoundExpr> {
                 .collect(),
         )
     };
-    let (crate::function::aggregates::AggregateKind::Holistic(_), [packed]) = (&a.function.kind, a.children.as_slice())
-    else {
+    if !matches!(a.function.kind, crate::function::aggregates::AggregateKind::Holistic(_)) {
         return a.children.clone();
-    };
-    let Some(mut arguments) = unpacked(packed) else {
-        return a.children.clone();
+    }
+    // the arguments apart, as a plan has them, or packed into one STRUCT
+    let mut arguments = match a.children.as_slice() {
+        [packed] => match unpacked(packed) {
+            Some(arguments) => arguments,
+            None => return a.children.clone(),
+        },
+        children => children.to_vec(),
     };
     if matches!(a.function.name.as_str(), "quantile_disc" | "quantile_cont" | "quantile")
         && let [_, fraction] = arguments.as_mut_slice()

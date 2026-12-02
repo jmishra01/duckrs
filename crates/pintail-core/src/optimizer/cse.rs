@@ -178,14 +178,29 @@ fn packed_arguments(aggregate: &BoundAggregate) -> bool {
         }] if function.name == "struct_pack" && children.len() > 1)
 }
 
-/// The children of an aggregate that can be extracted: of packed arguments only the input.
+/// The children of an aggregate that can be extracted: of a quantile's arguments, packed or apart, only the input
+/// (the quantiles are constants its bind reads).
 fn aggregate_inputs(aggregate: &BoundAggregate) -> Vec<&BoundExpr> {
     if packed_arguments(aggregate)
         && let BoundExprKind::Function { children, .. } = &aggregate.children[0].kind
     {
         return children.iter().take(1).collect();
     }
+    if quantile(aggregate) {
+        return aggregate.children.iter().take(1).collect();
+    }
     aggregate.children.iter().collect()
+}
+
+/// A holistic quantile aggregate, whose arguments after the first are its quantiles.
+fn quantile(aggregate: &BoundAggregate) -> bool {
+    matches!(
+        aggregate.function.kind,
+        crate::function::aggregates::AggregateKind::Holistic(_)
+    ) && matches!(
+        aggregate.function.name.as_str(),
+        "quantile_disc" | "quantile_cont" | "quantile" | "approx_quantile" | "reservoir_quantile"
+    )
 }
 
 fn aggregate_inputs_mut(aggregate: &mut BoundAggregate) -> Vec<&mut BoundExpr> {
