@@ -44,6 +44,16 @@ pub struct PerfectHashGroup {
     pub bits: u32,
 }
 
+/// A LIMIT or OFFSET that failed to evaluate when the plan was bound: the error, which a row that reaches the limit
+/// raises, and the LIMIT and OFFSET as they were written, which SQL export spells again (`BoundLimitNode` of an
+/// expression).
+#[derive(Debug, Clone)]
+pub struct LimitFailure {
+    pub error: pintail_common::Error,
+    pub limit: Option<pintail_parser::ast::Expr>,
+    pub offset: Option<pintail_parser::ast::Expr>,
+}
+
 #[derive(Debug, Clone)]
 pub enum LogicalOperatorKind {
     /// `LogicalGet` of a table: scans `column_ids` (indexes into the table's columns).
@@ -198,7 +208,7 @@ pub enum LogicalOperatorKind {
     Limit {
         limit: Option<u64>,
         offset: u64,
-        failure: Option<pintail_common::Error>,
+        failure: Option<Box<LimitFailure>>,
     },
     /// `LogicalLimit` with a percentage of the rows.
     LimitPercent { percent: f64, offset: u64 },
