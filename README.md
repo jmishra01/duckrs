@@ -7,7 +7,7 @@ DuckDB's C API (`duckdb.h`), so programs written against DuckDB can link against
 
 ## Status (v1.0.0)
 
-- **SQL:** 5618 of the 6,090 test files that run pass (**92.2%**; 6,367 in all, 277 skipped), against DuckDB's test suite at commit `d4eea3f208d`. The v1 target was 90%.
+- **SQL:** 5,666 of the 6,090 test files that run pass (**93.0%**; 6,367 in all, 277 skipped), against DuckDB's test suite at commit `d4eea3f208d`. The v1 target was 90%.
 - **C API:** all 548 functions of `duckdb.h` (v1); 167 of the 179 test cases of DuckDB's own
   C API tests pass. What is missing is in item 41 of [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).
 - **Benchmarks:** TPC-H and TPC-DS data generation (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`,
