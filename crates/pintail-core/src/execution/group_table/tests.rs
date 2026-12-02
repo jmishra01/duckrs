@@ -369,3 +369,49 @@ fn ascending_values_need_no_lookup() {
     assert_eq!(present, [true, true, true, true, true, false, false, false]);
     assert_eq!(by_run.gather(&[found[2].unwrap()]).get_value(0, 0), Value::bigint(348));
 }
+
+/// A table of values in order has its groups in stretches that start after each cut, with the values they go from
+/// and to; one whose groups were looked up has none.
+#[test]
+fn groups_in_order_are_in_stretches() {
+    let column = |values: &[i64]| {
+        let mut vector = Vector::new(LogicalType::BIGINT, values.len());
+        vector.prepare_flat(values.len());
+        for (row, &value) in values.iter().enumerate() {
+            vector.set_value(row, &Value::bigint(value)).unwrap();
+        }
+        DataChunk::from_columns(vec![vector], values.len())
+    };
+    let mut table = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    assert_eq!(table.ordered_stretches(), None);
+    let add = |table: &mut GroupTable, values: Vec<i64>| table.find_or_create_runs(&column(&values)).unwrap();
+    // 0 to 9, then 9 again to 19 without a cut
+    add(&mut table, (0..40).map(|i| i / 4).collect());
+    add(&mut table, (0..33).map(|i| 9 + i / 3).collect());
+    assert_eq!(table.ordered_stretches(), Some(vec![(0..20, (0, 19))]));
+    // after a cut: more rows of the last group belong to no new stretch, and the one that follows starts with
+    // the first new group
+    table.cut();
+    add(&mut table, vec![19; 5]);
+    assert_eq!(table.ordered_stretches(), Some(vec![(0..20, (0, 19))]));
+    add(&mut table, vec![19, 19, 50, 50, 51]);
+    add(&mut table, vec![51, 60]);
+    table.cut();
+    add(&mut table, vec![100, 101, 102]);
+    let stretches = vec![(0..20, (0, 19)), (20..23, (50, 60)), (23..26, (100, 102))];
+    assert_eq!(table.ordered_stretches(), Some(stretches));
+    assert_eq!(table.gather(&[20, 22, 25]).get_value(0, 1), Value::bigint(60));
+    // a table made of a stretch is that stretch
+    let values = [column(&[3, 5, 8])];
+    let hashes = GroupTable::hash(&values[0]).unwrap();
+    let made = GroupTable::from_ordered(vec![LogicalType::BIGINT], &values, hashes.clone(), (3, 8)).unwrap();
+    assert_eq!(made.ordered_stretches(), Some(vec![(0..3, (3, 8))]));
+    assert_eq!(made.hashes(), hashes);
+    // a value below the last one: the groups are looked up from there on
+    add(&mut table, vec![7, 200]);
+    assert_eq!(table.ordered_stretches(), None);
+    assert_eq!(table.len(), 27);
+    table.clear();
+    add(&mut table, vec![4, 4, 6]);
+    assert_eq!(table.ordered_stretches(), Some(vec![(0..2, (4, 6))]));
+}

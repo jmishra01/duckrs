@@ -49,6 +49,22 @@ pub struct GroupTable {
     unindexed: bool,
     /// for an unindexed table with groups, the value of the last one
     last_key: i128,
+    /// for an unindexed table, its groups in stretches that each start after a [`Self::cut`]
+    stretches: Vec<Stretch>,
+    /// whether the next new group starts a stretch
+    cut: bool,
+}
+
+/// The ids of the groups of a stretch of a table, with its first and its last value.
+pub type OrderedStretch = (std::ops::Range<usize>, (i128, i128));
+
+/// Groups of an unindexed table that came one after another: from the id `start` on, with the values `first` to
+/// `last`.
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    start: usize,
+    first: i128,
+    last: i128,
 }
 
 /// The groups of a table by the offsets of their values from the minima of their ranges, side by side in the bits
@@ -160,7 +176,57 @@ impl GroupTable {
             direct: None,
             unindexed: true,
             last_key: 0,
+            stretches: Vec::new(),
+            cut: false,
         })
+    }
+
+    /// A table of the groups `values` with `hashes`, whose one column goes up from `first` to `last` without a
+    /// value twice: as [`Self::find_or_create_runs`] makes one of rows in that order.
+    pub fn from_ordered(
+        types: Vec<LogicalType>,
+        values: &[DataChunk],
+        hashes: Vec<u64>,
+        (first, last): (i128, i128),
+    ) -> Result<Self> {
+        let mut table = Self::new(types)?;
+        table.rows.reserve(hashes.len());
+        for chunk in values {
+            let rows = table.data.append(chunk);
+            table.rows.extend(rows);
+        }
+        table.hashes = hashes;
+        table.last_key = last;
+        table.stretches.push(Stretch { start: 0, first, last });
+        Ok(table)
+    }
+
+    /// The groups that follow are not known to go on from those so far: the rows of another part of the input,
+    /// whose values may leave out those another thread reads. They start a stretch of their own.
+    pub fn cut(&mut self) {
+        self.cut = true;
+    }
+
+    /// For a table whose groups all came in the order of their one value, each above the one before it, with no
+    /// lookup: its stretches, as the ids of their groups with the first and the last value. `None` for a table
+    /// without groups or with groups that were looked up.
+    pub fn ordered_stretches(&self) -> Option<Vec<OrderedStretch>> {
+        if !self.unindexed || self.rows.is_empty() {
+            return None;
+        }
+        let ends = self
+            .stretches
+            .iter()
+            .skip(1)
+            .map(|next| next.start)
+            .chain([self.rows.len()]);
+        Some(
+            self.stretches
+                .iter()
+                .zip(ends)
+                .map(|(stretch, end)| (stretch.start..end, (stretch.first, stretch.last)))
+                .collect(),
+        )
     }
 
     /// Finds groups by their slot in `ranges` from here on, in [`Self::find_or_create_direct`]: for integer groups
@@ -242,6 +308,8 @@ impl GroupTable {
         self.data.clear();
         self.rows.clear();
         self.hashes.clear();
+        self.stretches.clear();
+        self.cut = false;
         // an unindexed table has written no entry
         if !std::mem::replace(&mut self.unindexed, true) {
             self.entries.fill(0);
@@ -416,8 +484,9 @@ impl GroupTable {
         let found = run_leaders(groups, &mut leaders, &mut runs, &mut order);
         // values that never go down, the first not below the last group's: each run but a first that goes on
         // from the last group is a group the table doesn't have, with no lookup
-        let ascending = order.filter(|&(first, _)| self.unindexed && (self.rows.is_empty() || first >= self.last_key));
-        if let (true, Some((first, last))) = (found, ascending) {
+        let ascending =
+            order.filter(|&(first, _, _)| self.unindexed && (self.rows.is_empty() || first >= self.last_key));
+        if let (true, Some((first, second, last))) = (found, ascending) {
             let known = usize::from(!self.rows.is_empty() && first == self.last_key);
             let base = self.rows.len() - known;
             let new_rows = leaders[known..].to_vec();
@@ -434,9 +503,22 @@ impl GroupTable {
             self.scratch.leaders = leaders;
             self.scratch.runs = runs;
             let (rows, hashes) = appended?;
+            if !rows.is_empty() && (self.cut || self.rows.is_empty()) {
+                // the first new group: the second run when the first goes on from the last group
+                let first = if known == 1 { second } else { first };
+                self.stretches.push(Stretch {
+                    start: self.rows.len(),
+                    first,
+                    last,
+                });
+                self.cut = false;
+            }
             self.rows.extend(rows);
             self.hashes.extend(hashes);
             self.last_key = last;
+            if let Some(stretch) = self.stretches.last_mut() {
+                stretch.last = last;
+            }
             return Ok((ids, new_rows));
         }
         if !found || leaders.len() * 4 > count * 3 {
@@ -593,13 +675,13 @@ impl GroupTable {
 
 /// For one group column of integers, the rows whose value differs from the row before them (a NULL is one value,
 /// as rows of NULL are one group), starting with the first, into `leaders`, and into `runs` which of them each row
-/// follows; `false` for other groups. `order` gets the first and the last value where the values, side by side
-/// without NULLs, never go down.
+/// follows; `false` for other groups. `order` gets the first value, that of the second run (the first again when
+/// there is one run) and the last value where the values, side by side without NULLs, never go down.
 fn run_leaders(
     groups: &DataChunk,
     leaders: &mut Vec<u32>,
     runs: &mut Vec<u32>,
-    order: &mut Option<(i128, i128)>,
+    order: &mut Option<(i128, i128, i128)>,
 ) -> bool {
     if groups.column_count() != 1 || groups.is_empty() {
         return false;
@@ -627,10 +709,14 @@ fn run_leaders(
                     *run = found as u32 - 1;
                 }
                 leaders.truncate(found);
-                if let (true, Ok(first), Ok(last)) =
-                    (ascending, i128::try_from(data[0]), i128::try_from(data[count - 1]))
-                {
-                    *order = Some((first, last));
+                let second = leaders.get(1).map_or(0, |&row| row as usize);
+                if let (true, Ok(first), Ok(second), Ok(last)) = (
+                    ascending,
+                    i128::try_from(data[0]),
+                    i128::try_from(data[second]),
+                    i128::try_from(data[count - 1]),
+                ) {
+                    *order = Some((first, second, last));
                 }
             } else {
                 let value = |row: usize| {
