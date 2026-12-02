@@ -193,7 +193,7 @@ enum PreparedModifier {
     Limit {
         limit: Option<u64>,
         offset: u64,
-        failure: Option<Error>,
+        failure: Option<Box<crate::planner::logical::LimitFailure>>,
     },
 }
 
@@ -2081,7 +2081,7 @@ impl Binder<'_> {
                 if *percent {
                     let offset = match offset {
                         // the OFFSET of a LIMIT % is read when it runs, a parameter's too (`BoundLimitNode`)
-                        Some(offset) => self.bind_limit_value(offset, true, true)?.unwrap_or(0),
+                        Some(offset) => self.bind_limit_value(offset, true, true)??.unwrap_or(0),
                         None => 0,
                     };
                     let Some(limit) = limit else {
@@ -2099,7 +2099,7 @@ impl Binder<'_> {
                     let Some(expr) = expr else {
                         return Ok(None);
                     };
-                    match self.bind_limit_value(expr, is_offset, false) {
+                    match self.bind_limit_value(expr, is_offset, false)? {
                         Err(error) if !matches!(error.kind, ErrorKind::Binder | ErrorKind::Parser) => {
                             failure.get_or_insert(error);
                             Ok(None)
@@ -2107,8 +2107,16 @@ impl Binder<'_> {
                         result => result,
                     }
                 };
-                let limit = value(limit, false)?;
-                let offset = value(offset, true)?.unwrap_or(0);
+                let (limit_sql, offset_sql) = (limit, offset);
+                let limit = value(limit_sql, false)?;
+                let offset = value(offset_sql, true)?.unwrap_or(0);
+                let failure = failure.map(|error| {
+                    Box::new(crate::planner::logical::LimitFailure {
+                        error,
+                        limit: limit_sql.as_deref().cloned(),
+                        offset: offset_sql.as_deref().cloned(),
+                    })
+                });
                 PreparedModifier::Limit { limit, offset, failure }
             }
         })
@@ -2147,7 +2155,29 @@ impl Binder<'_> {
     }
 
     /// `Binder::BindLimitValue` for constant values: NULL means no limit (or no offset).
-    fn bind_limit_value(&mut self, expr: &Expr, is_offset: bool, runtime_parameter: bool) -> Result<Option<u64>> {
+    /// `BindLimitValue`: the value of a LIMIT or OFFSET; the outer error is one a subquery of it raised when it ran,
+    /// which fails the statement, the inner one an error of the value, which fails it once a row reaches the limit.
+    fn bind_limit_value(
+        &mut self,
+        expr: &Expr,
+        is_offset: bool,
+        runtime_parameter: bool,
+    ) -> Result<Result<Option<u64>>> {
+        let mut eager = None;
+        let result = self.limit_value(expr, is_offset, runtime_parameter, &mut eager);
+        match eager {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
+    fn limit_value(
+        &mut self,
+        expr: &Expr,
+        is_offset: bool,
+        runtime_parameter: bool,
+        eager: &mut Option<Error>,
+    ) -> Result<Option<u64>> {
         let mut binder = self.child_binder();
         binder.inline_ctes();
         binder.correlated = Arc::default();
@@ -2186,6 +2216,22 @@ impl Binder<'_> {
             has_subquery |= matches!(e.kind, BoundExprKind::Subquery { .. });
         });
         if has_subquery {
+            // the subqueries run with the statement (`PhysicalLimit`'s child pipeline): their errors are not the
+            // value's; each runs once, and its value stands in for it
+            let mut bound = bound;
+            let mut failed = None;
+            bound.walk_mut(&mut |e| {
+                if failed.is_none() && matches!(e.kind, BoundExprKind::Subquery { .. }) {
+                    match evaluate_scalar(e) {
+                        Ok(value) => *e = BoundExpr::constant(value).cast_to(&e.return_type, false),
+                        Err(error) => failed = Some(error),
+                    }
+                }
+            });
+            if let Some(error) = failed {
+                *eager = Some(error.clone());
+                return Err(error);
+            }
             const MAX_LIMIT_VALUE: u64 = 1 << 62;
             // `Value::GetValueInternal`: a DECIMAL is read as a DOUBLE
             let bound = if bound.return_type.id() == LogicalTypeId::Decimal {

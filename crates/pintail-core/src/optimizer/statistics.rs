@@ -678,7 +678,8 @@ fn string_stats_bounds(stats: &Stats) -> Stats {
 fn string_check_zonemap(op: ComparisonOp, stats: &Stats, constant: &[u8]) -> Option<bool> {
     let strings = stats.strings.as_ref()?;
     let (low, high) = strings.bounds.as_ref()?;
-    let (ValueData::Bytes(min_value), ValueData::Bytes(max_value)) = (stats.min.as_ref()?.data(), stats.max.as_ref()?.data())
+    let (ValueData::Bytes(min_value), ValueData::Bytes(max_value)) =
+        (stats.min.as_ref()?.data(), stats.max.as_ref()?.data())
     else {
         return None;
     };

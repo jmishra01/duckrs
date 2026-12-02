@@ -2460,7 +2460,7 @@ impl Binder<'_> {
                 // Ported from duckdb/extension/core_functions/scalar/generic/type_functions.cpp @ rust-port-baseline
                 // `get_type(x)`: the type of `x`, as a TYPE
                 if function.name.name.eq_ignore_ascii_case("get_type")
-                    && function.name.qualification.is_empty()
+                    && builtin_qualification(&function.name.qualification)
                     && function.args.len() == 1
                 {
                     let child = self.bind_expression(&function.args[0].expr)?;

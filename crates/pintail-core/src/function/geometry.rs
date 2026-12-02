@@ -370,6 +370,16 @@ pub(crate) fn bind_st_setcrs(children: Vec<BoundExpr>) -> Result<BoundExpr> {
     {
         return Err(no_match("st_setcrs", &children));
     }
+    // `FunctionBinder::BindScalarFunction`: a NULL constant argument makes the call a NULL of the declared return
+    // type, before the bind callback gives it a CRS
+    let null_constant = |e: &BoundExpr| {
+        e.is_foldable() && crate::execution::expression_executor::evaluate_scalar(e).is_ok_and(|value| value.is_null())
+    };
+    if null_constant(geometry) || null_constant(crs) {
+        return Ok(BoundExpr::constant(Value::null(LogicalType::new(
+            LogicalTypeId::Geometry,
+        ))));
+    }
     if !crs.is_foldable() {
         return Err(Error::new(
             ErrorKind::Binder,
