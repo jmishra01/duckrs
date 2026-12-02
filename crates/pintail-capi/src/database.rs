@@ -29,6 +29,8 @@ pub struct ConnectionWrapper {
     /// `ClientContext::GetConnectionId`, which a callback of a query on the connection asks for while the query has
     /// the connection
     pub(crate) connection_id: u64,
+    /// `Connection::Interrupt`, which reaches the connection while a query on another thread holds it
+    pub(crate) interrupt: pintail::InterruptHandle,
 }
 
 /// What a client context (`duckdb_client_context`, which holds a connection id) reaches of its connection: the
@@ -350,6 +352,7 @@ pub unsafe extern "C" fn duckdb_connect(
         return DuckDBError;
     };
     let connection_id = connection.connection_id();
+    let interrupt = connection.interrupt_handle();
     let shared = SharedConnection(Arc::new(Mutex::new(connection)));
     CONTEXTS
         .lock()
@@ -359,6 +362,7 @@ pub unsafe extern "C" fn duckdb_connect(
     let handle = ffi::into_handle(ConnectionWrapper {
         connection: shared,
         connection_id,
+        interrupt,
     });
     // SAFETY: C passes where to write the connection; it is not null.
     unsafe { ffi::write(out_connection, handle) };
@@ -377,9 +381,16 @@ pub unsafe extern "C" fn duckdb_disconnect(connection: *mut duckdb_connection) {
     }
 }
 
-/// `Connection::Interrupt`. pintail runs a query to its end, so there is nothing to interrupt yet.
+/// `Connection::Interrupt`: the query running on the connection, from another thread, stops with "Interrupted!".
 #[unsafe(no_mangle)]
-pub extern "C" fn duckdb_interrupt(_connection: duckdb_connection) {}
+pub unsafe extern "C" fn duckdb_interrupt(connection: duckdb_connection) {
+    // SAFETY: C passes a live connection. A query running on it holds only shared references to the wrapper, and
+    // the interrupt handle is an atomic flag, so reading it here while the query runs is sound.
+    let Some(connection) = (unsafe { ffi::get(connection) }) else {
+        return;
+    };
+    connection.interrupt.interrupt();
+}
 
 /// `duckdb_query_progress`: pintail does not track the progress of a query, which is reported as unknown (-1).
 #[unsafe(no_mangle)]
