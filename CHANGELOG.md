@@ -14,7 +14,7 @@ suite.
 
 ### SQL
 
-- 5618 of the 6,090 test files that run pass (**92.2%**; 6,367 in all, 277 skipped), against DuckDB's test suite at commit `d4eea3f208d`. The v1 target was 90%. The phase gates are met: `test/parquet` at 87.4% of its files (gate 80%), `test/sql/cte` at 84.5%.
+- 5,666 of the 6,090 test files that run pass (**93.0%**; 6,367 in all, 277 skipped), against DuckDB's test suite at commit `d4eea3f208d`. The v1 target was 90%. The phase gates are met: `test/parquet` at 87.4% of its files (gate 80%), `test/sql/cte` at 84.5%.
 - DuckDB's PEG parser runs DuckDB's own grammar: 99.99% of the statements the corpus expects to
   parse are accepted, and every one that parses also transforms and renders back like DuckDB's
   `ToString`.
