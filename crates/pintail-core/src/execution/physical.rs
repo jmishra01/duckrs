@@ -3357,7 +3357,8 @@ impl PhysicalOperator for PhysicalOrder {
                 return spill.finish(rows, &self.orders);
             }
         }
-        *data = sort_collection(&data, &self.orders)?;
+        let sorted = super::workers::install(|| sort_collection(&data, &self.orders))?;
+        *data = sorted;
         if let Some((limit, offset)) = self.top {
             *data = rows_of_collection(&data, offset, limit);
         }

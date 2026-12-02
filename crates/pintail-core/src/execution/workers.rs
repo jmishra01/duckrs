@@ -29,6 +29,11 @@ fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Runs `work` on one of the threads, where rayon's parallel calls in it use them all.
+pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    pool().install(work)
+}
+
 /// Runs each of `tasks` on a thread at once, and gives what they returned, in their order, once all are done.
 pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T> {
     let results: Vec<Mutex<Option<T>>> = tasks.iter().map(|_| Mutex::new(None)).collect();
