@@ -776,6 +776,23 @@ impl JoinFilter {
         }
     }
 
+    /// Whether the keys published rule out `value`, a value every row of a file has (`ConstantFilter` of a hive
+    /// partition, which an optional filter is evaluated on too).
+    pub fn excludes_value(&self, value: &Value) -> bool {
+        if value.is_null() || self.off.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(Some(key)) = keys_of(&Vector::constant(value), 1).pop() else {
+            return false;
+        };
+        match self.published_for(value.logical_type()) {
+            Some(Published::Single(single)) => single.order != key.order,
+            Some(Published::In(keys)) => keys.iter().all(|k| k.order != key.order),
+            Some(Published::Range(min, max)) => key.order < min.order || key.order > max.order,
+            None => false,
+        }
+    }
+
     fn published_for(&self, ty: &LogicalType) -> Option<Published> {
         let published = self.published.get()?.as_ref()?;
         if *ty == self.ty {
@@ -1395,8 +1412,13 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
                 },
                 None => column,
             };
-            let (Some(ty), Some(name)) = (scan.types.get(position), scan.names.get(position)) else {
-                return false;
+            // a column of the files, or a hive partition, whose files the filter can rule out before they are opened
+            let (ty, name) = match (scan.types.get(position), scan.names.get(position)) {
+                (Some(ty), Some(name)) => (ty, name.as_str()),
+                _ => match scan.hive_column(position) {
+                    Some((name, ty)) => (ty, name),
+                    None => return false,
+                },
             };
             let Some(pushed) = filter.on_column(position, ty, name, casts) else {
                 return false;

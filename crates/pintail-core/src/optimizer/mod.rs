@@ -548,6 +548,11 @@ pub fn optimize_timed(
             plan
         });
     }
+    // `BUILD_SIDE_PROBE_SIDE`, once the unused columns are gone and before the compression, which goes
+    // by the size of the side a join builds on (TPC-H Q13 builds on customer, too few rows to compress)
+    if options.join_order && options.unused_columns && options.build_side_probe_side {
+        build_side::choose_by_width(&mut plan, options.range_joins.in_recursive_cte);
+    }
     // `COMPRESSED_MATERIALIZATION`, which C++ runs as part of the statistics propagation that follows
     if options.compressed_materialization
         && options.statistics_propagation
@@ -590,9 +595,6 @@ pub fn optimize_timed(
             common_aggregate::optimize(&mut plan);
             plan
         });
-    }
-    if options.join_order && options.unused_columns && options.build_side_probe_side {
-        build_side::choose_by_width(&mut plan, options.range_joins.in_recursive_cte);
     }
     // cheapest filters first
     if options.reorder_filter {

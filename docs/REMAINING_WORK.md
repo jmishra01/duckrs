@@ -400,8 +400,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `comparison_operand_extraction`)
   - [ ] the same rewrite of strings and nested values, with the extreme taken under the comparison's collation
   - [ ] `current_domain_semi_anti` (line 224): estimates match C++'s formula (left 1,000, right 2,000 through a generic
-    join), yet C++ keeps the SEMI join where pintail's build side flips it to RIGHT_SEMI; needs C++'s numbers to
-    compare
+    join), yet C++ keeps the SEMI join where pintail's build side flips it to RIGHT_SEMI; C++'s plan comes from its
+    delim-join-as-CTE rewrite (shelved, see item 17); compare with the C++ reference CLI
   - [x] `json_serialize_plan` writes a table scan as `RemoveUnusedColumns` leaves it: `column_ids` only what it outputs
     or filters on, with the bindings above renumbered, and without the zone filters of filters statistics removed
     (`statistics_removed_filter_column_pruning`)
@@ -499,7 +499,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
     (`left_join_cardinality_estimation`); join enumeration of a CTE under a cross product
     (`recursive_cte_projection_join_order`); semi joins' estimates (`current_domain_semi_anti`)
   - [x] LEFT join equality groups, `debug_force_no_cross_product`, `approximate_join_order_threshold`
-  - [ ] LEFT joins reordered inside the join graph (C++'s CD-C conflict detector, `left_join_cardinality_estimation`)
+  - [ ] shelved (2026-12-02): LEFT joins reordered inside the join graph (`left_join_cardinality_estimation`). For
+    `large LEFT JOIN medium ON l_id = m_id LEFT JOIN small ON l_id = s_id` C++ puts the join with `small` below the
+    one with `medium`; pintail keeps every LEFT join a fixed relation, so no estimate gets there. C++ needs its
+    conflict detector (`JoinOrderConflictDetector`, CD-C, `join_order_operator.cpp`, about 300 lines) wired into
+    `query_graph_manager.cpp` and `plan_enumerator.cpp`, and a LEFT join's cost counts its right input
+    (`CostModel::ComputeCost`); it moves the order of many LEFT join queries for one failing file
 - [ ] 17. Column lifetime, unused columns, TopN, expression rewriter (small dirs under `test/optimizer`)
   - [x] `DUPLICATE_GROUPS` (`RemoveDuplicateGroups`): a group of the same column as an earlier one goes, and so does
     one computed of a single column that is a group (not of floats or intervals), computed again in a projection
@@ -524,19 +529,43 @@ Each item gives the number of failing files in `test/` that it should fix, where
     BLOBs and BITs (`bitagg_memory_limit`)
   - [ ] EXPLAIN shapes: projection placement (`projection_placement`), filter pullup join order with
     `filter_pullup` disabled (`pullup_filters`), both keys of Q20's DELIM join restricting lineitem
-    (`deliminator`, in `planner/subquery.rs`), recursive CTE join order, grouping sets of the common aggregate
+    (`deliminator`, shelved 2026-12-02, see below), recursive CTE join order, grouping sets of the common aggregate
+  - [ ] shelved (2026-12-02): `delim_join_as_cte`. C++ (setting on by default, deprecated) rewrites every DELIM_JOIN
+    into a materialized CTE `__duckdb_delim_N` while flattening dependent joins
+    (`planner/subquery/delim_join_cte_rewriter.cpp`, about 2,900 lines, called from
+    `FlattenDependentJoins::DecorrelateIndependent`), and its `GeneratedDedupRefEliminator::PreserveJoinAsSemi`
+    turns an INNER join against the generated domain under an aggregate into the SEMI join `deliminator` (Q20)
+    expects. With `SET delim_join_as_cte=false` C++'s Q20 plan matches pintail's (INNER join on DELIM_GET), so the
+    test fails there too. Only `deliminator` and `current_domain_semi_anti` of the failing files depend on it.
+    One gap in either mode: C++ groups the correlated columns `ps_suppkey, ps_partkey`, pintail
+    `ps_partkey, ps_suppkey`
+  - C++ reference CLI for plan comparisons: `../duckdb-build/release/duckdb`, built from `../duckdb` (d4eea3f208)
+    with CMake and Ninja from a scratch venv (`cmake -G Ninja -DBUILD_EXTENSIONS="parquet;json;tpch"`, then
+    `ninja duckdb tpch_loadable_extension`). Run it with `-unsigned` and
+    `LOAD '../duckdb-build/release/extension/tpch/tpch.duckdb_extension'`. The sqllogictest `reference` feature
+    bundles DuckDB v2.0.0, whose `flatten_dependent_join.cpp` differs from the baseline, so it is not a substitute
   - [x] `duckdb_extensions()`: the default extensions with their aliases, and parquet, json and core_functions as
     statically linked and loaded; an ungrouped aggregate none of whose aggregates are read computes a
     COUNT(*) of its own (`catalog_function_binding`)
   - [ ] named table function arguments (`materialized_cte_column_count`)
-- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 10 failing of 185, 94.4% pass)
-  - [ ] what the 10 still need (2026-12-01): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
+- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 9 failing of 185, 95.0% pass)
+  - [ ] what the 9 still need (2026-12-02): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
     volatile aggregate filters computed in a projection below the ungrouped aggregate, which EXPLAIN shows from
     the physical plan (`cse_volatile_aggregate_filter`); RE2's `PossibleMatchRange` (`regex_range_filter`);
     `RECURSIVE_KEY_JOIN` (`test_row_comparison_simplification`); the recursive CTE build and its log
     (`test_common_subplan_repeatability_logging`); storage pruning and I/O metrics (`nested_null_segment_pruning`,
-    `pushdown_extract_reapplied`, `test_rowid_vector_pruning_prefetch`); EXPLAIN ANALYZE of string statistics
-    (`string_stats_merge`); join filters through a secure view (`secure_view_join_filter_pushdown`)
+    `pushdown_extract_reapplied`, `test_rowid_vector_pruning_prefetch`); join filters through a secure view
+    (`secure_view_join_filter_pushdown`)
+  - [x] a row group whose cut string minimum equals a constant of 12 bytes, where every string is longer, is
+    skipped for `=`, `<` and `<=` (`StringStats::CheckZonemap`, `string_stats_merge`)
+  - [x] column statistics of strings kept when a database file is opened again: the bounds read back are the
+    prefixes the file keeps, a cut minimum followed by a 0 byte and a cut maximum by 0xFF, so `v < 'aaa'` below the
+    minimum is still an Empty Result after a reopen
+  - [x] a filter of a string column against a constant on a scan is decided as `ExpressionFilter::CheckStatistics`
+    does when the ranges don't settle it (`StringStats::CheckZonemap`): a cut bound compares by the bytes it keeps,
+    a constant equal to a cut minimum where all strings are longer is below them; `l >= 'bbbbbbbbbbbc'` and
+    `l <= repeat('b', 12)` of strings of 13 bytes and more are an Empty Result, in memory and after a reopen
+    (checked against the C++ reference CLI, 20 predicates)
   - [x] common subplans: a `sum` statistics made a `sum_no_overflow` can't throw, and combines with other
     aggregates as C++, which shares subplans before statistics, has it (`test_common_subplan_matching_plan`);
     `pragma_table_info` / `pragma_show` of a view or of what isn't a table of the catalog is volatile and not
@@ -616,7 +645,17 @@ Each item gives the number of failing files in `test/` that it should fix, where
     transaction, whether the query reads it or not; RETURNING rows as a table; WITH before INSERT/UPDATE/DELETE;
     prepared; EXPLAIN as C++'s `PIPELINE_DEPENDENT` CTE; refused below the top level and in views
   - [ ] the EXPLAIN shapes of materialized CTEs, and their runtime filters
-- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 25 failing, 3 erroring)
+- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 5 of 115 failing, 2026-12-02)
+  - [x] `row(a, b) IN (SELECT x, y ...)` is a hash MARK join with a condition per column, not a nested loop join on
+    a row predicate: a row without a match is NULL only where some build row compares to it as unknown, neither
+    equal nor unequal in a column (`InitializeUncorrelatedMarkJoin`, `MarkJoinChunkHasUnknown`); a row that is not
+    equal to itself (a NULL key, a UNION of NULL) is one that can, and only those rows are compared one by one
+    (`test_multi_column_mark_join_nulls`, which timed out; 60 random IN / NOT IN queries match the C++ reference)
+  - [ ] what the 5 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
+    `lateral_nested_domain_filter`, which times out), an UNNEST kept over a constant list
+    (`lateral_unnest_intermediate_projection`), the correlation key plan of a correlated aggregate
+    (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
+    (`test_try_subquery`)
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 46 failing)
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
 - [ ] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: 3 failing)

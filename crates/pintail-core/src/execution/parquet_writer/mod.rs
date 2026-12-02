@@ -2250,6 +2250,15 @@ impl ParquetFileWriter {
         Ok(())
     }
 
+    /// Takes the rows of a batch, by column, and writes them with the rows buffered as one row group
+    /// (`ParquetWriteFlushBatch`).
+    pub fn append_row_group(&mut self, columns: Vec<Vec<Value>>) -> Result<()> {
+        for (buffer, column) in self.buffer.iter_mut().zip(columns) {
+            buffer.extend(column);
+        }
+        self.flush_rows(self.buffered_rows())
+    }
+
     /// The path of the file.
     pub fn path(&self) -> &str {
         &self.path
