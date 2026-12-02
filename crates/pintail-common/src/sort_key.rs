@@ -693,21 +693,23 @@ pub fn sort_chunk(chunk: &DataChunk, orders: &[(usize, OrderModifiers)]) -> Resu
     Ok(SelectionVector::from_vec(rows))
 }
 
+/// The rows from which [`sort_collection`] sorts on several threads, when it runs on a pool's.
+const PARALLEL_SORT_ROWS: usize = 8192;
+
 /// Sorts a whole collection in memory. External (spilling) sorts come with Phase 8.
 pub fn sort_collection(
     input: &ColumnDataCollection,
     orders: &[(usize, OrderModifiers)],
 ) -> Result<ColumnDataCollection> {
     use crate::vector::StringCopy;
+    use rayon::prelude::*;
     let total = input.len();
     let types = input.types();
-    // the keys of every row, one after another in one buffer: row `r`'s is `keys[ends[r - 1]..ends[r]]`
-    let mut keys = Vec::new();
-    let mut ends = Vec::with_capacity(total);
-    // every row in one chunk, in input order, which the sorted rows are then gathered from
-    let mut all = DataChunk::with_capacity(types, total.max(1));
-    let mut at = 0;
-    for chunk in input.chunks() {
+    // on the threads of a pool (the query's workers), the work uses them; elsewhere it stays on this thread
+    let parallel = rayon::current_thread_index().is_some() && total >= PARALLEL_SORT_ROWS;
+    let chunks: Vec<&DataChunk> = input.chunks().collect();
+    // the keys of the rows of a chunk, one after another, and where each ends
+    let encode = |chunk: &&DataChunk| -> Result<(Vec<u8>, Vec<usize>)> {
         let count = chunk.len();
         let prepared = orders
             .iter()
@@ -718,12 +720,35 @@ pub fn sort_collection(
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut keys = Vec::new();
+        let mut ends = Vec::with_capacity(count);
         for row in 0..count {
             for (column, flip) in &prepared {
                 column.encode(row, *flip, &mut keys);
             }
             ends.push(keys.len());
         }
+        Ok((keys, ends))
+    };
+    let encoded: Vec<Result<(Vec<u8>, Vec<usize>)>> = if parallel {
+        chunks.par_iter().map(encode).collect()
+    } else {
+        chunks.iter().map(encode).collect()
+    };
+    // the keys of every row, one after another in one buffer: row `r`'s is `keys[ends[r - 1]..ends[r]]`
+    let mut keys = Vec::new();
+    let mut ends = Vec::with_capacity(total);
+    for part in encoded {
+        let (part_keys, part_ends) = part?;
+        let base = keys.len();
+        ends.extend(part_ends.into_iter().map(|end| base + end));
+        keys.extend_from_slice(&part_keys);
+    }
+    // every row in one chunk, in input order, which the sorted rows are then gathered from
+    let mut all = DataChunk::with_capacity(types, total.max(1));
+    let mut at = 0;
+    for chunk in &chunks {
+        let count = chunk.len();
         for (column, source) in all.columns_mut().iter_mut().zip(chunk.columns()) {
             column.copy_range_from(source, 0, count, at, StringCopy::Reference);
         }
@@ -735,18 +760,52 @@ pub fn sort_collection(
         let start = if row == 0 { 0 } else { ends[row - 1] };
         &keys[start..ends[row]]
     };
-    // stable, so that rows with equal keys keep their input order
-    let mut rows: Vec<u32> = (0..total as u32).collect();
-    rows.sort_by(|&a, &b| key(a).cmp(key(b)));
-    let mut output = ColumnDataCollection::new(types.to_vec());
-    for batch in rows.chunks(crate::STANDARD_VECTOR_SIZE) {
+    // the first 32 bytes of each key, zero-padded, decide most comparisons without reading the
+    // keys; the row breaks ties last, so that rows with equal keys keep their input order
+    let prefix = |row: u32| {
+        let key = key(row);
+        let mut bytes = [0u8; 32];
+        let len = key.len().min(32);
+        bytes[..len].copy_from_slice(&key[..len]);
+        let (high, low) = bytes.split_at(16);
+        (
+            u128::from_be_bytes(high.try_into().expect("16 bytes")),
+            u128::from_be_bytes(low.try_into().expect("16 bytes")),
+            row,
+        )
+    };
+    let rest = |row: u32| key(row).get(32..).unwrap_or(&[]);
+    let mut order: Vec<(u128, u128, u32)> = (0..total as u32).map(prefix).collect();
+    let compare = |a: &(u128, u128, u32), b: &(u128, u128, u32)| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then_with(|| rest(a.2).cmp(rest(b.2)))
+            .then(a.2.cmp(&b.2))
+    };
+    if parallel {
+        order.par_sort_unstable_by(compare);
+    } else {
+        order.sort_unstable_by(compare);
+    }
+    let rows: Vec<u32> = order.into_iter().map(|(_, _, row)| row).collect();
+    let gather = |batch: &[u32]| {
         let sel = SelectionVector::from_vec(batch.to_vec());
         let mut out = DataChunk::with_capacity(types, batch.len());
         for (column, source) in out.columns_mut().iter_mut().zip(all.columns()) {
             column.copy_from(source, &sel, batch.len(), 0, StringCopy::Reference);
         }
         out.set_len(batch.len());
-        output.append(&out);
+        out
+    };
+    let gathered: Vec<DataChunk> = if parallel {
+        rows.par_chunks(crate::STANDARD_VECTOR_SIZE).map(gather).collect()
+    } else {
+        rows.chunks(crate::STANDARD_VECTOR_SIZE).map(gather).collect()
+    };
+    let mut output = ColumnDataCollection::new(types.to_vec());
+    // the gathered rows refer to the strings of the input, which the chunks keep alive
+    for out in &gathered {
+        output.append_shared(out);
     }
     Ok(output)
 }

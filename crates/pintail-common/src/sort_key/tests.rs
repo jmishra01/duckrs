@@ -206,6 +206,50 @@ fn sorts_a_collection() {
     assert_eq!(chunk.get_value(1, sel.get(500)), rows[500][1]);
 }
 
+#[test]
+fn sorts_on_a_pool_as_on_one_thread() {
+    // keys longer than the 32 bytes of the prefix, with many ties, over several chunks: on a
+    // pool the sort runs on its threads and must give the same rows in the same order, ties
+    // in their input order
+    let types = [LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::BIGINT];
+    let mut cdc = ColumnDataCollection::new(types.to_vec());
+    let rows = 3 * PARALLEL_SORT_ROWS + 123;
+    for start in (0..rows).step_by(crate::STANDARD_VECTOR_SIZE) {
+        let count = crate::STANDARD_VECTOR_SIZE.min(rows - start);
+        let mut chunk = DataChunk::with_capacity(&types, count);
+        for i in start..start + count {
+            let v = (i * 7919) % 997;
+            let n = if v % 50 == 0 {
+                Value::null(LogicalType::INTEGER)
+            } else {
+                Value::integer((v % 7) as i32)
+            };
+            let s = Value::varchar(format!("a fairly long common string prefix {:03}", v % 13));
+            chunk.append_row(&[n, s, Value::bigint(i as i64)]).unwrap();
+        }
+        cdc.append(&chunk);
+    }
+    let orders = [
+        (0, OrderModifiers::new(OrderType::Descending, NullOrder::NullsFirst)),
+        (1, OrderModifiers::ASC_NULLS_LAST),
+    ];
+    let one = sort_collection(&cdc, &orders).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let many = pool.install(|| sort_collection(&cdc, &orders)).unwrap();
+    assert_eq!(one.len(), rows);
+    assert_eq!(many.len(), rows);
+    for r in 0..rows {
+        assert_eq!(one.row(r), many.row(r));
+    }
+    // ties keep their input order: the third column rises within equal keys
+    for r in 1..rows {
+        let (a, b) = (one.row(r - 1), one.row(r));
+        if a[..2] == b[..2] {
+            assert!(a[2].as_i128().unwrap() < b[2].as_i128().unwrap());
+        }
+    }
+}
+
 fn row_key_bytes(columns: &[Vector], count: usize) -> Vec<Vec<u8>> {
     let references: Vec<&Vector> = columns.iter().collect();
     let keys = create_row_keys(&references, count).unwrap();
