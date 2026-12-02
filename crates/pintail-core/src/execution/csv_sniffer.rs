@@ -602,7 +602,6 @@ impl Sniffer<'_> {
             detect_new_line(self.data)
         });
         let mut result = Vec::new();
-        let mut first = None;
         for comment in self.comments() {
             for (quote, escape) in self.quote_escapes() {
                 for delimiter in self.delimiters() {
@@ -615,20 +614,21 @@ impl Sniffer<'_> {
                         strict: self.options.strict_mode,
                     };
                     let transitions = Arc::new(Transitions::new(&dialect));
+                    // `ColumnCountScanner::Initialize`: each candidate skips the rows with its own state machine,
+                    // whose comment lines do not count
                     let start = match self.options.skip {
-                        Some(skip) => *first.get_or_insert_with(|| {
+                        Some(skip) => {
                             let start = skip_rows(self.data, &dialect, &transitions, self.start, skip);
                             self.reached(start);
                             start
-                        }),
+                        }
                         None => self.start,
                     };
                     let machine = Machine::with_transitions(dialect, transitions, start);
-                    result.push(ColumnCountScanner::new(
-                        machine,
-                        SNIFF_SIZE,
-                        self.options.maximum_line_size(),
-                    ));
+                    result.push(
+                        ColumnCountScanner::new(machine, SNIFF_SIZE, self.options.maximum_line_size())
+                            .with_buffer_size(self.options.buffer_size),
+                    );
                 }
             }
         }
@@ -1286,7 +1286,8 @@ pub fn sniff(
             Machine::with_transitions(machine.dialect, transitions, begin),
             SNIFF_SIZE,
             options.maximum_line_size(),
-        );
+        )
+        .with_buffer_size(options.buffer_size);
         scanner.parse_chunk(data);
         sniffer.reached(scanner.machine.position);
         let columns = scanner.rows().first().map_or(1, |row| row.columns);
