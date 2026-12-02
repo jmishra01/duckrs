@@ -212,7 +212,7 @@ fn find_makes_no_group() {
     );
     let (by_table, _, mut table) = grouped(&input);
     let hashes = GroupTable::hash(&input[0]).unwrap();
-    let found = table.find(&input[0], &hashes);
+    let found = table.find(&input[0], &hashes).unwrap();
     assert!(found.iter().zip(&by_table).all(|(found, &id)| *found == Some(id)));
     // `i % 4` and `i % 6` are both odd or both even: 12 pairs
     assert_eq!(table.len(), 12);
@@ -222,6 +222,7 @@ fn find_makes_no_group() {
     assert_eq!(
         table
             .find(&other[0], &hashes)
+            .unwrap()
             .iter()
             .map(Option::is_some)
             .collect::<Vec<_>>(),
@@ -353,8 +354,18 @@ fn ascending_values_need_no_lookup() {
             let expected = by_row.find_or_create(&chunk, &hashes).unwrap();
             let found = by_run.find_or_create_runs(&chunk).unwrap();
             assert_eq!(found, expected, "round {round}, chunk {at}");
-            assert_eq!(by_run.hashes(), by_row.hashes());
+            // the same values in the order of the ids, in rows or not yet
+            let values = |table: &GroupTable| -> Vec<Value> {
+                let mut values = Vec::new();
+                for chunk in table.scan() {
+                    values.extend((0..chunk.len()).map(|row| chunk.get_value(0, row)));
+                }
+                values
+            };
+            assert_eq!(values(&by_run), values(&by_row), "round {round}, chunk {at}");
         }
+        // looked up by then, so in rows with their hashes
+        assert_eq!(by_run.hashes(), by_row.hashes());
         by_run.clear();
         by_row.clear();
     }
@@ -364,7 +375,7 @@ fn ascending_values_need_no_lookup() {
     }
     let asked = column(&[0, 149, 348, 1000, 1499, 1500, -1, 400]);
     let hashes = GroupTable::hash(&asked).unwrap();
-    let found = by_run.find(&asked, &hashes);
+    let found = by_run.find(&asked, &hashes).unwrap();
     let present: Vec<bool> = found.iter().map(Option::is_some).collect();
     assert_eq!(present, [true, true, true, true, true, false, false, false]);
     assert_eq!(by_run.gather(&[found[2].unwrap()]).get_value(0, 0), Value::bigint(348));
@@ -400,13 +411,38 @@ fn groups_in_order_are_in_stretches() {
     add(&mut table, vec![100, 101, 102]);
     let stretches = vec![(0..20, (0, 19)), (20..23, (50, 60)), (23..26, (100, 102))];
     assert_eq!(table.ordered_stretches(), Some(stretches));
-    assert_eq!(table.gather(&[20, 22, 25]).get_value(0, 1), Value::bigint(60));
-    // a table made of a stretch is that stretch
+    assert_eq!(table.size_in_bytes(), {
+        let mut stored = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+        add(&mut stored, (0..26).collect());
+        stored.size_in_bytes()
+    });
+    // a table made of values has them in rows with their hashes, and no stretch
     let values = [column(&[3, 5, 8])];
     let hashes = GroupTable::hash(&values[0]).unwrap();
-    let made = GroupTable::from_ordered(vec![LogicalType::BIGINT], &values, hashes.clone(), (3, 8)).unwrap();
-    assert_eq!(made.ordered_stretches(), Some(vec![(0..3, (3, 8))]));
+    let mut made = GroupTable::from_values(vec![LogicalType::BIGINT], &values).unwrap();
+    assert_eq!(made.ordered_stretches(), None);
     assert_eq!(made.hashes(), hashes);
+    assert_eq!(made.gather(&[2, 0]).get_value(0, 0), Value::bigint(8));
+    // and finds them, and those that come after, by lookup
+    assert_eq!(add(&mut made, vec![8, 9, 9]), (vec![2, 3, 3], vec![1]));
+    assert_eq!(made.ordered_stretches(), None);
+    // the groups of the stretches leave with their values, or go into rows
+    let mut taken = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    add(&mut taken, vec![1, 2, 2]);
+    taken.cut();
+    add(&mut taken, vec![5]);
+    let mut stored = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    add(&mut stored, vec![1, 2, 2]);
+    add(&mut stored, vec![5]);
+    stored.store_ordered().unwrap();
+    assert_eq!((stored.len(), stored.ordered_stretches()), (3, None));
+    assert_eq!(stored.gather(&[2, 1]).get_value(0, 0), Value::bigint(5));
+    let stretches = taken.take_ordered().unwrap();
+    assert_eq!(stretches.len(), 2);
+    assert_eq!(stretches[0].0, (0..2, (1, 2)));
+    assert_eq!(stretches[1].0, (2..3, (5, 5)));
+    assert_eq!(stretches[0].1[0].get_value(0, 1), Value::bigint(2));
+    assert!(taken.is_empty());
     // a value below the last one: the groups are looked up from there on
     add(&mut table, vec![7, 200]);
     assert_eq!(table.ordered_stretches(), None);

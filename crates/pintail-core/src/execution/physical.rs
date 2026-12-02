@@ -3976,7 +3976,6 @@ struct PartData {
 struct OrderedRun {
     range: (i128, i128),
     values: Vec<DataChunk>,
-    hashes: Vec<u64>,
     /// per aggregate, the states of the groups, in the order of the values
     states: Vec<Vec<AggregateState>>,
 }
@@ -4142,7 +4141,7 @@ impl PhysicalAggregate {
                 let groups = DataChunk::from_columns(vectors, chunk.len());
                 let hashes = GroupTable::hash(&groups)?;
                 let found = match &mut states[0].table {
-                    Some(table) => table.find(&groups, &hashes),
+                    Some(table) => table.find(&groups, &hashes)?,
                     None => vec![None; chunk.len()],
                 };
                 for (row, found) in found.iter().enumerate() {
@@ -4211,7 +4210,8 @@ impl PhysicalAggregate {
             // by the hash of each group in the table, which spilled rows went to their partition by
             let old = std::mem::replace(state, new_state());
             state.full = old.full;
-            let table = old.table.expect("checked above");
+            let mut table = old.table.expect("checked above");
+            table.store_ordered()?;
             let destinations = AGGREGATE_PARTITIONS + 1;
             let mut ids: Vec<Vec<usize>> = vec![Vec::new(); destinations];
             let destination_of: Vec<usize> = table
@@ -4457,27 +4457,23 @@ impl PhysicalAggregate {
             return Ok(());
         };
         let mut states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
-        match table.ordered_stretches() {
+        let groups = table.len();
+        match table.take_ordered() {
             Some(stretches) => {
                 // a run per stretch, from the last, whose states are the end of the lists
                 let first = state.runs.len();
-                for (ids, range) in stretches.into_iter().rev() {
-                    let ids: Vec<usize> = ids.collect();
+                for ((ids, range), values) in stretches.into_iter().rev() {
                     state.runs.push(OrderedRun {
                         range,
-                        values: ids
-                            .chunks(STANDARD_VECTOR_SIZE)
-                            .map(|batch| table.gather(batch))
-                            .collect(),
-                        hashes: table.hashes()[ids[0]..ids[0] + ids.len()].to_vec(),
-                        states: states.iter_mut().map(|states| states.split_off(ids[0])).collect(),
+                        values,
+                        states: states.iter_mut().map(|states| states.split_off(ids.start)).collect(),
                     });
                 }
                 state.runs[first..].reverse();
             }
             None => self.partition_table(table, states, &mut state.parts),
         }
-        state.part_groups += table.len();
+        state.part_groups += groups;
         state.group_count = 0;
         // the table again without groups, as large as it got, whose growth counts from there; what the groups
         // take stays counted
@@ -5238,7 +5234,7 @@ impl PhysicalAggregate {
                 runs.into_iter()
                     .map(|run| {
                         move || -> Result<Vec<Vec<PartData>>> {
-                            let table = GroupTable::from_ordered(types.clone(), &run.values, run.hashes, run.range)?;
+                            let table = GroupTable::from_values(types.clone(), &run.values)?;
                             let mut parts = Vec::new();
                             self.partition_table(&table, run.states, &mut parts);
                             Ok(parts)
@@ -5327,7 +5323,6 @@ impl PhysicalAggregate {
                 let first = std::mem::replace(slot, kind.initial_state());
                 *slot = combine_states(kind, state, first)?;
             }
-            run.hashes.pop();
             if let Some(chunk) = run.values.last_mut() {
                 let count = chunk.len() - 1;
                 chunk.set_len(count);
@@ -5426,13 +5421,18 @@ impl PhysicalAggregate {
             }
         }
         for run in std::mem::take(&mut local.runs) {
-            self.absorb_values(state, &run.values, &run.hashes, run.states, None)?;
+            let mut hashes = Vec::new();
+            for chunk in &run.values {
+                hashes.extend(GroupTable::hash(chunk)?);
+            }
+            self.absorb_values(state, &run.values, &hashes, run.states, None)?;
         }
         // a thread that found no group of a set with groups adds nothing (a set without them has its one group)
         if local.table.is_none() && local.group_count == 0 && !local.group_values.types().is_empty() {
             return Ok(());
         }
-        if let Some(table) = local.table.take() {
+        if let Some(mut table) = local.table.take() {
+            table.store_ordered()?;
             let ids: Vec<usize> = (0..table.len()).collect();
             return self.absorb(state, &table, &ids, local.states);
         }
