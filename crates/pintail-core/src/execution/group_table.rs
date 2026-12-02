@@ -228,6 +228,18 @@ impl GroupTable {
         self.hashes.reserve(groups.saturating_sub(self.hashes.len()));
     }
 
+    /// No groups, with the room it has for those to come: a table that fills and empties over and over (a
+    /// thread's, whose groups go to their partitions) keeps its entries and its rows' memory.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.rows.clear();
+        self.hashes.clear();
+        self.entries.fill(0);
+        if let Some(direct) = &mut self.direct {
+            direct.ids.fill(0);
+        }
+    }
+
     /// How many groups it has.
     pub fn len(&self) -> usize {
         self.rows.len()

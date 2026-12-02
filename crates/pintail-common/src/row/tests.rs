@@ -340,3 +340,63 @@ fn null_lists_round_trip() {
         assert!((0..3).all(|row| back[0].get_value(0, row).is_null()), "{ty}");
     }
 }
+
+/// A collection cleared and filled again holds only the new rows, in blocks zeroed as new ones are, and takes no
+/// more memory for as many rows as it had.
+#[test]
+fn cleared_rows_give_their_blocks_to_new_ones() {
+    let types = [LogicalType::BIGINT, LogicalType::VARCHAR];
+    // a state after the columns, which a new row has zeroed; it is wide, so that few rows
+    // fill a block and the test stays short under Miri
+    const STATE: usize = 4000;
+    let layout = TupleDataLayout::new(types.to_vec(), vec![STATE], RowValidity::CanHaveNull);
+    let mut rows = TupleDataCollection::new(layout.clone()).unwrap();
+    let fill = |rows: &mut TupleDataCollection, round: i64, count: i64| -> Vec<RowPtr> {
+        let mut pointers = Vec::new();
+        for start in (0..count).step_by(50) {
+            let mut chunk = DataChunk::with_capacity(&types, 50);
+            for v in start..(start + 50).min(count) {
+                let text = Value::varchar(format!("round {round} value {v} with padding"));
+                chunk.append_row(&[Value::bigint(round * 1_000_000 + v), text]).unwrap();
+            }
+            pointers.extend(rows.append(&chunk));
+        }
+        pointers
+    };
+    let first = fill(&mut rows, 1, 150);
+    for row in &first {
+        // SAFETY: a row of `rows`, whose layout has one state of STATE bytes
+        unsafe { std::ptr::write_bytes(row.aggregate_state(&layout, 0), 0xAB, STATE) };
+    }
+    let size = rows.size_in_bytes();
+    rows.clear();
+    assert!(rows.is_empty());
+    assert_eq!(rows.scan().count(), 0);
+    let second = fill(&mut rows, 2, 150);
+    assert_eq!(rows.len(), 150);
+    assert_eq!(rows.size_in_bytes(), size);
+    for row in &second {
+        // SAFETY: as above
+        let state = unsafe { std::slice::from_raw_parts(row.aggregate_state(&layout, 0), STATE) };
+        assert!(state.iter().all(|&byte| byte == 0));
+    }
+    let mut seen = 0i64;
+    for chunk in rows.scan() {
+        for r in 0..chunk.len() {
+            assert_eq!(chunk.get_value(0, r), Value::bigint(2_000_000 + seen));
+            assert_eq!(
+                chunk.get_value(1, r),
+                Value::varchar(format!("round 2 value {seen} with padding"))
+            );
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 150);
+    // fewer rows than before, then more: blocks kept are used first, then new ones
+    rows.clear();
+    fill(&mut rows, 3, 10);
+    assert_eq!(rows.len(), 10);
+    rows.clear();
+    fill(&mut rows, 4, 400);
+    assert_eq!(rows.scan().map(|chunk| chunk.len()).sum::<usize>(), 400);
+}

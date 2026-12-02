@@ -94,6 +94,13 @@ impl RowBlock {
         Self { ptr, words }
     }
 
+    /// Zeroes the block, as a new one is.
+    fn zero(&mut self) {
+        // SAFETY: `ptr` is the block's own allocation of `words` words, written through the pointer the row
+        // pointers were taken from; the rows it had are no longer used (`TupleDataCollection::clear`).
+        unsafe { std::ptr::write_bytes(self.ptr.as_ptr(), 0, self.words) };
+    }
+
     /// The address of byte `offset` of the block, which must lie within it.
     fn at(&self, offset: usize) -> *mut u8 {
         assert!(offset < self.words * 8, "an offset past the end of the block");
@@ -120,6 +127,8 @@ unsafe impl Sync for RowBlock {}
 pub struct TupleDataCollection {
     layout: TupleDataLayout,
     blocks: Vec<RowBlock>,
+    /// how many of `blocks` have rows: the others are kept from before a [`Self::clear`], for the rows to come
+    used_blocks: usize,
     rows_in_last: usize,
     rows_per_block: usize,
     count: usize,
@@ -132,8 +141,7 @@ impl std::fmt::Debug for TupleDataCollection {
         write!(
             f,
             "TupleDataCollection({} rows, {} blocks)",
-            self.count,
-            self.blocks.len()
+            self.count, self.used_blocks
         )
     }
 }
@@ -144,6 +152,7 @@ impl TupleDataCollection {
         Ok(Self {
             layout,
             blocks: Vec::new(),
+            used_blocks: 0,
             rows_in_last: 0,
             rows_per_block,
             count: 0,
@@ -171,27 +180,37 @@ impl TupleDataCollection {
         blocks + self.strings.allocated()
     }
 
-    /// Reserves space for one row and returns its address; the row's bytes are zeroed.
-    fn allocate_row(&mut self) -> RowPtr {
-        if self.blocks.is_empty() || self.rows_in_last == self.rows_per_block {
-            let words = (self.rows_per_block * self.layout.row_width()).div_ceil(8);
-            self.blocks.push(RowBlock::new(words.max(1)));
-            self.rows_in_last = 0;
+    /// Reserves space for `count` rows and returns their addresses, in order; the rows' bytes are zeroed.
+    fn allocate_rows(&mut self, count: usize) -> Vec<RowPtr> {
+        let width = self.layout.row_width();
+        let mut rows = Vec::with_capacity(count);
+        while rows.len() < count {
+            if self.used_blocks == 0 || self.rows_in_last == self.rows_per_block {
+                if self.used_blocks == self.blocks.len() {
+                    let words = (self.rows_per_block * width).div_ceil(8);
+                    self.blocks.push(RowBlock::new(words.max(1)));
+                }
+                self.used_blocks += 1;
+                self.rows_in_last = 0;
+            }
+            let block = &self.blocks[self.used_blocks - 1];
+            let taken = (count - rows.len()).min(self.rows_per_block - self.rows_in_last);
+            // each offset + row_width fits within the block, which was sized for rows_per_block rows
+            rows.extend(
+                (self.rows_in_last..self.rows_in_last + taken)
+                    .map(|row| RowPtr(NonNull::new(block.at(row * width)).expect("block pointers are non-null"))),
+            );
+            self.rows_in_last += taken;
         }
-        let block = self.blocks.last_mut().expect("just ensured");
-        let offset = self.rows_in_last * self.layout.row_width();
-        self.rows_in_last += 1;
-        self.count += 1;
-        // offset + row_width fits within the block, which was sized for rows_per_block rows
-        let ptr = block.at(offset);
-        RowPtr(NonNull::new(ptr).expect("block pointers are non-null"))
+        self.count += count;
+        rows
     }
 
     /// Appends the rows of `chunk` (whose columns must match the layout's types) and returns
     /// their addresses, in order (`TupleDataCollection::Append`). Aggregate states are zeroed.
     pub fn append(&mut self, chunk: &DataChunk) -> Vec<RowPtr> {
         assert_eq!(chunk.types(), self.layout.types(), "appended chunk has the wrong types");
-        let rows: Vec<RowPtr> = (0..chunk.len()).map(|_| self.allocate_row()).collect();
+        let rows = self.allocate_rows(chunk.len());
         let strings = self.strings.clone();
         for row in &rows {
             // SAFETY: freshly allocated rows of this layout.
@@ -218,8 +237,8 @@ impl TupleDataCollection {
     pub fn row_pointers(&self) -> Vec<RowPtr> {
         let mut out = Vec::with_capacity(self.count);
         let width = self.layout.row_width();
-        for (b, block) in self.blocks.iter().enumerate() {
-            let rows = if b + 1 == self.blocks.len() {
+        for (b, block) in self.blocks[..self.used_blocks].iter().enumerate() {
+            let rows = if b + 1 == self.used_blocks {
                 self.rows_in_last
             } else {
                 self.rows_per_block
@@ -261,9 +280,25 @@ impl TupleDataCollection {
         })
     }
 
+    /// Forgets every row and keeps the blocks for the rows to come, zeroed as new ones are: a collection filled
+    /// and emptied over and over asks for its memory once. Previously returned [`RowPtr`]s must not be used.
+    pub fn clear(&mut self) {
+        for block in &mut self.blocks[..self.used_blocks] {
+            block.zero();
+        }
+        self.used_blocks = 0;
+        self.rows_in_last = 0;
+        self.count = 0;
+        if self.strings.allocated() > 0 {
+            self.strings = Arc::default();
+        }
+        self.nested = NestedStores::default();
+    }
+
     /// Frees every row. Previously returned [`RowPtr`]s become dangling.
     pub fn reset(&mut self) {
         self.blocks.clear();
+        self.used_blocks = 0;
         self.rows_in_last = 0;
         self.count = 0;
         self.strings = Arc::default();

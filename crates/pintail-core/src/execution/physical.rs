@@ -4451,10 +4451,9 @@ impl PhysicalAggregate {
         }
         state.part_groups += table.len();
         state.group_count = 0;
-        // a new table as large as the old got, whose growth counts from there; what the groups take stays counted
-        let mut fresh = GroupTable::new(state.group_values.types().to_vec())?;
-        fresh.reserve(table.len());
-        *table = fresh;
+        // the table again without groups, as large as it got, whose growth counts from there; what the groups
+        // take stays counted
+        table.clear();
         state.table_bytes = table.size_in_bytes();
         Ok(())
     }
@@ -5063,9 +5062,17 @@ impl PhysicalAggregate {
         for (i, (aggregate, sourced)) in self.aggregates.iter().zip(states).enumerate() {
             let kind = aggregate.function.kind;
             let merged = &mut into.states[i];
-            merged.resize(into.group_count, kind.initial_state());
+            merged.reserve(into.group_count - merged.len());
             placed.fill(false);
             for (&target, source) in targets.iter().zip(sourced) {
+                // groups get their ids in the order they are found, so a new one is mostly the next state; one
+                // found after a later row (its entry had another group's salt) leaves a gap for those between
+                if target >= merged.len() {
+                    merged.resize(target, kind.initial_state());
+                    placed[target - before] = true;
+                    merged.push(source);
+                    continue;
+                }
                 let slot = &mut merged[target];
                 if target >= before && !std::mem::replace(&mut placed[target - before], true) {
                     // a group new here has no state yet
