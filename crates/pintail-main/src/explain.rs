@@ -844,7 +844,11 @@ pub(super) fn logical_tree(op: &LogicalOperator, estimate: Option<&PlanEstimate>
         .collect();
     // `LogicalRecursiveCTE`: the recursive part is its second child, which pintail keeps apart
     if let K::RecursiveCte { recursive, .. } = &op.kind {
-        children.push(logical_tree(recursive, estimate.and_then(|e| e.children.get(1)), resolved));
+        children.push(logical_tree(
+            recursive,
+            estimate.and_then(|e| e.children.get(1)),
+            resolved,
+        ));
     }
     ExplainNode {
         name: logical_name(op).to_string(),
