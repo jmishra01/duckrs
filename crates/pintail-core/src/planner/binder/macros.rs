@@ -544,6 +544,9 @@ impl Binder<'_> {
                  maximum expression depth.",
             ));
         }
+        // "expanding nested macros can take a long time, allow the query to be interrupted": each use of a
+        // parameter binds its argument again, so `d(d(...))` of `d(x) AS x + x` doubles with every level
+        pintail_common::interrupt::check()?;
         let (function, arguments) = self.bind_macro_function(entry, call)?;
         let MacroBody::Scalar(body) = &function.body else {
             unreachable!("a scalar macro has a scalar body");
@@ -582,6 +585,8 @@ impl Binder<'_> {
                 entry.name
             )));
         }
+        // as `bind_macro`: a table macro's query can call table macros in turn
+        pintail_common::interrupt::check()?;
         let (function, arguments) = self.bind_macro_function(&entry, call)?;
         let MacroBody::Table(body) = &function.body else {
             unreachable!("a table macro has a query");
