@@ -3758,6 +3758,9 @@ pub struct PhysicalAggregate {
     /// `PhysicalPerfectHashAggregate`, which C++ plans for groups of small integer ranges: their ranges, by which
     /// the tables of groups find most rows' groups at once ([`GroupTable::enable_direct`])
     pub perfect_hash: Option<Vec<PerfectHashGroup>>,
+    /// `PhysicalPartitionedAggregate`, which C++ plans when every file of the scan below holds one value of the groups
+    /// (hive partitions): each chunk the scan gives is of one group
+    pub partitioned: bool,
 }
 
 /// From how many groups the states of threads are put together by partition, on threads.
@@ -4006,6 +4009,7 @@ impl PhysicalAggregate {
             children,
             spill: None,
             perfect_hash: None,
+            partitioned: false,
             grouping_sets: sets,
             state: Mutex::new(state),
             locals: Mutex::default(),
@@ -4707,6 +4711,8 @@ impl PhysicalOperator for PhysicalAggregate {
     fn name(&self) -> &'static str {
         if self.groups.is_empty() && self.grouping_sets.len() == 1 {
             "UNGROUPED_AGGREGATE"
+        } else if self.partitioned {
+            "PARTITIONED_AGGREGATE"
         } else if self.perfect_hash.is_some() {
             "PERFECT_HASH_GROUP_BY"
         } else {
