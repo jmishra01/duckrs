@@ -13,7 +13,7 @@ use pintail_common::executor;
 use pintail_common::string_cast::{format_double, format_float};
 use pintail_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintail_common::value::Value;
-use pintail_common::vector::Vector;
+use pintail_common::vector::{Vector, VectorType};
 use pintail_common::{Error, ErrorKind, Result};
 
 /// A number on its way between two numeric types.
@@ -31,6 +31,12 @@ trait CastNumber: NativeType {
     fn from_number(n: Number) -> Option<Self>;
     /// `ConvertToString::Operation`, for error messages.
     fn render(self) -> String;
+    /// For an integer type and a flat `result` of one: every value of `source` into the rows of `result` from the
+    /// first on, cut to the type of `result`, and whether each fits that type. `None`, with nothing written, for
+    /// other types. A loop without a branch on the values, which a value that doesn't fit only marks.
+    fn cast_integers(_source: &[Self], _result: &mut Vector) -> Option<bool> {
+        None
+    }
 }
 
 /// `TryCastWithOverflowCheckFloat`: floats round half to even (`nearbyint`), and the rounded
@@ -70,6 +76,36 @@ macro_rules! integer_cast_number {
             }
             fn render(self) -> String {
                 self.to_string()
+            }
+            fn cast_integers(source: &[Self], result: &mut Vector) -> Option<bool> {
+                macro_rules! cut {
+                    ($r:ty) => {{
+                        let out = &mut result.data_mut::<$r>()[..source.len()];
+                        let mut fit = true;
+                        for (cut, &value) in out.iter_mut().zip(source) {
+                            *cut = value as $r;
+                            // the same value back, with the sign it had: a value past the type comes back
+                            // another, or (between types as wide) with the other sign
+                            #[allow(unused_comparisons)]
+                            let same = (*cut as $t == value) & ((*cut < 0) == (value < 0));
+                            fit &= same;
+                        }
+                        Some(fit)
+                    }};
+                }
+                match result.physical_type() {
+                    PhysicalType::Int8 => cut!(i8),
+                    PhysicalType::Int16 => cut!(i16),
+                    PhysicalType::Int32 => cut!(i32),
+                    PhysicalType::Int64 => cut!(i64),
+                    PhysicalType::Int128 => cut!(i128),
+                    PhysicalType::UInt8 => cut!(u8),
+                    PhysicalType::UInt16 => cut!(u16),
+                    PhysicalType::UInt32 => cut!(u32),
+                    PhysicalType::UInt64 => cut!(u64),
+                    PhysicalType::UInt128 => cut!(u128),
+                    _ => None,
+                }
             }
         }
     )*};
@@ -184,6 +220,15 @@ fn numeric_to_numeric<S: CastNumber, T: CastNumber>(
     count: usize,
     mode: CastMode,
 ) -> Result<()> {
+    // integers side by side that all fit are only cut to their type; a value that doesn't fit, which may be what
+    // the row of a NULL holds, leaves the cast to the loop that tells which
+    if source.vector_type() == VectorType::Flat {
+        result.prepare_flat(count);
+        if S::cast_integers(&source.data::<S>()[..count], result) == Some(true) {
+            *result.validity_mut() = source.validity().clone();
+            return Ok(());
+        }
+    }
     executor::unary_fallible::<S, T>(source, result, count, |v| match T::from_number(v.to_number()) {
         Some(r) => Ok(Some(r)),
         None if mode == CastMode::Try => Ok(None),
@@ -1435,6 +1480,78 @@ pub fn cast_value(value: &Value, target: &LogicalType) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Integers side by side cast to another integer type as each value does on its own: those that all fit, one
+    /// that doesn't (an error, or a NULL for TRY_CAST), and NULLs among them.
+    #[test]
+    fn integers_side_by_side_cast_like_each_value() {
+        let types = [
+            LogicalType::TINYINT,
+            LogicalType::SMALLINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::UTINYINT,
+            LogicalType::USMALLINT,
+            LogicalType::UINTEGER,
+            LogicalType::UBIGINT,
+        ];
+        let edges: [i128; 16] = [
+            0,
+            1,
+            -1,
+            100,
+            -100,
+            127,
+            128,
+            -128,
+            -129,
+            255,
+            256,
+            65_535,
+            i32::MAX as i128,
+            i32::MAX as i128 + 1,
+            i64::MAX as i128,
+            u64::MAX as i128,
+        ];
+        let one = |value: &Value, target: &LogicalType| {
+            let mut result = Vector::new(target.clone(), 1);
+            cast_vector(&Vector::constant(value), &mut result, 1, CastMode::Try).unwrap();
+            result.get_value(0)
+        };
+        for from in &types {
+            // the values the source type holds, and a NULL among them
+            let values: Vec<Value> = edges
+                .iter()
+                .filter_map(|&edge| cast_value(&Value::hugeint(edge), from).ok())
+                .collect();
+            let count = values.len() + 1;
+            let mut source = Vector::new(from.clone(), count);
+            source.prepare_flat(count);
+            for (row, value) in values.iter().enumerate() {
+                source.set_value(row + 1, value).unwrap();
+            }
+            source.set_null(0, true);
+            for to in &types {
+                let expected: Vec<Value> = std::iter::once(Value::null(to.clone()))
+                    .chain(values.iter().map(|value| one(value, to)))
+                    .collect();
+                let mut tried = Vector::new(to.clone(), count);
+                cast_vector(&source, &mut tried, count, CastMode::Try).unwrap();
+                let found: Vec<Value> = (0..count).map(|row| tried.get_value(row)).collect();
+                assert_eq!(found, expected, "{from:?} to {to:?}");
+                // a strict cast gives the same values, or fails where one doesn't fit
+                let mut strict = Vector::new(to.clone(), count);
+                let cast = cast_vector(&source, &mut strict, count, CastMode::Strict);
+                let fits = expected[1..].iter().all(|value| !value.is_null());
+                assert_eq!(cast.is_ok(), fits, "{from:?} to {to:?}");
+                if fits {
+                    let found: Vec<Value> = (0..count).map(|row| strict.get_value(row)).collect();
+                    assert_eq!(found, expected, "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn strings_to_integers_like_duckdb() {

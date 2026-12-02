@@ -3707,6 +3707,45 @@ impl Binder<'_> {
             .iter()
             .map(|a| self.bind_expression(&a.expr))
             .collect::<Result<Vec<_>>>()?;
+        // `BindDecimalArgument`: a named argument selects the DECIMAL overload of avg and sum, the one whose parameter
+        // has a name, which takes only what a DECIMAL can hold
+        let lower = function.name.name.to_lowercase();
+        if matches!(lower.as_str(), "avg" | "sum")
+            && function.args.iter().any(|a| !a.name.is_empty())
+            && let Some(child) = children.first()
+            && !has_decimal_properties(&expression_return_type(child))
+        {
+            return Err(binder_error(format!(
+                "{lower}: cannot compute the DECIMAL aggregate of type {}",
+                child.return_type
+            )));
+        }
+        // the quantile aggregates name only their quantile (`quantile_cont(x, /, quantile)`): another name matches no
+        // overload
+        if matches!(
+            lower.as_str(),
+            "quantile" | "quantile_cont" | "quantile_disc" | "percentile_cont" | "percentile_disc"
+        ) && let Some(argument) = function
+            .args
+            .iter()
+            .find(|a| !a.name.is_empty() && !a.name.eq_ignore_ascii_case("quantile"))
+        {
+            let arguments: Vec<String> = function
+                .args
+                .iter()
+                .zip(&children)
+                .map(|(a, c)| match a.name.is_empty() {
+                    true => c.return_type.to_string(),
+                    false => format!("\"{}\" := {}", a.name, c.return_type),
+                })
+                .collect();
+            return Err(binder_error(format!(
+                "No function matches the given name and argument types '{lower}({})'. You might need to add explicit \
+                 type casts.\n\tHas no parameter named \"{}\"",
+                arguments.join(", "),
+                argument.name
+            )));
+        }
         // a built-in aggregate, or one the client registered (`duckdb_register_aggregate_function`)
         let user_set = match BuiltinFunctions::get().aggregate(&function.name.name) {
             Some(_) => None,
@@ -3981,6 +4020,7 @@ impl Binder<'_> {
                     ),
                     export: Some(ty.clone()),
                     user: None,
+                    proven_no_overflow: false,
                 };
                 aggregate.function = Arc::new(sorted);
                 aggregate.children = vec![pack];
@@ -4522,6 +4562,28 @@ fn locate_argument_casts(expr: &Expr, bound: &mut BoundExpr) {
             *location = argument.location;
         }
     }
+}
+
+/// `LogicalType::GetDecimalProperties`: whether a DECIMAL can hold every value of `ty`.
+fn has_decimal_properties(ty: &LogicalType) -> bool {
+    use LogicalTypeId as T;
+    matches!(
+        ty.id(),
+        T::SqlNull
+            | T::Boolean
+            | T::TinyInt
+            | T::SmallInt
+            | T::Integer
+            | T::BigInt
+            | T::UTinyInt
+            | T::USmallInt
+            | T::UInteger
+            | T::UBigInt
+            | T::HugeInt
+            | T::UHugeInt
+            | T::Decimal
+            | T::IntegerLiteral
+    )
 }
 
 #[cfg(test)]

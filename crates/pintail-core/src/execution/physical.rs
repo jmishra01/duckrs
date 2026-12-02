@@ -19,9 +19,10 @@ use crate::catalog::{
 };
 use crate::execution::external_sort::SortSpill;
 use crate::execution::group_table::GroupTable;
+use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
 use crate::execution::temporary::{self, PartitionedSpill, SpillFile};
-use crate::function::aggregates::{AggregateState, combine_states, value_keys};
+use crate::function::aggregates::{AggregateState, ClusteredRows, combine_states, value_keys};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -41,7 +42,7 @@ use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintail_parser::ast::{JoinType, SampleMethod, SampleOptions, sql_identifier};
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -860,10 +861,12 @@ impl PhysicalTableScan {
             _ => vec![(filter, referenced_positions(filter))],
         };
         // of those of as many columns, a join filter that has its keys goes first: it hashes an integer
-        // and often drops most rows. Then come those of numbers, then those that read strings
+        // and often drops most rows. Then come those of numbers, then those that read strings. A join
+        // filter that drops too few rows for now goes last, so that its column is only read for the rows
+        // the others keep
         let cost = |conjunct: &BoundExpr, positions: &[usize]| match &conjunct.kind {
             BoundExprKind::JoinFilter { filter, .. } => {
-                if filter.is_active() {
+                if filter.is_active() && !filter.is_paused() {
                     0
                 } else {
                     3
@@ -3976,7 +3979,6 @@ struct PartData {
 struct OrderedRun {
     range: (i128, i128),
     values: Vec<DataChunk>,
-    hashes: Vec<u64>,
     /// per aggregate, the states of the groups, in the order of the values
     states: Vec<Vec<AggregateState>>,
 }
@@ -4142,7 +4144,7 @@ impl PhysicalAggregate {
                 let groups = DataChunk::from_columns(vectors, chunk.len());
                 let hashes = GroupTable::hash(&groups)?;
                 let found = match &mut states[0].table {
-                    Some(table) => table.find(&groups, &hashes),
+                    Some(table) => table.find(&groups, &hashes)?,
                     None => vec![None; chunk.len()],
                 };
                 for (row, found) in found.iter().enumerate() {
@@ -4211,7 +4213,8 @@ impl PhysicalAggregate {
             // by the hash of each group in the table, which spilled rows went to their partition by
             let old = std::mem::replace(state, new_state());
             state.full = old.full;
-            let table = old.table.expect("checked above");
+            let mut table = old.table.expect("checked above");
+            table.store_ordered()?;
             let destinations = AGGREGATE_PARTITIONS + 1;
             let mut ids: Vec<Vec<usize>> = vec![Vec::new(); destinations];
             let destination_of: Vec<usize> = table
@@ -4457,27 +4460,23 @@ impl PhysicalAggregate {
             return Ok(());
         };
         let mut states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
-        match table.ordered_stretches() {
+        let groups = table.len();
+        match table.take_ordered() {
             Some(stretches) => {
                 // a run per stretch, from the last, whose states are the end of the lists
                 let first = state.runs.len();
-                for (ids, range) in stretches.into_iter().rev() {
-                    let ids: Vec<usize> = ids.collect();
+                for ((ids, range), values) in stretches.into_iter().rev() {
                     state.runs.push(OrderedRun {
                         range,
-                        values: ids
-                            .chunks(STANDARD_VECTOR_SIZE)
-                            .map(|batch| table.gather(batch))
-                            .collect(),
-                        hashes: table.hashes()[ids[0]..ids[0] + ids.len()].to_vec(),
-                        states: states.iter_mut().map(|states| states.split_off(ids[0])).collect(),
+                        values,
+                        states: states.iter_mut().map(|states| states.split_off(ids.start)).collect(),
                     });
                 }
                 state.runs[first..].reverse();
             }
             None => self.partition_table(table, states, &mut state.parts),
         }
-        state.part_groups += table.len();
+        state.part_groups += groups;
         state.group_count = 0;
         // the table again without groups, as large as it got, whose growth counts from there; what the groups
         // take stays counted
@@ -5238,7 +5237,7 @@ impl PhysicalAggregate {
                 runs.into_iter()
                     .map(|run| {
                         move || -> Result<Vec<Vec<PartData>>> {
-                            let table = GroupTable::from_ordered(types.clone(), &run.values, run.hashes, run.range)?;
+                            let table = GroupTable::from_values(types.clone(), &run.values)?;
                             let mut parts = Vec::new();
                             self.partition_table(&table, run.states, &mut parts);
                             Ok(parts)
@@ -5327,7 +5326,6 @@ impl PhysicalAggregate {
                 let first = std::mem::replace(slot, kind.initial_state());
                 *slot = combine_states(kind, state, first)?;
             }
-            run.hashes.pop();
             if let Some(chunk) = run.values.last_mut() {
                 let count = chunk.len() - 1;
                 chunk.set_len(count);
@@ -5426,13 +5424,18 @@ impl PhysicalAggregate {
             }
         }
         for run in std::mem::take(&mut local.runs) {
-            self.absorb_values(state, &run.values, &run.hashes, run.states, None)?;
+            let mut hashes = Vec::new();
+            for chunk in &run.values {
+                hashes.extend(GroupTable::hash(chunk)?);
+            }
+            self.absorb_values(state, &run.values, &hashes, run.states, None)?;
         }
         // a thread that found no group of a set with groups adds nothing (a set without them has its one group)
         if local.table.is_none() && local.group_count == 0 && !local.group_values.types().is_empty() {
             return Ok(());
         }
-        if let Some(table) = local.table.take() {
+        if let Some(mut table) = local.table.take() {
+            table.store_ordered()?;
             let ids: Vec<usize> = (0..table.len()).collect();
             return self.absorb(state, &table, &ids, local.states);
         }
@@ -5519,6 +5522,8 @@ impl PhysicalAggregate {
             let ids = self.find_groups(set, vectors, chunk.len(), state)?;
             // the rows of the aggregates without a filter are the same: made once, if one needs them
             let mut all_rows: Option<Vec<(usize, usize)>> = None;
+            // the rows in the order of their groups, made once for the aggregates that add a group's values together
+            let mut clustered: Option<Option<ClusteredRows>> = None;
             let ungrouped = set.groups.is_empty();
             for (i, (aggregate, input)) in self.aggregates.iter().zip(inputs).enumerate() {
                 if input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none() {
@@ -5527,6 +5532,21 @@ impl PhysicalAggregate {
                         && aggregate
                             .function
                             .update_all(input.input.as_ref(), chunk.len(), &mut state.states[i][0])?
+                    {
+                        continue;
+                    }
+                    let groups = state.states[i].len();
+                    let clustered = clustered
+                        .get_or_insert_with(|| ClusteredRows::new(&ids, groups))
+                        .as_ref()
+                        .filter(|_| !ungrouped);
+                    if let Some(clustered) = clustered
+                        && aggregate.function.update_clustered(
+                            input.input.as_ref(),
+                            chunk.len(),
+                            clustered,
+                            &mut state.states[i],
+                        )?
                     {
                         continue;
                     }
@@ -6406,10 +6426,47 @@ pub struct PhysicalResultCollector {
     batches: Mutex<Vec<(usize, ColumnDataCollection)>>,
     /// how many rows threads gathered
     parallel_rows: AtomicUsize,
+    /// where the rows go instead of `result`, for a streaming result (`PhysicalBufferedCollector`)
+    stream: Option<StreamTarget>,
 }
 
 /// The rows of each morsel a thread gathered, in the order it gathered them.
 type LocalBatches = Vec<(usize, ColumnDataCollection)>;
+
+/// The reader of a streaming result, and the morsels threads finished ahead of those before them, which wait until
+/// those are sent so that the reader gets the rows in the order one thread would have given them
+/// (`BatchedBufferedData`).
+#[derive(Debug)]
+struct StreamTarget {
+    sender: ResultSender,
+    order: Mutex<StreamOrder>,
+}
+
+#[derive(Debug, Default)]
+struct StreamOrder {
+    /// the morsel whose rows go next
+    next: usize,
+    /// the rows of morsels finished before `next` was
+    ready: BTreeMap<usize, Vec<DataChunk>>,
+}
+
+impl StreamTarget {
+    fn send(&self, chunk: DataChunk) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.sender.send(StreamItem::Chunk(chunk))
+    }
+
+    /// Sends the rows of the morsels that are next in order, as long as they are finished.
+    fn send_ready(&self, order: &mut StreamOrder) -> Result<()> {
+        while let Some(chunks) = order.ready.remove(&order.next) {
+            order.next += 1;
+            chunks.into_iter().try_for_each(|chunk| self.send(chunk))?;
+        }
+        Ok(())
+    }
+}
 
 impl PhysicalResultCollector {
     pub fn new(child: Box<dyn PhysicalOperator>) -> Self {
@@ -6420,7 +6477,25 @@ impl PhysicalResultCollector {
             children: vec![child],
             batches: Mutex::default(),
             parallel_rows: AtomicUsize::new(0),
+            stream: None,
         }
+    }
+
+    /// A collector that sends the rows to `sender` as the query gives them, instead of keeping them in `result`
+    /// (`PhysicalBufferedCollector`).
+    pub fn streaming(child: Box<dyn PhysicalOperator>, sender: ResultSender) -> Self {
+        Self {
+            stream: Some(StreamTarget {
+                sender,
+                order: Mutex::default(),
+            }),
+            ..Self::new(child)
+        }
+    }
+
+    /// Whether the rows went to a stream rather than into `result`.
+    pub fn is_streaming(&self) -> bool {
+        self.stream.is_some()
     }
 }
 
@@ -6438,6 +6513,9 @@ impl PhysicalOperator for PhysicalResultCollector {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            return stream.send(flat_copy(chunk));
+        }
         let mut result = self.result.lock();
         result.append(chunk);
         check_buffered(&result)
@@ -6446,9 +6524,20 @@ impl PhysicalOperator for PhysicalResultCollector {
         true
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        if self.stream.is_some() {
+            return Box::new(Vec::<DataChunk>::new());
+        }
         Box::new(LocalBatches::new())
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if self.stream.is_some() {
+            // the rows of the morsel this thread is on, until it finishes it
+            let local: &mut Vec<DataChunk> = local.downcast_mut().expect("streaming collector local state");
+            if !chunk.is_empty() {
+                local.push(flat_copy(chunk));
+            }
+            return Ok(());
+        }
         let local: &mut LocalBatches = local.downcast_mut().expect("collector local state");
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.types.clone())));
@@ -6457,12 +6546,34 @@ impl PhysicalOperator for PhysicalResultCollector {
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(&self.types, rows)
     }
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
+        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("streaming collector local state");
+        let chunks = std::mem::take(local);
+        let mut order = stream.order.lock();
+        order.ready.insert(batch, chunks);
+        stream.send_ready(&mut order)
+    }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        if self.stream.is_some() {
+            // `batch_done_local` sent or queued every morsel the thread finished
+            return Ok(());
+        }
         let local = *local.downcast::<LocalBatches>().expect("collector local state");
         self.batches.lock().extend(local);
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            // every morsel is finished, so those still queued go in their order
+            let mut order = stream.order.lock();
+            for (_, chunks) in std::mem::take(&mut order.ready) {
+                chunks.into_iter().try_for_each(|chunk| stream.send(chunk))?;
+            }
+            return Ok(());
+        }
         let mut batches = std::mem::take(&mut *self.batches.lock());
         batches.sort_by_key(|(batch, _)| *batch);
         let mut result = self.result.lock();
@@ -6471,6 +6582,13 @@ impl PhysicalOperator for PhysicalResultCollector {
         }
         Ok(())
     }
+}
+
+/// A chunk of its own for the reader of a stream, its vectors flat as a gathered result's are.
+fn flat_copy(chunk: &DataChunk) -> DataChunk {
+    let mut copy = chunk.clone();
+    copy.flatten();
+    copy
 }
 
 /// `Dynamic Filters` of a scan: the join filters among the conjuncts of its filter, once their joins gave them.

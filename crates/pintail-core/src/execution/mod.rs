@@ -31,6 +31,7 @@ pub mod parquet_variant;
 pub mod parquet_writer;
 pub mod physical;
 pub mod profiler;
+pub mod result_stream;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;
@@ -951,7 +952,7 @@ impl Pipeline<'_> {
         let error = Mutex::new(None);
         let memory = temporary::current();
         let query_profiler = profiler::current();
-        let deadline = interrupt::current();
+        let interrupt = interrupt::state();
         let worker = || -> Result<()> {
             let mut local = self.sink.local_sink_state_input(self.input);
             let mut states: Vec<OperatorState> = self.operators.iter().map(|op| op.operator_state()).collect();
@@ -979,7 +980,9 @@ impl Pipeline<'_> {
             self.sink.combine_local_input(self.input, local)
         };
         workers::scoped(threads.min(morsels), |_| {
-            let run = || interrupt::with_deadline(deadline, || temporary::with_memory(Arc::clone(&memory), worker));
+            let run = || {
+                interrupt::with_state(interrupt.clone(), || temporary::with_memory(Arc::clone(&memory), worker))
+            };
             if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
                 failed.store(true, Ordering::Relaxed);
                 error.lock().get_or_insert(failure);

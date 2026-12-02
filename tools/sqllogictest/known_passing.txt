@@ -638,6 +638,7 @@ test/optimizer/projection_pullup.test
 test/optimizer/projection_pullup_nested.test
 test/optimizer/projection_pullup_nested_plan.test
 test/optimizer/projection_pullup_projection_map.test
+test/optimizer/pullup_filters.test
 test/optimizer/pullup_join_expression.test
 test/optimizer/pullup_join_expression_errors.test
 test/optimizer/pullup_join_expression_semantics.test
@@ -955,6 +956,7 @@ test/sql/aggregate/aggregates/test_count_all_types.test
 test/sql/aggregate/aggregates/test_count_qualified_star.test
 test/sql/aggregate/aggregates/test_count_star.test
 test/sql/aggregate/aggregates/test_covar.test
+test/sql/aggregate/aggregates/test_decimal_aggregate_named_argument.test
 test/sql/aggregate/aggregates/test_empty_aggregate.test
 test/sql/aggregate/aggregates/test_entropy.test
 test/sql/aggregate/aggregates/test_filter_clause_sharing.test

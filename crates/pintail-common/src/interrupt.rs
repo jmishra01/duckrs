@@ -1,37 +1,181 @@
-// Ported from duckdb/src/main/client_context.cpp (`ClientContext::InterruptCheck`) @ rust-port-baseline
+// Ported from duckdb/src/main/client_context.cpp (`ClientContext::Interrupt`, `IsInterrupted`, `InterruptCheck`)
+// @ rust-port-baseline
 //
-//! The deadline of the query running on this thread (`max_execution_time`), which the pipelines check as they
-//! push their chunks and the binder as it expands macros, as C++ checks it at its `InterruptCheck` call sites.
-//! It is here, below the planner and the executor, so that both can ask without one using the other.
+//! What stops the query running on this thread: its connection's interrupt flag (`Connection::Interrupt`) and its
+//! deadline (`max_execution_time`). The pipelines check them as they push their chunks and the binder as it expands
+//! macros, as C++ checks them at its `InterruptCheck` call sites. It is here, below the planner and the executor, so
+//! that both can ask without one using the other.
 
 use crate::{Error, ErrorKind, Result};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+/// `InterruptException::INTERRUPT_MESSAGE`
+pub const INTERRUPT_MESSAGE: &str = "Interrupted!";
+
+/// The interrupt flag of a connection (`ClientContext::interrupt_state`). A clone shares the flag, so another thread
+/// can interrupt the query the connection runs.
+#[derive(Clone, Debug, Default)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl InterruptHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `ClientContext::Interrupt`: the running query, or the next one if none runs, stops at its next check.
+    /// It only sets a flag, so it can be called from any thread.
+    pub fn interrupt(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// `ClientContext::IsInterrupted`
+    pub fn is_interrupted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// `ClientContext::ClearInterrupt`
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What can stop the query running on this thread, to hand to the threads that work for it.
+#[derive(Clone, Debug, Default)]
+pub struct InterruptState {
+    pub deadline: Option<Instant>,
+    pub handle: Option<InterruptHandle>,
+}
+
+impl InterruptState {
+    /// Whether a query (or a statement it runs) is running on this thread under a deadline or an interrupt flag.
+    pub fn is_active(&self) -> bool {
+        self.deadline.is_some() || self.handle.is_some()
+    }
+}
+
 thread_local! {
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static STATE: RefCell<InterruptState> = RefCell::new(InterruptState::default());
 }
 
 /// The deadline of the query running on this thread, if it has one.
 pub fn current() -> Option<Instant> {
-    DEADLINE.with(Cell::get)
+    STATE.with(|state| state.borrow().deadline)
 }
 
-/// Runs `body` with `deadline` the deadline of what runs on this thread.
+/// The deadline and the interrupt flag of the query running on this thread.
+pub fn state() -> InterruptState {
+    STATE.with(|state| state.borrow().clone())
+}
+
+/// Runs `body` with `state` what stops what runs on this thread.
+pub fn with_state<T>(state: InterruptState, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<InterruptState>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                STATE.with(|state| *state.borrow_mut() = previous);
+            }
+        }
+    }
+    let previous = STATE.with(|current| current.replace(state));
+    let _restore = Restore(Some(previous));
+    body()
+}
+
+/// Runs `body` with `deadline` the deadline of what runs on this thread, keeping its interrupt flag.
 pub fn with_deadline<T>(deadline: Option<Instant>, body: impl FnOnce() -> T) -> T {
-    let previous = DEADLINE.with(|current| current.replace(deadline));
-    let result = body();
-    DEADLINE.with(|current| current.set(previous));
-    result
+    let handle = STATE.with(|state| state.borrow().handle.clone());
+    with_state(InterruptState { deadline, handle }, body)
 }
 
-/// `ClientContext::InterruptCheck`: an error once the deadline has passed.
+/// `ClientContext::InterruptCheck`: an error once the query was interrupted or its deadline has passed.
 pub fn check() -> Result<()> {
-    match current() {
-        Some(deadline) if Instant::now() >= deadline => Err(Error::new(
-            ErrorKind::Interrupt,
-            "Query exceeded maximum execution time",
-        )),
-        _ => Ok(()),
+    STATE.with(|state| {
+        let state = state.borrow();
+        if state.handle.as_ref().is_some_and(InterruptHandle::is_interrupted) {
+            return Err(Error::new(ErrorKind::Interrupt, INTERRUPT_MESSAGE));
+        }
+        match state.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(Error::new(
+                ErrorKind::Interrupt,
+                "Query exceeded maximum execution time",
+            )),
+            _ => Ok(()),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn with_handle<T>(handle: &InterruptHandle, body: impl FnOnce() -> T) -> T {
+        with_state(
+            InterruptState {
+                deadline: None,
+                handle: Some(handle.clone()),
+            },
+            body,
+        )
+    }
+
+    #[test]
+    fn check_passes_without_state() {
+        assert!(check().is_ok());
+        assert!(!state().is_active());
+    }
+
+    #[test]
+    fn interrupt_stops_check_until_cleared() {
+        let handle = InterruptHandle::new();
+        with_handle(&handle, || {
+            assert!(check().is_ok());
+            handle.clone().interrupt();
+            let error = check().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Interrupt);
+            assert!(error.to_string().contains(INTERRUPT_MESSAGE));
+            handle.clear();
+            assert!(check().is_ok());
+        });
+    }
+
+    #[test]
+    fn state_is_restored_after_body() {
+        let handle = InterruptHandle::new();
+        handle.interrupt();
+        with_handle(&handle, || assert!(check().is_err()));
+        assert!(check().is_ok());
+        assert!(!state().is_active());
+    }
+
+    #[test]
+    fn with_deadline_keeps_the_flag() {
+        let handle = InterruptHandle::new();
+        with_handle(&handle, || {
+            with_deadline(Some(Instant::now() + Duration::from_secs(60)), || {
+                assert!(state().handle.is_some());
+                handle.interrupt();
+                assert!(check().unwrap_err().to_string().contains(INTERRUPT_MESSAGE));
+            });
+        });
+    }
+
+    #[test]
+    fn passed_deadline_stops_check() {
+        with_deadline(Some(Instant::now() - Duration::from_millis(1)), || {
+            assert!(check().unwrap_err().to_string().contains("maximum execution time"));
+        });
+    }
+
+    #[test]
+    fn another_thread_interrupts() {
+        let handle = InterruptHandle::new();
+        let remote = handle.clone();
+        std::thread::spawn(move || remote.interrupt()).join().unwrap();
+        with_handle(&handle, || assert!(check().is_err()));
     }
 }
