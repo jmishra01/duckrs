@@ -483,20 +483,22 @@ fn flatten_in(expr: &BoundExpr, left: &mut LogicalOperator, next_table_index: &m
     }
     let table_index = take_index(next_table_index);
     let right = BoundExpr::column_ref(right_bindings[0], raw.types()[0].clone(), "");
-    // `MarkJoinRowComparison`: a row compares column by column, each pair of rows in turn
-    let (conditions, predicate) = match row_comparison(ComparisonOp::Equal, child, &right).filter(|_| *row) {
-        Some(predicate) => (Vec::new(), Some(predicate)),
-        None => (
-            vec![JoinCondition {
-                bound: None,
-                left: (**child).clone(),
-                right,
-                comparison: ComparisonOp::Equal,
-                filter: None,
-            }],
-            None,
-        ),
-    };
+    // a row compares column by column: a condition each, which the join refines where a NULL leaves a row
+    // unknown (`MarkJoinRowComparison`, `InitializeUncorrelatedMarkJoin`)
+    let pairs = split_row(child, &right)
+        .filter(|_| *row)
+        .unwrap_or_else(|| vec![((**child).clone(), right)]);
+    let conditions = pairs
+        .into_iter()
+        .map(|(left, right)| JoinCondition {
+            bound: None,
+            left,
+            right,
+            comparison: ComparisonOp::Equal,
+            filter: None,
+        })
+        .collect();
+    let predicate = None;
     let outer = std::mem::replace(left, LogicalOperator::new(K::CrossProduct, Vec::new()));
     *left = LogicalOperator::new(
         K::MarkJoin {
