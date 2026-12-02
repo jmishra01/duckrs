@@ -299,16 +299,37 @@ fn check_gzip_extra_field(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `GZipFileSystem::BUFFER_SIZE`, the input buffer of a GZIP file.
+const GZIP_IN_BUFFER_SIZE: usize = 1 << 15;
+
+/// `ZSTD_DStreamInSize`: a block and its header, the input buffer of a ZSTD file.
+const ZSTD_IN_BUFFER_SIZE: usize = (1 << 17) + 3;
+
 pub fn read_file(path: &str, compression: Compression) -> Result<Vec<u8>> {
     check_compression(path, compression)?;
     let expanded = expand_path(path);
     let data = std::fs::read(&expanded).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?;
-    // the file is read at once: one READ of all of it
+    let compression = compression.for_path(path);
     crate::logging::log_file_system(path, "OPEN", None);
-    crate::logging::log_file_system(path, "READ", Some((data.len() as i64, 0)));
+    // `CompressedFile::ReadData`: a compressed file is read in the input buffers of its codec (`InBufferSize`),
+    // a file of no compression at once
+    let chunk = match compression {
+        Compression::Gzip => GZIP_IN_BUFFER_SIZE,
+        Compression::Zstd => ZSTD_IN_BUFFER_SIZE,
+        _ => data.len().max(1),
+    };
+    let mut offset = 0;
+    while offset < data.len() || offset == 0 {
+        let size = chunk.min(data.len() - offset);
+        crate::logging::log_file_system(path, "READ", Some((size as i64, offset as u64)));
+        offset += size;
+        if size == 0 {
+            break;
+        }
+    }
     crate::execution::profiler::track_read(data.len());
     crate::logging::log_file_system(path, "CLOSE", None);
-    match compression.for_path(path) {
+    match compression {
         Compression::Gzip => {
             if !data.starts_with(&[0x1f, 0x8b]) {
                 return Err(io_error(format!("Input is not a GZIP stream: {path}")));

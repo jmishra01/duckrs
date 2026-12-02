@@ -1670,6 +1670,7 @@ test/sql/copy/csv/afl/test_afl_skip.test
 test/sql/copy/csv/afl/test_fuzz_3977.test
 test/sql/copy/csv/afl/test_fuzz_4086.test
 test/sql/copy/csv/afl/test_fuzz_4172.test
+test/sql/copy/csv/afl/test_fuzz_4234.test
 test/sql/copy/csv/afl/test_fuzz_4379.test
 test/sql/copy/csv/afl/test_fuzz_4496.test
 test/sql/copy/csv/afl/test_fuzz_4793.test
@@ -1716,6 +1717,7 @@ test/sql/copy/csv/code_cov/csv_type_detection.test
 test/sql/copy/csv/code_cov/csv_type_refinement.test
 test/sql/copy/csv/column_names.test
 test/sql/copy/csv/comment_quoting.test
+test/sql/copy/csv/compressed_read_size.test
 test/sql/copy/csv/copy_disable_parallelism.test
 test/sql/copy/csv/copy_expression.test
 test/sql/copy/csv/copy_to_overwrite.test
@@ -1822,6 +1824,7 @@ test/sql/copy/csv/test_big_header.test
 test/sql/copy/csv/test_blob.test
 test/sql/copy/csv/test_bug_10273.test
 test/sql/copy/csv/test_column_inconsistencies.test
+test/sql/copy/csv/test_comment_option.test
 test/sql/copy/csv/test_compression_flag.test
 test/sql/copy/csv/test_copy.test
 test/sql/copy/csv/test_copy_csv_multibyte_delimiter.test
