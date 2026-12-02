@@ -860,10 +860,12 @@ impl PhysicalTableScan {
             _ => vec![(filter, referenced_positions(filter))],
         };
         // of those of as many columns, a join filter that has its keys goes first: it hashes an integer
-        // and often drops most rows. Then come those of numbers, then those that read strings
+        // and often drops most rows. Then come those of numbers, then those that read strings. A join
+        // filter that drops too few rows for now goes last, so that its column is only read for the rows
+        // the others keep
         let cost = |conjunct: &BoundExpr, positions: &[usize]| match &conjunct.kind {
             BoundExprKind::JoinFilter { filter, .. } => {
-                if filter.is_active() {
+                if filter.is_active() && !filter.is_paused() {
                     0
                 } else {
                     3

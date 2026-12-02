@@ -758,6 +758,12 @@ impl JoinFilter {
         self.published.get().is_some_and(Option::is_some) || self.keys.get().is_some_and(Option::is_some)
     }
 
+    /// Whether the filter lets every row through on this thread for now, as it dropped too few
+    /// (`SelectivityStats::IsActive`).
+    pub fn is_paused(&self) -> bool {
+        selectivity(self.id, |stats| !stats.is_active())
+    }
+
     /// `published` for values of `ty`: a scan whose column the join's key is a cast of that cannot
     /// fail compares the column with the keys cast to its type (`FinalizeFilters`). A key that
     /// does not fit leaves no filter, or the range for an IN list.
