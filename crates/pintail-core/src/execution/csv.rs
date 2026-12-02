@@ -301,12 +301,20 @@ struct Reject {
 /// The lines that end in `data[start..end]`: a `\r\n` is one, even when the range ends between its two bytes (the
 /// `\r` counts, and the `\n` after it does not).
 fn count_lines(data: &[u8], start: usize, end: usize) -> usize {
-    let mut count = 0;
-    for i in start..end {
-        let c = data[i];
-        count += usize::from(c == b'\r' || (c == b'\n' && (i == 0 || data[i - 1] != b'\r')));
+    if start >= end {
+        return 0;
     }
-    count
+    // every carriage return, and every line feed that does not follow one: each byte against the one before it,
+    // in two passes with nothing carried from byte to byte (this runs over every row of a file)
+    let bytes = &data[start..end];
+    let returns = bytes.iter().filter(|&&c| c == b'\r').count();
+    let first = usize::from(bytes[0] == b'\n' && (start == 0 || data[start - 1] != b'\r'));
+    let feeds = bytes[1..]
+        .iter()
+        .zip(&bytes[..bytes.len() - 1])
+        .filter(|&(&c, &before)| c == b'\n' && before != b'\r')
+        .count();
+    returns + first + feeds
 }
 
 impl CsvScanData {
@@ -1450,8 +1458,12 @@ fn read_rows(
                 // what the line has is still checked: its other errors are reported too
                 doomed_row = true;
             }
+            // (most values are ASCII, which needs no decoding to know it is UTF-8)
             let invalid: Vec<usize> = (0..row_fields.len())
-                .filter(|&f| std::str::from_utf8(&row_fields[f].text).is_err())
+                .filter(|&f| {
+                    let text = &row_fields[f].text;
+                    !text.is_ascii() && std::str::from_utf8(text).is_err()
+                })
                 .collect();
             if !invalid.is_empty() {
                 let message = "Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.";
@@ -2235,6 +2247,22 @@ impl CsvWriteOptions {
 mod tests {
     use super::super::csv_sniffer::sniff;
     use super::*;
+
+    /// `count_lines` counts as a walk over the bytes does: every `\r`, and every `\n` that does not follow one.
+    #[test]
+    fn count_lines_is_the_walk_over_the_bytes() {
+        let walk = |data: &[u8], start: usize, end: usize| {
+            (start..end)
+                .filter(|&i| data[i] == b'\r' || (data[i] == b'\n' && (i == 0 || data[i - 1] != b'\r')))
+                .count()
+        };
+        let data = b"\na\r\nb\r\r\n\n\rc\n\n\r\nd,e\r";
+        for start in 0..=data.len() {
+            for end in start..=data.len() {
+                assert_eq!(count_lines(data, start, end), walk(data, start, end), "{start}..{end}");
+            }
+        }
+    }
 
     fn rows(data: &[u8], dialect: Dialect) -> Vec<Vec<String>> {
         let mut scanner = ValueScanner::new(Machine::new(dialect, 0));
