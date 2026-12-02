@@ -2211,11 +2211,12 @@ pub fn try_cast_value(value: &Value, ty: &LogicalType) -> Option<Value> {
     (value.is_null() || !result.is_null()).then_some(result)
 }
 
-fn constant_column(ty: &LogicalType, value: &Value, count: usize) -> Result<Vector> {
-    let mut column = Vector::new(ty.clone(), count);
-    for row in 0..count {
-        column.set_value(row, value)?;
-    }
+/// A column that is `value` in every row, as a constant vector: the columns of a file that nothing reads, the
+/// defaults of those it lacks, its name and its hive partitions are the same for a whole chunk.
+fn constant_column(ty: &LogicalType, value: &Value) -> Result<Vector> {
+    let mut column = Vector::new(ty.clone(), 1);
+    column.set_value(0, value)?;
+    column.set_constant();
     Ok(column)
 }
 
@@ -2230,7 +2231,7 @@ fn batch_chunk(
     for (index, ty) in scan.types.iter().enumerate() {
         // a hive partition that is a column of the file as well: the path gives its values (below)
         if scan.hive_overrides.iter().any(|(column, _)| *column == index) {
-            columns.push(constant_column(ty, &Value::null(ty.clone()), count)?);
+            columns.push(constant_column(ty, &Value::null(ty.clone()))?);
             continue;
         }
         let Some(column) = state.mapping[index] else {
@@ -2238,7 +2239,7 @@ fn batch_chunk(
                 Some(schema) => schema[index].default.clone(),
                 None => Value::null(ty.clone()),
             };
-            columns.push(constant_column(ty, &default, count)?);
+            columns.push(constant_column(ty, &default)?);
             continue;
         };
         let file_type = &state.file_types[index];
@@ -2317,16 +2318,16 @@ fn batch_chunk(
     }
     state.row += count as i64;
     if scan.filename {
-        columns.push(constant_column(&LogicalType::VARCHAR, &Value::varchar(path), count)?);
+        columns.push(constant_column(&LogicalType::VARCHAR, &Value::varchar(path))?);
     }
     for (key, ty) in &scan.hive {
         let value = super::csv::hive_value(path, key, ty)?;
-        columns.push(constant_column(ty, &value, count)?);
+        columns.push(constant_column(ty, &value)?);
     }
     // the hive partitions that are columns of the files as well take their place
     for (column, key) in &scan.hive_overrides {
         let value = super::csv::hive_value(path, key, &scan.types[*column])?;
-        columns[*column] = constant_column(&scan.types[*column], &value, count)?;
+        columns[*column] = constant_column(&scan.types[*column], &value)?;
     }
     Ok(DataChunk::from_columns(columns, count))
 }
