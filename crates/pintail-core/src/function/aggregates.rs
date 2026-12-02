@@ -2353,6 +2353,60 @@ impl AggregateFunction {
         }
     }
 
+    /// `min`/`max` of VARCHARs: the order of their sort keys is the order of their bytes (each byte plus one, then
+    /// a delimiter below them all), so the rows of a chunk are compared by their bytes, the best of each group
+    /// against what the group has, and a key is made only of a row that takes its group's place. Encoding every
+    /// row of every chunk was most of what these aggregates cost.
+    fn update_extreme_strings(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<()> {
+        let least = self.kind == AggregateKind::Min;
+        let better = |candidate: &[u8], current: &[u8]| {
+            if least {
+                candidate < current
+            } else {
+                candidate > current
+            }
+        };
+        let u = input.to_unified(count);
+        // the row of the chunk that is the best of its group so far; of equal ones the first, as with keys
+        let mut best: Vec<Option<usize>> = vec![None; states.len()];
+        for &(row, group) in rows {
+            if u.is_valid(row) && best[group].is_none_or(|current| better(u.str_at(row), u.str_at(current))) {
+                best[group] = Some(row);
+            }
+        }
+        for (group, row) in best.into_iter().enumerate() {
+            let Some(row) = row else {
+                continue;
+            };
+            let AggregateState::Extreme(current) = &mut states[group] else {
+                unreachable!("a min/max state");
+            };
+            let text = u.str_at(row);
+            let wins = match current.as_deref() {
+                None => true,
+                Some((_, value)) => match value.data() {
+                    ValueData::Bytes(have) => better(text, have),
+                    // (a state of strings holds a string: this is not reached)
+                    _ => true,
+                },
+            };
+            if wins {
+                let value = input.get_value(row);
+                let mut one = Vector::new(input.logical_type().clone(), 1);
+                one.set_value(0, &value)?;
+                let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+                *current = Some(Box::new((key, value)));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
     /// order of their groups (`UpdateStatesClustered`): counts, and the sums of integers of 64 bits or fewer without
     /// NULLs. False, with `states` untouched, for the others and where a total would overflow, which then take their
@@ -2551,6 +2605,16 @@ impl AggregateFunction {
                     }
                 }
             }
+            // of few groups, the strings of a chunk are compared as they are, and only the one that is a group's
+            // new least or greatest gets its key
+            Min | Max
+                if keys.is_none()
+                    && input.logical_type().id() == LogicalTypeId::Varchar
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                self.update_extreme_strings(input, count, rows, states)?;
+            }
             Min | Max => {
                 let encoded;
                 let keys = match keys {
@@ -2686,5 +2750,81 @@ impl AggregateFunction {
             (_, AggregateState::Extreme(None) | AggregateState::Value(None)) => null(),
             (kind, state) => unreachable!("{kind:?} with state {state:?}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `min`/`max` of strings give their states the same key and value whether the rows are compared by their bytes
+    /// or by the keys of all of them.
+    #[test]
+    fn string_extremes_by_bytes_are_those_by_keys() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words = [
+            "",
+            "a",
+            "ab",
+            "b",
+            "ba",
+            "é",
+            "zz",
+            "a longer string than twelve bytes",
+            "A",
+            "\u{1}",
+            "ab\u{0}",
+        ];
+        for kind in [AggregateKind::Min, AggregateKind::Max] {
+            let function = AggregateFunction {
+                name: "extreme".to_string(),
+                arguments: vec![LogicalType::VARCHAR],
+                return_type: LogicalType::VARCHAR,
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: false,
+            };
+            for groups in [1usize, 3, 7] {
+                let mut by_bytes: Vec<AggregateState> = (0..groups).map(|_| kind.initial_state()).collect();
+                let mut by_keys = by_bytes.clone();
+                // several chunks, so that a state meets rows that do and do not take its place
+                for _ in 0..40 {
+                    let count = 1 + (random() % 64) as usize;
+                    let mut input = Vector::new(LogicalType::VARCHAR, count);
+                    for row in 0..count {
+                        if random() % 5 == 0 {
+                            input.set_null(row, true);
+                        } else {
+                            input.set_str(row, words[(random() % words.len() as u64) as usize].as_bytes());
+                        }
+                    }
+                    let mut rows: Vec<(usize, usize)> = Vec::new();
+                    for row in 0..count {
+                        if random() % 4 != 0 {
+                            rows.push((row, (random() % groups as u64) as usize));
+                        }
+                    }
+                    let keys = value_keys(&input, count).expect("keys");
+                    function
+                        .update_keyed(Some(&input), count, &rows, &mut by_bytes, None)
+                        .expect("by bytes");
+                    function
+                        .update_keyed(Some(&input), count, &rows, &mut by_keys, Some(&keys))
+                        .expect("by keys");
+                    assert_eq!(
+                        format!("{by_bytes:?}"),
+                        format!("{by_keys:?}"),
+                        "{kind:?}, {groups} groups"
+                    );
+                }
+            }
+        }
     }
 }
