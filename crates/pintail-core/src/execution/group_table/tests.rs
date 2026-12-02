@@ -276,3 +276,45 @@ fn variant_and_bit_keep_the_keys() {
         LogicalTypeId::Bit
     ))]));
 }
+
+/// Runs of rows with the same group find the groups a lookup of every row finds, and make them from the same rows:
+/// without NULLs, with a mask that has none, with NULLs, and with runs too short to be worth it.
+#[test]
+fn runs_find_the_groups_of_their_rows() {
+    let column = |values: &[Option<i32>], mask: bool| {
+        let count = values.len();
+        let mut vector = Vector::new(LogicalType::INTEGER, count);
+        vector.prepare_flat(count);
+        for (row, value) in values.iter().enumerate() {
+            let value = value.map_or(Value::null(LogicalType::INTEGER), Value::integer);
+            vector.set_value(row, &value).unwrap();
+        }
+        if mask {
+            // a mask is there, with every row valid unless a NULL was set
+            let _ = vector.validity_mut().entries_mut();
+        }
+        DataChunk::from_columns(vec![vector], count)
+    };
+    let long_runs: Vec<Option<i32>> = (0..1000).map(|i| Some(i / 4 % 90)).collect();
+    let with_nulls: Vec<Option<i32>> = (0..1000).map(|i| (i / 5 % 7 != 3).then_some(i / 5 % 40)).collect();
+    let short_runs: Vec<Option<i32>> = (0..1000).map(|i| Some(i % 50)).collect();
+    for (values, mask) in [
+        (&long_runs, false),
+        (&long_runs, true),
+        (&with_nulls, true),
+        (&short_runs, false),
+    ] {
+        let mut by_run = GroupTable::new(vec![LogicalType::INTEGER]).unwrap();
+        let mut by_row = GroupTable::new(vec![LogicalType::INTEGER]).unwrap();
+        // twice: the second time every group is there already
+        for round in 0..2 {
+            let chunk = column(values, mask);
+            let hashes = GroupTable::hash(&chunk).unwrap();
+            let expected = by_row.find_or_create(&chunk, &hashes).unwrap();
+            let found = by_run.find_or_create_runs(&chunk).unwrap();
+            assert_eq!(found, expected, "round {round}, mask {mask}");
+        }
+        assert_eq!(by_run.len(), by_row.len());
+        assert_eq!(by_run.hashes(), by_row.hashes());
+    }
+}
