@@ -93,15 +93,19 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
         // a string read as bytes (to repair what is not UTF-8) stays with `array_value`, and so does a column with
         // a string that is not UTF-8, for its error: the reader does not check every encoding
         DataType::Utf8 if id == LogicalTypeId::Varchar => {
-            let strings = offset_strings(array.as_string::<i32>(), count)?;
+            let (bytes, ends) = offset_strings(array.as_string::<i32>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
-            vector.set_strs(strings);
+            if count > 0 {
+                vector.set_strs_owned(bytes, &ends);
+            }
             vector
         }
         DataType::LargeUtf8 if id == LogicalTypeId::Varchar => {
-            let strings = offset_strings(array.as_string::<i64>(), count)?;
+            let (bytes, ends) = offset_strings(array.as_string::<i64>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
-            vector.set_strs(strings);
+            if count > 0 {
+                vector.set_strs_owned(bytes, &ends);
+            }
             vector
         }
         DataType::Utf8View if id == LogicalTypeId::Varchar => {
@@ -125,22 +129,32 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
     Some(vector)
 }
 
-/// The bytes of the strings of rows `0..count`, if those that are not NULL are UTF-8.
-fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: usize) -> Option<Vec<&[u8]>> {
+/// The strings of rows `0..count` as their bytes one after the other and where each ends, if those that are not
+/// NULL are UTF-8: what `Vector::set_strs_owned` takes, so that a column's strings are copied once, all together,
+/// and not one at a time into the vector's string buffer.
+fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: usize) -> Option<(Vec<u8>, Vec<usize>)> {
     let offsets = strings.value_offsets();
     let data = strings.value_data();
-    let all = data.get(offsets[0].as_usize()..offsets[count].as_usize())?;
-    let slices: Vec<&[u8]> = offsets[..=count]
-        .windows(2)
-        .map(|ends| &data[ends[0].as_usize()..ends[1].as_usize()])
-        .collect();
+    let start = offsets[0].as_usize();
+    let all = data.get(start..offsets[count].as_usize())?;
+    let mut ends = Vec::with_capacity(count);
+    let mut last = start;
+    for offset in &offsets[1..=count] {
+        let end = offset.as_usize();
+        // an array is made with its offsets in order; one that is not goes to `array_value`
+        if end < last || end - start > all.len() {
+            return None;
+        }
+        ends.push(end - start);
+        last = end;
+    }
     // text of only ASCII, which most is, needs no look at each string
     let valid = all.is_ascii()
-        || slices
-            .iter()
-            .enumerate()
-            .all(|(row, bytes)| strings.is_null(row) || std::str::from_utf8(bytes).is_ok());
-    valid.then_some(slices)
+        || (0..count).all(|row| {
+            let from = if row == 0 { 0 } else { ends[row - 1] };
+            strings.is_null(row) || std::str::from_utf8(&all[from..ends[row]]).is_ok()
+        });
+    valid.then(|| (all.to_vec(), ends))
 }
 
 #[cfg(test)]
