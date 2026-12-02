@@ -3768,8 +3768,14 @@ const PARTITIONED_MERGE_GROUPS: usize = 10_000;
 
 /// How many groups the table of a thread's state holds before they go to their partitions and the table starts
 /// again, so that the table rows look up stays in the caches (`RadixHTConfig::SinkCapacity`); the merge puts
-/// together what partitions got.
-const SINK_GROUPS: usize = 1 << 16;
+/// together what partitions got. A chunk short of a power of two, so that the chunk that fills the table doesn't
+/// double its entries first.
+const SINK_GROUPS: usize = (1 << 16) - STANDARD_VECTOR_SIZE;
+
+/// From how many groups the table of a thread's state that leaves its groups to partitions is given the room it
+/// has at [`SINK_GROUPS`], at once: an aggregate with this many groups on a thread mostly has many more, and a
+/// table that doubles its way there puts its groups in again each time.
+const SINK_RESERVE_GROUPS: usize = 8192;
 
 /// How many partitions the groups of threads' tables go into when they leave them, a power of two: many, so that
 /// a partition's table stays small enough for the caches and threads that are slower (efficiency cores) take fewer
@@ -3913,7 +3919,7 @@ struct AggregateSinkState {
     may_flush: bool,
     /// by partition of their hash, the groups of tables that went out, with their states
     /// (`PartitionedTupleData` of `RadixPartitionedHashTable`): empty, or one per merge partition
-    parts: Vec<PartData>,
+    parts: Vec<Vec<PartData>>,
     /// how many groups `parts` has, some of them the same group
     part_groups: usize,
 }
@@ -4119,7 +4125,7 @@ impl PhysicalAggregate {
                 // the groups are in a table, by whose hash the rows of the others go to their partition
                 let groups = DataChunk::from_columns(vectors, chunk.len());
                 let hashes = GroupTable::hash(&groups)?;
-                let found = match &states[0].table {
+                let found = match &mut states[0].table {
                     Some(table) => table.find(&groups, &hashes),
                     None => vec![None; chunk.len()],
                 };
@@ -4371,8 +4377,21 @@ impl PhysicalAggregate {
                 state.table = Some(GroupTable::new(types)?);
             }
         }
-        if state.may_flush && !state.full && state.table.as_ref().is_some_and(|table| table.len() >= SINK_GROUPS) {
-            self.flush_table(state)?;
+        if state.may_flush && !state.full {
+            if state.table.as_ref().is_some_and(|table| table.len() >= SINK_GROUPS) {
+                self.flush_table(state)?;
+            }
+            let room = SINK_GROUPS + STANDARD_VECTOR_SIZE;
+            if let Some(table) = state
+                .table
+                .as_mut()
+                .filter(|table| table.len() >= SINK_RESERVE_GROUPS && table.capacity() < room * 2)
+            {
+                table.reserve(room);
+                for states in &mut state.states {
+                    states.reserve(room.saturating_sub(states.len()));
+                }
+            }
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
         if let Some(ids) = self.find_dictionary_groups(set, vectors, &columns, count, state)? {
@@ -4422,13 +4441,7 @@ impl PhysicalAggregate {
         };
         let partitions = merge_partitions();
         if state.parts.is_empty() {
-            state.parts = (0..partitions)
-                .map(|_| PartData {
-                    values: Vec::new(),
-                    hashes: Vec::new(),
-                    states: self.aggregates.iter().map(|_| Vec::new()).collect(),
-                })
-                .collect();
+            state.parts = (0..partitions).map(|_| Vec::new()).collect();
         }
         let partition_of: Vec<u32> = table
             .hashes()
@@ -4444,18 +4457,33 @@ impl PhysicalAggregate {
         for (id, &partition) in partition_of.iter().enumerate() {
             ids[partition as usize].push(id);
         }
-        for ((part, ids), &count) in state.parts.iter_mut().zip(&ids).zip(&counts) {
-            part.hashes.reserve(count);
-            part.states.iter_mut().for_each(|states| states.reserve(count));
-            for batch in ids.chunks(STANDARD_VECTOR_SIZE) {
-                part.values.push(table.gather(batch));
-                part.hashes.extend(batch.iter().map(|&id| table.hashes()[id]));
-            }
-        }
+        // what this table has of each partition is a piece of its own, as large as it gets from the start: one
+        // list per partition would copy the states of the tables before to grow
+        let mut pieces: Vec<PartData> = ids
+            .iter()
+            .zip(&counts)
+            .map(|(ids, &count)| {
+                let mut piece = PartData {
+                    values: Vec::with_capacity(count.div_ceil(STANDARD_VECTOR_SIZE)),
+                    hashes: Vec::with_capacity(count),
+                    states: self.aggregates.iter().map(|_| Vec::with_capacity(count)).collect(),
+                };
+                for batch in ids.chunks(STANDARD_VECTOR_SIZE) {
+                    piece.values.push(table.gather(batch));
+                    piece.hashes.extend(batch.iter().map(|&id| table.hashes()[id]));
+                }
+                piece
+            })
+            .collect();
         let states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
         for (i, states) in states.into_iter().enumerate() {
             for (s, &partition) in states.into_iter().zip(&partition_of) {
-                state.parts[partition as usize].states[i].push(s);
+                pieces[partition as usize].states[i].push(s);
+            }
+        }
+        for (parts, piece) in state.parts.iter_mut().zip(pieces) {
+            if !piece.hashes.is_empty() {
+                parts.push(piece);
             }
         }
         state.part_groups += table.len();
@@ -5143,10 +5171,8 @@ impl PhysicalAggregate {
         let partitions = locals.iter().map(|local| local.parts.len()).max().unwrap_or(0);
         let mut by_partition: Vec<Vec<PartData>> = (0..partitions).map(|_| Vec::new()).collect();
         for local in locals {
-            for (p, part) in local.parts.into_iter().enumerate() {
-                if !part.hashes.is_empty() {
-                    by_partition[p].push(part);
-                }
+            for (p, parts) in local.parts.into_iter().enumerate() {
+                by_partition[p].extend(parts);
             }
         }
         // adjacent partitions together until they have enough groups for a table of their own; a group is in one
@@ -5267,7 +5293,7 @@ impl PhysicalAggregate {
 
     /// `CombineStates`: the groups of a thread go into `state`.
     fn merge_groups(&self, state: &mut AggregateSinkState, mut local: AggregateSinkState) -> Result<()> {
-        for part in std::mem::take(&mut local.parts) {
+        for part in std::mem::take(&mut local.parts).into_iter().flatten() {
             if !part.hashes.is_empty() {
                 self.absorb_values(state, &part.values, &part.hashes, part.states, None)?;
             }
