@@ -771,6 +771,9 @@ struct FinishedBuild {
     /// whether the tables are small enough to stay in the caches, so that looking a window of keys up twice, once to
     /// fetch what the lookups read, only costs
     cached: bool,
+    /// a MARK join of a row `=`: the right sides of the conditions of every build row, and whether one of them can
+    /// compare as unknown (`uncorrelated_condition_rows`, `uncorrelated_has_null`)
+    mark_keys: OnceLock<(DataChunk, bool)>,
 }
 
 /// The distinct keys of the tables of a build side up to which [`FinishedBuild::find_all`] does not fetch ahead.
@@ -1384,6 +1387,7 @@ impl PhysicalJoin {
             spilled: std::mem::take(&mut build.spilled),
             total_count,
             range: None,
+            mark_keys: OnceLock::new(),
         }
     }
 
@@ -1551,8 +1555,9 @@ impl PhysicalJoin {
                     if defer && build.spilled.iter().any(|&spilled| spilled) {
                         keys = self.defer_rows(build, input, keys, kept, &mut nulls)?;
                     }
-                    // a comparison with NULL is NULL, but there is no comparison without right rows
-                    if self.join_type == JoinType::Mark && build.total_count > 0 {
+                    // a comparison with NULL is NULL, but there is no comparison without right rows; of a row `=`, only
+                    // where a row is not decisively unequal ([`Self::refine_marks`])
+                    if self.join_type == JoinType::Mark && build.total_count > 0 && !self.refines_marks(build) {
                         for (null, key) in nulls.iter_mut().zip(&keys) {
                             *null = key.is_none() || build.has_null_key;
                         }
@@ -1596,6 +1601,9 @@ impl PhysicalJoin {
             for (found, group) in probe.found.iter_mut().zip(&probe.groups) {
                 *found = group.is_some();
             }
+            if self.refines_marks(build) {
+                self.refine_marks(build, input, probe)?;
+            }
             let result = self.finish_probe(input, probe, data)?;
             *slot = None;
             *kept = None;
@@ -1610,6 +1618,9 @@ impl PhysicalJoin {
                 self.next_key_pairs(build, probe)
             };
             if left.is_empty() {
+                if self.refines_marks(build) {
+                    self.refine_marks(build, input, probe)?;
+                }
                 let result = self.finish_probe(input, probe, data)?;
                 *slot = None;
                 *kept = None;
@@ -1903,6 +1914,111 @@ impl PhysicalJoin {
                 return (left, right);
             }
         }
+    }
+
+    /// `InitializeUncorrelatedMarkJoin`: whether this is a MARK join of a row `=`, of several columns or of one
+    /// tuple, whose rows that find no match are NULL only where a build row is not decisively unequal to them. With
+    /// spilled partitions not all build rows are at hand, and any NULL key makes those rows NULL.
+    fn refines_marks(&self, build: &FinishedBuild) -> bool {
+        self.join_type == JoinType::Mark
+            && self.predicate.is_none()
+            && self.range.is_empty()
+            && build.total_count > 0
+            && !build.spilled.iter().any(|&spilled| spilled)
+            && self.conditions.iter().all(|c| c.comparison == ComparisonOp::Equal)
+            && (self.conditions.len() > 1
+                || self
+                    .conditions
+                    .first()
+                    .is_some_and(|c| c.left.return_type.id() == LogicalTypeId::Tuple))
+    }
+
+    /// `ConstructMarkJoinResult` of a row `=`: a row of `input` that found no match is NULL where some build row
+    /// compares to it as unknown, neither equal nor unequal in a column (`MarkJoinChunkHasUnknown`), which only a
+    /// NULL key on either side can make.
+    fn refine_marks(&self, build: &FinishedBuild, input: &DataChunk, probe: &mut Probe) -> Result<()> {
+        // `left column i = right column i` for all i, of the columns of two chunks side by side
+        let width = self.conditions.len();
+        let reference = |at: usize, ty: &LogicalType| BoundExpr::new(BoundExprKind::Reference(at), ty.clone());
+        let comparison = |left: &dyn Fn(&JoinCondition) -> &LogicalType,
+                          right: &dyn Fn(&JoinCondition) -> &LogicalType| {
+            let children = self
+                .conditions
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    BoundExpr::new(
+                        BoundExprKind::Comparison {
+                            op: ComparisonOp::Equal,
+                            left: Box::new(reference(i, left(c))),
+                            right: Box::new(reference(width + i, right(c))),
+                        },
+                        LogicalType::BOOLEAN,
+                    )
+                })
+                .collect();
+            BoundExpr::new(BoundExprKind::Conjunction { and: true, children }, LogicalType::BOOLEAN)
+        };
+        // the rows that can compare as unknown to some row: those that are not equal to themselves, as a NULL key or
+        // a UNION of NULL is not (NULLs within a list, an array, a map or a struct compare as values)
+        let unknown_rows = |chunk: &DataChunk, side: &dyn Fn(&JoinCondition) -> &LogicalType| -> Result<Vec<bool>> {
+            let mut columns = chunk.columns().to_vec();
+            columns.extend_from_slice(chunk.columns());
+            let pairs = DataChunk::from_columns(columns, chunk.len());
+            let result = execute(&comparison(side, side), &pairs)?.to_unified(chunk.len());
+            Ok((0..chunk.len()).map(|row| !result.is_valid(row)).collect())
+        };
+        fn left_type(c: &JoinCondition) -> &LogicalType {
+            &c.left.return_type
+        }
+        fn right_type(c: &JoinCondition) -> &LogicalType {
+            &c.right.return_type
+        }
+        let count = input.len();
+        let left = DataChunk::from_columns(
+            self.conditions
+                .iter()
+                .map(|c| execute(&c.left, input))
+                .collect::<Result<Vec<_>>>()?,
+            count,
+        );
+        let (right, build_unknown) = match build.mark_keys.get() {
+            Some(keys) => keys,
+            None => {
+                let keys = DataChunk::from_columns(
+                    self.conditions
+                        .iter()
+                        .map(|c| execute(&c.right, &build.data))
+                        .collect::<Result<Vec<_>>>()?,
+                    build.data.len(),
+                );
+                let unknown = unknown_rows(&keys, &right_type)?.into_iter().any(|unknown| unknown);
+                build.mark_keys.get_or_init(|| (keys, unknown))
+            }
+        };
+        let probe_unknown = unknown_rows(&left, &left_type)?;
+        let candidates: Vec<usize> = (0..count)
+            .filter(|&row| !probe.found[row] && (*build_unknown || probe_unknown[row]))
+            .collect();
+        let predicate = comparison(&left_type, &right_type);
+        let total = right.len();
+        for row in candidates {
+            let mut start = 0;
+            while start < total {
+                let run = (total - start).min(pintail_common::STANDARD_VECTOR_SIZE);
+                let mut columns = Self::rows_of(&left, vec![row as u32; run]).columns().to_vec();
+                columns
+                    .extend_from_slice(Self::rows_of(right, (start as u32..(start + run) as u32).collect()).columns());
+                let pairs = DataChunk::from_columns(columns, run);
+                let result = execute(&predicate, &pairs)?.to_unified(run);
+                if (0..run).any(|i| !result.is_valid(i)) {
+                    probe.nulls[row] = true;
+                    break;
+                }
+                start += run;
+            }
+        }
+        Ok(())
     }
 
     /// The rows of `chunk` listed in `rows`.

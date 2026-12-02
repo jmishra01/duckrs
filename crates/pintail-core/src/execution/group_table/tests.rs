@@ -210,7 +210,7 @@ fn find_makes_no_group() {
             .map(|i| vec![i % 4, i % 5, i % 6, 0, 0, 0, 0, 0])
             .collect::<Vec<_>>(),
     );
-    let (by_table, _, table) = grouped(&input);
+    let (by_table, _, mut table) = grouped(&input);
     let hashes = GroupTable::hash(&input[0]).unwrap();
     let found = table.find(&input[0], &hashes);
     assert!(found.iter().zip(&by_table).all(|(found, &id)| *found == Some(id)));
@@ -275,4 +275,97 @@ fn variant_and_bit_keep_the_keys() {
     assert!(!GroupTable::supports(&[LogicalType::list(LogicalType::new(
         LogicalTypeId::Bit
     ))]));
+}
+
+/// Runs of rows with the same group find the groups a lookup of every row finds, and make them from the same rows:
+/// without NULLs, with a mask that has none, with NULLs, and with runs too short to be worth it.
+#[test]
+fn runs_find_the_groups_of_their_rows() {
+    let column = |values: &[Option<i32>], mask: bool| {
+        let count = values.len();
+        let mut vector = Vector::new(LogicalType::INTEGER, count);
+        vector.prepare_flat(count);
+        for (row, value) in values.iter().enumerate() {
+            let value = value.map_or(Value::null(LogicalType::INTEGER), Value::integer);
+            vector.set_value(row, &value).unwrap();
+        }
+        if mask {
+            // a mask is there, with every row valid unless a NULL was set
+            let _ = vector.validity_mut().entries_mut();
+        }
+        DataChunk::from_columns(vec![vector], count)
+    };
+    let long_runs: Vec<Option<i32>> = (0..1000).map(|i| Some(i / 4 % 90)).collect();
+    let with_nulls: Vec<Option<i32>> = (0..1000).map(|i| (i / 5 % 7 != 3).then_some(i / 5 % 40)).collect();
+    let short_runs: Vec<Option<i32>> = (0..1000).map(|i| Some(i % 50)).collect();
+    for (values, mask) in [
+        (&long_runs, false),
+        (&long_runs, true),
+        (&with_nulls, true),
+        (&short_runs, false),
+    ] {
+        let mut by_run = GroupTable::new(vec![LogicalType::INTEGER]).unwrap();
+        let mut by_row = GroupTable::new(vec![LogicalType::INTEGER]).unwrap();
+        // twice: the second time every group is there already
+        for round in 0..2 {
+            let chunk = column(values, mask);
+            let hashes = GroupTable::hash(&chunk).unwrap();
+            let expected = by_row.find_or_create(&chunk, &hashes).unwrap();
+            let found = by_run.find_or_create_runs(&chunk).unwrap();
+            assert_eq!(found, expected, "round {round}, mask {mask}");
+        }
+        assert_eq!(by_run.len(), by_row.len());
+        assert_eq!(by_run.hashes(), by_row.hashes());
+    }
+}
+
+/// Chunks whose values never go down make their groups without a lookup, and find the same groups from the same
+/// rows as a lookup of every row: a run that goes on from the chunk before, rows that are each a group, a chunk
+/// out of order (from which the table looks its groups up), and the same again after the table is cleared.
+#[test]
+fn ascending_values_need_no_lookup() {
+    let column = |values: &[i64]| {
+        let mut vector = Vector::new(LogicalType::BIGINT, values.len());
+        vector.prepare_flat(values.len());
+        for (row, &value) in values.iter().enumerate() {
+            vector.set_value(row, &Value::bigint(value)).unwrap();
+        }
+        DataChunk::from_columns(vec![vector], values.len())
+    };
+    let chunks: Vec<Vec<i64>> = vec![
+        (0..600).map(|i| i / 4).collect(),
+        // goes on from the last group of the chunk before
+        (0..600).map(|i| 149 + i / 3).collect(),
+        // starts above it; every row a group
+        (0..500).map(|i| 1000 + i).collect(),
+        // one value
+        vec![1499; 40],
+        // out of order: groups from before, and new ones
+        (0..600).map(|i| (i * 7) % 2000).collect(),
+        (0..300).map(|i| 5000 + i / 2).collect(),
+    ];
+    let mut by_run = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    let mut by_row = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    for round in 0..2 {
+        for (at, values) in chunks.iter().enumerate() {
+            let chunk = column(values);
+            let hashes = GroupTable::hash(&chunk).unwrap();
+            let expected = by_row.find_or_create(&chunk, &hashes).unwrap();
+            let found = by_run.find_or_create_runs(&chunk).unwrap();
+            assert_eq!(found, expected, "round {round}, chunk {at}");
+            assert_eq!(by_run.hashes(), by_row.hashes());
+        }
+        by_run.clear();
+        by_row.clear();
+    }
+    // a table that has only seen values in order finds them when asked
+    for values in &chunks[..3] {
+        by_run.find_or_create_runs(&column(values)).unwrap();
+    }
+    let asked = column(&[0, 149, 348, 1000, 1499, 1500, -1, 400]);
+    let hashes = GroupTable::hash(&asked).unwrap();
+    let found = by_run.find(&asked, &hashes);
+    let present: Vec<bool> = found.iter().map(Option::is_some).collect();
+    assert_eq!(present, [true, true, true, true, true, false, false, false]);
+    assert_eq!(by_run.gather(&[found[2].unwrap()]).get_value(0, 0), Value::bigint(348));
 }

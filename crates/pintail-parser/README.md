@@ -45,7 +45,7 @@ No other external crates.
 | [`statements/match_recognize.rs`](src/transformer/statements/match_recognize.rs) | MATCH_RECOGNIZE | `transform_match_recognize.cpp` |
 | [`statements/utility.rs`](src/transformer/statements/utility.rs) | COPY, EXPORT/IMPORT, ATTACH, VACUUM/ANALYZE, LOAD/INSTALL, generic option lists | `transform_{generic_copy_option,copy,export,attach,analyze,vacuum,load}.cpp` |
 | [`src/ast.rs`](src/ast.rs) | The AST types and their `Display` (DuckDB's `ToString`) | `src/parser/{expression,query_node,tableref,statement}/*.cpp` |
-| [`grammar/inlined_grammar.gram`](grammar/inlined_grammar.gram) | DuckDB's combined grammar (2,517 lines) | `src/include/duckdb/parser/peg/inlined_grammar.gram` |
+| [`grammar/inlined_grammar.gram`](grammar/inlined_grammar.gram) | DuckDB's combined grammar (2,524 lines) | `src/include/duckdb/parser/peg/inlined_grammar.gram` |
 | [`grammar/keywords/*.list`](grammar/keywords/) | The six keyword lists (reserved, unreserved, column name, function name, type name, bare label) | `src/parser/peg/grammar/keywords/*.list` |
 | [`grammar/NOTICE`](grammar/NOTICE) | MIT license notice for the copied grammar | |
 | [`sync_grammar.sh`](sync_grammar.sh) | Copies the grammar from a DuckDB checkout | |

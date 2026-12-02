@@ -43,6 +43,12 @@ pub struct GroupTable {
     scratch: Scratch,
     /// for groups of small integer ranges, the groups by the slot their values make
     direct: Option<DirectIndex>,
+    /// Whether no group is in `entries` yet: every group so far came from [`Self::find_or_create_runs`] with a
+    /// value above those before it, so that no lookup was needed to tell it was new. The first chunk that is not
+    /// in that order puts the groups in the entries ([`Self::index`]), and lookups go on from there.
+    unindexed: bool,
+    /// for an unindexed table with groups, the value of the last one
+    last_key: i128,
 }
 
 /// The groups of a table by the offsets of their values from the minima of their ranges, side by side in the bits
@@ -121,6 +127,10 @@ struct Scratch {
     missed: Vec<u32>,
     candidates: Vec<RowPtr>,
     candidate_ids: Vec<usize>,
+    /// the first rows of the runs of a chunk ([`GroupTable::find_or_create_runs`])
+    leaders: Vec<u32>,
+    /// by row of the chunk, which of `leaders` it follows
+    runs: Vec<u32>,
 }
 
 impl GroupTable {
@@ -148,6 +158,8 @@ impl GroupTable {
             matcher,
             scratch: Scratch::default(),
             direct: None,
+            unindexed: true,
+            last_key: 0,
         })
     }
 
@@ -224,6 +236,26 @@ impl GroupTable {
         self.hashes.reserve(groups.saturating_sub(self.hashes.len()));
     }
 
+    /// No groups, with the room it has for those to come: a table that fills and empties over and over (a
+    /// thread's, whose groups go to their partitions) keeps its entries and its rows' memory.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.rows.clear();
+        self.hashes.clear();
+        // an unindexed table has written no entry
+        if !std::mem::replace(&mut self.unindexed, true) {
+            self.entries.fill(0);
+        }
+        if let Some(direct) = &mut self.direct {
+            direct.ids.fill(0);
+        }
+    }
+
+    /// How many entries it has: twice the groups it holds before it grows.
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
     /// How many groups it has.
     pub fn len(&self) -> usize {
         self.rows.len()
@@ -234,9 +266,14 @@ impl GroupTable {
     }
 
     /// What it takes of memory (`GetSizeInBytes`): its rows and their strings, the entries, and per group its row
-    /// pointer and hash.
+    /// pointer and hash. An unindexed table counts the entries its groups take once they are looked up, which any
+    /// chunk can ask for.
     pub fn size_in_bytes(&self) -> usize {
-        self.data.size_in_bytes() + (self.entries.len() + 2 * self.rows.len()) * std::mem::size_of::<u64>()
+        let entries = match self.unindexed {
+            true => self.entries.len().max((self.rows.len() * 2).next_power_of_two()),
+            false => self.entries.len(),
+        };
+        self.data.size_in_bytes() + (entries + 2 * self.rows.len()) * std::mem::size_of::<u64>()
     }
 
     /// The hash of the groups of each row of `groups` (`VectorOperations::Hash` and `CombineHash`).
@@ -263,17 +300,7 @@ impl GroupTable {
     /// The group of each row of `groups`, whose hashes are `hashes`, made where there is none yet
     /// (`FindOrCreateGroupsInternal`); and the rows that made one, in the order of their ids.
     pub fn find_or_create(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<(Vec<usize>, Vec<u32>)> {
-        self.find_or_create_of(groups, hashes, None)
-    }
-
-    /// [`Self::find_or_create`] of the rows `leaders` (ascending, the first row among them), the others having the
-    /// group of the leader before them; all rows without `leaders`.
-    fn find_or_create_of(
-        &mut self,
-        groups: &DataChunk,
-        hashes: &[u64],
-        leaders: Option<&[u32]>,
-    ) -> Result<(Vec<usize>, Vec<u32>)> {
+        self.index();
         let count = groups.len();
         // room for every row to be new, at a load of at most a half (`ResizeThreshold`)
         if (self.rows.len() + count) * 2 > self.entries.len() {
@@ -293,14 +320,13 @@ impl GroupTable {
             missed,
             candidates,
             candidate_ids,
+            leaders: _,
+            runs: _,
         } = &mut scratch;
         slots.clear();
         slots.extend(hashes.iter().map(|&hash| hash as usize & mask));
         remaining.clear();
-        match leaders {
-            Some(leaders) => remaining.extend_from_slice(leaders),
-            None => remaining.extend(0..count as u32),
-        }
+        remaining.extend(0..count as u32);
         // the row each row is compared with, by the row of `groups`; those not compared are never read
         candidates.clear();
         candidate_ids.resize(count, 0);
@@ -339,9 +365,14 @@ impl GroupTable {
             // the rows of the new groups, once
             if new_rows.len() > first_new {
                 let added = &new_rows[first_new..];
-                let mut values = groups.clone();
-                values.slice(&SelectionVector::from_vec(added.to_vec()), added.len());
-                self.rows.extend(self.data.append(&values));
+                if added.len() == count {
+                    // every row of the chunk, in its order: the chunk as it is
+                    self.rows.extend(self.data.append(groups));
+                } else {
+                    let mut values = groups.clone();
+                    values.slice(&SelectionVector::from_vec(added.to_vec()), added.len());
+                    self.rows.extend(self.data.append(&values));
+                }
             }
             if compare.is_empty() {
                 break;
@@ -369,34 +400,79 @@ impl GroupTable {
             std::mem::swap(remaining, missed);
         }
         self.scratch = scratch;
-        // the rows of a run have the group of its first
-        if let Some(leaders) = leaders {
-            let mut run = 0;
-            for row in 0..count {
-                if leaders.get(run + 1).is_some_and(|&next| next as usize == row) {
-                    run += 1;
-                }
-                ids[row] = ids[leaders[run] as usize];
-            }
-        }
         Ok((ids, new_rows))
     }
 
-    /// [`Self::find_or_create`], looking up only the first row of each run of rows with the same group: rows in the
-    /// order of their groups (a table read in the order of its key) have the group of the row before them, which a
-    /// comparison of their values tells. One group column of integers only, and only when runs leave out at least a
-    /// quarter of the rows.
-    pub fn find_or_create_runs(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<(Vec<usize>, Vec<u32>)> {
-        match run_leaders(groups) {
-            Some(leaders) if leaders.len() * 4 <= groups.len() * 3 => {
-                self.find_or_create_of(groups, hashes, Some(&leaders))
-            }
-            _ => self.find_or_create(groups, hashes),
+    /// [`Self::find_or_create`] of rows not hashed yet, looking up only the first row of each run of rows with the
+    /// same group: rows in the order of their groups (a table read in the order of its key) have the group of the
+    /// row before them, which a comparison of their values tells. Only those first rows are hashed and looked up,
+    /// as a chunk of their own. One group column of integers only, and only when runs leave out at least a quarter
+    /// of the rows; other rows are hashed and looked up each.
+    pub fn find_or_create_runs(&mut self, groups: &DataChunk) -> Result<(Vec<usize>, Vec<u32>)> {
+        let count = groups.len();
+        let mut leaders = std::mem::take(&mut self.scratch.leaders);
+        let mut runs = std::mem::take(&mut self.scratch.runs);
+        let mut order = None;
+        let found = run_leaders(groups, &mut leaders, &mut runs, &mut order);
+        // values that never go down, the first not below the last group's: each run but a first that goes on
+        // from the last group is a group the table doesn't have, with no lookup
+        let ascending = order.filter(|&(first, _)| self.unindexed && (self.rows.is_empty() || first >= self.last_key));
+        if let (true, Some((first, last))) = (found, ascending) {
+            let known = usize::from(!self.rows.is_empty() && first == self.last_key);
+            let base = self.rows.len() - known;
+            let new_rows = leaders[known..].to_vec();
+            let appended = if new_rows.len() == count {
+                Self::hash(groups).map(|hashes| (self.data.append(groups), hashes))
+            } else if new_rows.is_empty() {
+                Ok((Vec::new(), Vec::new()))
+            } else {
+                let mut firsts = groups.clone();
+                firsts.slice(&SelectionVector::from_vec(new_rows.clone()), new_rows.len());
+                Self::hash(&firsts).map(|hashes| (self.data.append(&firsts), hashes))
+            };
+            let ids = runs.iter().map(|&run| base + run as usize).collect();
+            self.scratch.leaders = leaders;
+            self.scratch.runs = runs;
+            let (rows, hashes) = appended?;
+            self.rows.extend(rows);
+            self.hashes.extend(hashes);
+            self.last_key = last;
+            return Ok((ids, new_rows));
         }
+        if !found || leaders.len() * 4 > count * 3 {
+            self.scratch.leaders = leaders;
+            self.scratch.runs = runs;
+            let hashes = Self::hash(groups)?;
+            return self.find_or_create(groups, &hashes);
+        }
+        let leaders = std::sync::Arc::new(leaders);
+        let mut firsts = groups.clone();
+        firsts.slice(
+            &SelectionVector::Explicit(std::sync::Arc::clone(&leaders)),
+            leaders.len(),
+        );
+        let hashes = Self::hash(&firsts)?;
+        let found = self.find_or_create(&firsts, &hashes);
+        drop(firsts);
+        // the selection is gone with the chunk, so the rows are this table's again for the next chunk
+        let leaders = std::sync::Arc::try_unwrap(leaders).unwrap_or_else(|shared| shared.to_vec());
+        let result = found.map(|(run_ids, mut new_rows)| {
+            // the rows of a run have the group of its first, by the run of each row: runs are a few rows each and
+            // of any length, so a loop over the runs would guess their ends wrong
+            let ids = runs.iter().map(|&run| run_ids[run as usize]).collect();
+            for row in &mut new_rows {
+                *row = leaders[*row as usize];
+            }
+            (ids, new_rows)
+        });
+        self.scratch.leaders = leaders;
+        self.scratch.runs = runs;
+        result
     }
 
     /// The group of each row of `groups` that has one, without making any (`LookupGroups`).
-    pub fn find(&self, groups: &DataChunk, hashes: &[u64]) -> Vec<Option<usize>> {
+    pub fn find(&mut self, groups: &DataChunk, hashes: &[u64]) -> Vec<Option<usize>> {
+        self.index();
         let count = groups.len();
         let mask = self.mask();
         let mut ids = vec![None; count];
@@ -463,7 +539,14 @@ impl GroupTable {
             return;
         }
         self.entries = vec![0; capacity];
-        let mask = capacity - 1;
+        if !self.unindexed {
+            self.enter_all();
+        }
+    }
+
+    /// Every group into `entries`, which have none.
+    fn enter_all(&mut self) {
+        let mask = self.mask();
         for (id, &hash) in self.hashes.iter().enumerate() {
             let mut slot = hash as usize & mask;
             while self.entries[slot] != 0 {
@@ -471,6 +554,17 @@ impl GroupTable {
             }
             self.entries[slot] = (Self::salt(hash) << SALT_SHIFT) | (id as u64 + 1);
         }
+    }
+
+    /// The groups of an unindexed table into its entries, for the lookups that follow.
+    fn index(&mut self) {
+        if !std::mem::take(&mut self.unindexed) || self.rows.is_empty() {
+            return;
+        }
+        if self.rows.len() * 2 > self.entries.len() {
+            self.entries = vec![0; (self.rows.len() * 2).next_power_of_two()];
+        }
+        self.enter_all();
     }
 
     /// The values of the groups, in the order of their ids.
@@ -498,31 +592,64 @@ impl GroupTable {
 }
 
 /// For one group column of integers, the rows whose value differs from the row before them (a NULL is one value,
-/// as rows of NULL are one group), starting with the first; `None` for other groups.
-fn run_leaders(groups: &DataChunk) -> Option<Vec<u32>> {
+/// as rows of NULL are one group), starting with the first, into `leaders`, and into `runs` which of them each row
+/// follows; `false` for other groups. `order` gets the first and the last value where the values, side by side
+/// without NULLs, never go down.
+fn run_leaders(
+    groups: &DataChunk,
+    leaders: &mut Vec<u32>,
+    runs: &mut Vec<u32>,
+    order: &mut Option<(i128, i128)>,
+) -> bool {
     if groups.column_count() != 1 || groups.is_empty() {
-        return None;
+        return false;
     }
     let count = groups.len();
     let column = groups.column(0);
     let format = column.to_unified(count);
+    leaders.clear();
+    runs.clear();
+    runs.resize(count, 0);
     macro_rules! leaders {
         ($t:ty) => {{
             let data = format.data::<$t>();
-            let value = |row: usize| {
-                let index = format.sel.get(row);
-                format.validity.is_valid(index).then(|| data[index])
-            };
-            let mut leaders = vec![0u32];
-            let mut previous = value(0);
-            for row in 1..count {
-                let current = value(row);
-                if current != previous {
-                    leaders.push(row as u32);
-                    previous = current;
+            // a mask can be there with no NULL in it (`count_valid`), as after a cast
+            if matches!(format.sel, SelectionVector::Identity) && format.validity.count_valid(count) == count {
+                // values side by side without NULLs: every row is written as a leader, and stays one where its
+                // value differs, so the loop has no branch on the values
+                leaders.resize(count, 0);
+                let mut found = 1;
+                let mut ascending = true;
+                for ((row, pair), run) in data[..count].windows(2).enumerate().zip(&mut runs[1..]) {
+                    leaders[found] = row as u32 + 1;
+                    found += usize::from(pair[0] != pair[1]);
+                    ascending &= pair[0] <= pair[1];
+                    *run = found as u32 - 1;
+                }
+                leaders.truncate(found);
+                if let (true, Ok(first), Ok(last)) =
+                    (ascending, i128::try_from(data[0]), i128::try_from(data[count - 1]))
+                {
+                    *order = Some((first, last));
+                }
+            } else {
+                let value = |row: usize| {
+                    let index = format.sel.get(row);
+                    format.validity.is_valid(index).then(|| data[index])
+                };
+                leaders.reserve(count);
+                leaders.push(0);
+                let mut previous = value(0);
+                for row in 1..count {
+                    let current = value(row);
+                    if current != previous {
+                        leaders.push(row as u32);
+                        previous = current;
+                    }
+                    runs[row] = leaders.len() as u32 - 1;
                 }
             }
-            Some(leaders)
+            true
         }};
     }
     match column.physical_type() {
@@ -536,7 +663,7 @@ fn run_leaders(groups: &DataChunk) -> Option<Vec<u32>> {
         PhysicalType::UInt32 => leaders!(u32),
         PhysicalType::UInt64 => leaders!(u64),
         PhysicalType::UInt128 => leaders!(u128),
-        _ => None,
+        _ => false,
     }
 }
 
