@@ -578,6 +578,15 @@ pub(super) fn is_not_null(op: &LogicalOperator, expr: &BoundExpr, root: &Logical
             };
             preserves && is_not_null(&op.children[*side], expr, root)
         }
+        // a MARK join is a `LogicalComparisonJoin` in C++: it keeps each row of its left side once
+        K::MarkJoin { .. } => {
+            let Some(binding) = column_binding(expr) else {
+                return false;
+            };
+            op.children.len() == 2
+                && op.children[0].column_bindings().contains(&binding)
+                && is_not_null(&op.children[0], expr, root)
+        }
         K::Get {
             table,
             table_index,
