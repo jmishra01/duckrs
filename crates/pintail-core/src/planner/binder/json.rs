@@ -6,7 +6,7 @@ use super::copy::{is_true, strings};
 use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, binder_error};
 use crate::execution::file_system::{self, Compression, read_file};
-use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_records, record_error};
+use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_records, read_sample_records, record_error};
 use crate::function::json::{Json, TABLE_IN_OUT_COLUMNS, json_type};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintail_common::types::{LogicalType, LogicalTypeId};
@@ -294,7 +294,7 @@ impl Binder<'_> {
                 && let Some(path) = files.first()
             {
                 let data = read_file(path, compression)?;
-                let (found, detected) = read_records(&data, format);
+                let (found, detected) = read_sample_records(&data, format, sample_size);
                 let size = std::fs::metadata(path).map_or(data.len() as u64, |m| m.len());
                 cardinality_per_file =
                     crate::execution::json_scan::estimate_per_file(&data, &found, detected, size, sample_size);
@@ -313,7 +313,12 @@ impl Binder<'_> {
             for (at, path) in files.iter().enumerate().take(maximum_sample_files.max(1)) {
                 let mut taken = 0;
                 let data = read_file(path, compression)?;
-                let (found, detected) = read_records(&data, format);
+                // GeoJSON gathers its features from all of the file
+                let (found, detected) = if geojson {
+                    read_records(&data, format)
+                } else {
+                    read_sample_records(&data, format, sample_size)
+                };
                 if at == 0 {
                     let size = std::fs::metadata(path).map_or(data.len() as u64, |m| m.len());
                     cardinality_per_file =

@@ -155,9 +155,16 @@ fn skip_space(data: &[u8], mut at: usize) -> usize {
 }
 
 fn lines_of(data: &[u8], raw: bool) -> Vec<Record> {
+    lines_in(data, 0, data.len(), usize::MAX, raw).0
+}
+
+/// The records of the lines of `data` that start in `from..to`, `limit` of them at most, and where the line after
+/// the last of them starts: a file of lines is read a part at a time, by the scan as it gets there and by threads
+/// that each have a range of its lines. A line is parsed with all of `data` behind it, as [`run_on_error`] has it.
+fn lines_in(data: &[u8], from: usize, to: usize, limit: usize, raw: bool) -> (Vec<Record>, usize) {
     let mut records = Vec::new();
-    let mut start = 0;
-    while start < data.len() {
+    let mut start = from;
+    while start < to.min(data.len()) && records.len() < limit {
         let end = data[start..]
             .iter()
             .position(|&c| c == b'\n')
@@ -175,7 +182,22 @@ fn lines_of(data: &[u8], raw: bool) -> Vec<Record> {
         }
         start = end + 1;
     }
-    records
+    (records, start)
+}
+
+/// How many records [`lines_in`] gives of the lines that start in `from..to`: the lines that are not blank.
+fn count_lines(data: &[u8], from: usize, to: usize) -> usize {
+    let mut count = 0;
+    let mut start = from;
+    while start < to.min(data.len()) {
+        let end = data[start..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map_or(data.len(), |i| start + i);
+        count += usize::from(skip_space(&data[..end], start) < end);
+        start = end + 1;
+    }
+    count
 }
 
 /// `JSONReader::ParseJSON`: yyjson reads a line with the rest of the buffer after it, so a line it can't parse
@@ -306,8 +328,37 @@ pub fn read_records(data: &[u8], format: JsonFormat) -> (Vec<Record>, JsonFormat
 
 /// `read_records`, with `raw` every number kept as its text (`JSONCommon::NumbersAsRaw`).
 pub fn read_records_with(data: &[u8], format: JsonFormat, raw: bool) -> (Vec<Record>, JsonFormat) {
+    read_some_records(data, format, raw, usize::MAX)
+}
+
+/// The records a sample of a file is taken from (`JSONSchemaTask`, which reads only as far as its sample goes):
+/// of a file of lines the first `sample_size` in whole vectors and one more, which says that the file goes on,
+/// as [`estimate_per_file`] asks; of another file, all of them.
+pub fn read_sample_records(data: &[u8], format: JsonFormat, sample_size: usize) -> (Vec<Record>, JsonFormat) {
+    let limit = sample_size
+        .div_ceil(STANDARD_VECTOR_SIZE)
+        .saturating_mul(STANDARD_VECTOR_SIZE)
+        .saturating_add(1);
+    read_some_records(data, format, false, limit)
+}
+
+/// [`read_records_with`], of a file of lines only its first `limit` records.
+fn read_some_records(data: &[u8], format: JsonFormat, raw: bool, limit: usize) -> (Vec<Record>, JsonFormat) {
     let bom = data.starts_with(&[0xef, 0xbb, 0xbf]);
-    let (mut records, format) = records_of(if bom { &data[3..] } else { data }, format, raw);
+    let body = if bom { &data[3..] } else { data };
+    let lines = match format {
+        JsonFormat::NewlineDelimited => true,
+        JsonFormat::Auto => limit != usize::MAX && detect_format(body) == JsonFormat::NewlineDelimited,
+        _ => false,
+    };
+    let (mut records, format) = if lines {
+        (
+            lines_in(body, 0, body.len(), limit, raw).0,
+            JsonFormat::NewlineDelimited,
+        )
+    } else {
+        records_of(body, format, raw)
+    };
     if bom {
         for record in &mut records {
             match record {
@@ -736,6 +787,8 @@ pub struct JsonScanState {
     format: JsonFormat,
     record: usize,
     virtual_rows: crate::execution::multi_file::VirtualRows,
+    /// of a file of lines, which is parsed as the scan gets to them and not all at once: where its next line starts
+    lines: Option<usize>,
 }
 
 /// `JSONCommon::ValToString`: a value written, cut after `max_len` bytes.
@@ -834,12 +887,12 @@ fn record_row(
     Ok(Some(row))
 }
 
-fn extra_columns(scan: &JsonScanData, path: &str, count: usize, columns: &mut Vec<Vector>) -> Result<()> {
+fn extra_columns(scan: &JsonScanData, path: &str, columns: &mut Vec<Vector>) -> Result<()> {
+    // the same in every row of the chunk: a constant vector
     let constant = |ty: &LogicalType, value: &Value| -> Result<Vector> {
-        let mut column = Vector::new(ty.clone(), count);
-        for row in 0..count {
-            column.set_value(row, value)?;
-        }
+        let mut column = Vector::new(ty.clone(), 1);
+        column.set_value(0, value)?;
+        column.set_constant();
         Ok(column)
     };
     if scan.filename {
@@ -877,98 +930,360 @@ impl PhysicalOperator for PhysicalJsonScan {
     fn reports_bytes_scanned(&self) -> bool {
         true
     }
+    /// `JSONScan`'s parallel scan: a file of lines is cut where lines start, into parts that threads read at once,
+    /// in the order of the files and of their lines. A file of another format is one part.
+    fn parallel_source(&self) -> Option<(super::physical::SharedSourceState, usize)> {
+        use crate::execution::multi_file::VirtualColumn;
+        let scan = &self.scan;
+        // GeoJSON gathers its features from all of a file, and the rows of a file are numbered as they come: a scan
+        // that puts out their numbers reads them in order (the virtual columns come after those of the file, its
+        // name and its hive partitions)
+        let first_virtual = scan.types.len() + usize::from(scan.filename) + scan.hive.len();
+        let numbered = scan.virtual_columns.iter().enumerate().any(|(at, column)| {
+            !matches!(column, VirtualColumn::Filename | VirtualColumn::FileIndex)
+                && scan
+                    .projection
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(&(first_virtual + at)))
+        });
+        if scan.geojson || scan.format == JsonFormat::Array || scan.format == JsonFormat::Unstructured || numbered {
+            return None;
+        }
+        // nothing is read before it is known that the files are read here: reading them is logged and counted
+        let mut total = 0u64;
+        for path in &scan.files {
+            if matches!(scan.compression.for_path(path), Compression::Gzip | Compression::Zstd) {
+                return None;
+            }
+            total += std::fs::metadata(super::file_system::expand_path(path)).ok()?.len();
+        }
+        if total < 2 * PARALLEL_PART_BYTES as u64 || total > PARALLEL_MAX_BYTES {
+            return None;
+        }
+        let mut files = Vec::with_capacity(scan.files.len());
+        let mut parts = Vec::new();
+        for (file, path) in scan.files.iter().enumerate() {
+            // a file that can't be read gives its error where the files are read in order
+            let data = read_file(path, scan.compression).ok()?;
+            if let Some(profiler) = super::profiler::current() {
+                profiler.add_bytes_scanned(self, data.len() as u64);
+            }
+            let body = if data.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
+            let lines = scan.format == JsonFormat::NewlineDelimited
+                || detect_format(&data[body..]) == JsonFormat::NewlineDelimited;
+            let before = parts.len();
+            if lines {
+                let mut from = body;
+                while from < data.len() {
+                    // the part ends where the first line after its bytes starts
+                    let nominal = (from + PARALLEL_PART_BYTES).min(data.len());
+                    let to = data[nominal - 1..]
+                        .iter()
+                        .position(|&c| c == b'\n')
+                        .map_or(data.len(), |i| nominal + i);
+                    parts.push(JsonPart {
+                        file,
+                        from,
+                        to,
+                        body,
+                        lines: true,
+                    });
+                    from = to;
+                }
+            } else {
+                parts.push(JsonPart {
+                    file,
+                    from: 0,
+                    to: data.len(),
+                    body,
+                    lines: false,
+                });
+            }
+            files.push(JsonPartFile {
+                data: parking_lot::Mutex::new(Some(Arc::new(data))),
+                left: std::sync::atomic::AtomicUsize::new(parts.len() - before),
+            });
+        }
+        let count = parts.len();
+        Some((Box::new(ParallelJsonScan { files, parts }), count))
+    }
+    fn parallel_chunks(
+        &self,
+        state: &super::physical::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let shared: &ParallelJsonScan = state.downcast_ref().expect("parallel json scan state");
+        let part = &shared.parts[index];
+        let file = &shared.files[part.file];
+        let data = file.data.lock().clone();
+        let result = match &data {
+            Some(data) => self.read_part(part, data, emit),
+            None => Ok(()),
+        };
+        // the last part of a file lets its bytes go
+        if file.left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            *file.data.lock() = None;
+        }
+        result
+    }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut JsonScanState = state.downcast_mut().expect("json scan state");
         let scan = &self.scan;
-        let formats = Formats {
-            date: scan.date_format.clone(),
-            timestamp: scan.timestamp_format.clone(),
-            missing_keys_are_null: true,
-            case_insensitive: scan.case_insensitive,
-            error_duplicate_key: !scan.ignore_errors,
-            map_threshold: None,
-            detected_date: Default::default(),
-            detected_timestamp: Default::default(),
-        };
-        let strict = !scan.ignore_errors;
-        let wanted: Vec<bool> = (0..scan.types.len())
-            .map(|column| scan.projection.as_ref().is_none_or(|p| p.contains(&column)))
-            .collect();
+        let convert = self.conversion();
         loop {
             let Some(path) = scan.files.get(state.file) else {
                 return Ok(None);
             };
-            if state.records.is_none() {
+            if state.records.is_none() && state.lines.is_none() {
                 state.data = read_file(path, scan.compression)?;
                 // the buffers read all of the file
                 let bytes = std::fs::metadata(path).map_or(state.data.len() as u64, |m| m.len());
                 if let Some(profiler) = super::profiler::current() {
                     profiler.add_bytes_scanned(self, bytes);
                 }
-                // `JSONCommon::NumbersAsRaw`: a DECIMAL reads numbers from their text
-                let raw = scan.types.iter().any(crate::function::json::contains_decimal);
-                let (mut records, format) = read_records_with(&state.data, scan.format, raw);
-                if scan.geojson {
-                    records = geojson_records(records);
-                }
-                state.records = Some(records.into_iter());
-                state.format = format;
                 state.record = 0;
+                let body = if state.data.starts_with(&[0xef, 0xbb, 0xbf]) {
+                    3
+                } else {
+                    0
+                };
+                // a file of lines is parsed as the scan gets to them, so that only the records of a chunk are held
+                let lines = !scan.geojson
+                    && match scan.format {
+                        JsonFormat::NewlineDelimited => true,
+                        JsonFormat::Auto => detect_format(&state.data[body..]) == JsonFormat::NewlineDelimited,
+                        _ => false,
+                    };
+                if lines {
+                    state.lines = Some(body);
+                    state.format = JsonFormat::NewlineDelimited;
+                } else {
+                    let (mut records, format) = read_records_with(&state.data, scan.format, convert.raw);
+                    if scan.geojson {
+                        records = geojson_records(records);
+                    }
+                    state.records = Some(records.into_iter());
+                    state.format = format;
+                }
             }
-            let records = state.records.as_mut().expect("just read");
             let mut rows = Vec::with_capacity(STANDARD_VECTOR_SIZE);
             while rows.len() < STANDARD_VECTOR_SIZE {
-                match records.next() {
-                    None => break,
-                    Some(Ok((record, span))) => {
-                        state.record += 1;
-                        let text = &state.data[span];
-                        let row = record_row(scan, &record, text, &formats, strict, &wanted)
-                            .map_err(|error| transform_error(scan, path, state.format, state.record, error))?;
-                        if let Some(row) = row {
-                            rows.push(row);
-                        }
+                let want = STANDARD_VECTOR_SIZE - rows.len();
+                let batch: Vec<Record> = match state.lines {
+                    Some(at) => {
+                        let (batch, next) = lines_in(&state.data, at, state.data.len(), want, convert.raw);
+                        state.lines = Some(next);
+                        batch
                     }
-                    // a record that isn't JSON is a row of NULLs (the NULL value it is read as)
-                    // only lines can be skipped: elsewhere nothing says where the next record starts
-                    Some(Err(_)) if scan.ignore_errors && state.format == JsonFormat::NewlineDelimited => {
-                        state.record += 1;
-                        rows.push(scan.types.iter().map(|ty| Value::null(ty.clone())).collect());
-                    }
-                    Some(Err(error)) => return Err(record_error(path, &state.data, state.format, &error)),
+                    None => state.records.as_mut().expect("just read").take(want).collect(),
+                };
+                if batch.is_empty() {
+                    break;
                 }
+                let (format, mut record) = (state.format, state.record);
+                let converted = self.convert_records(
+                    batch,
+                    &state.data,
+                    path,
+                    format,
+                    &mut record,
+                    &|| 0,
+                    &convert,
+                    &mut rows,
+                );
+                state.record = record;
+                converted?;
             }
             if rows.is_empty() {
                 state.records = None;
+                state.lines = None;
                 state.file += 1;
                 continue;
             }
-            let count = rows.len();
-            let mut columns = Vec::with_capacity(scan.types.len() + 1 + scan.hive.len());
-            for (index, ty) in scan.types.iter().enumerate() {
-                let mut column = Vector::new(ty.clone(), count);
-                for (row, values) in rows.iter().enumerate() {
-                    column.set_value(row, &values[index])?;
-                }
-                columns.push(column);
-            }
-            extra_columns(scan, path, count, &mut columns)?;
-            return crate::execution::multi_file::append_virtual_columns(
-                DataChunk::from_columns(columns, count),
-                &scan.virtual_columns,
-                path,
-                state.file,
-                &mut state.virtual_rows,
-            )
-            .map(|chunk| {
-                Some(match &scan.projection {
-                    Some(columns) => {
-                        let count = chunk.len();
-                        DataChunk::from_columns(columns.iter().map(|&c| chunk.column(c).clone()).collect(), count)
+            return self
+                .rows_chunk(rows, path, state.file, &mut state.virtual_rows)
+                .map(Some);
+        }
+    }
+}
+
+/// A part of at least this many bytes of a file of lines is what a thread of a parallel scan reads.
+const PARALLEL_PART_BYTES: usize = 4 << 20;
+/// A parallel scan holds the bytes of its files until their parts are read: above this many, they are read one
+/// after the other.
+const PARALLEL_MAX_BYTES: u64 = 4 << 30;
+
+/// A part of a file of a parallel scan: the lines that start in `from..to`, or all of a file that is not lines.
+struct JsonPart {
+    file: usize,
+    from: usize,
+    to: usize,
+    /// where the file starts, after a byte order mark
+    body: usize,
+    lines: bool,
+}
+
+/// A file of a parallel scan: its bytes, until the last of its parts is read.
+struct JsonPartFile {
+    data: parking_lot::Mutex<Option<Arc<Vec<u8>>>>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+/// What the threads of a parallel scan share.
+struct ParallelJsonScan {
+    files: Vec<JsonPartFile>,
+    parts: Vec<JsonPart>,
+}
+
+/// How the records of a scan become rows.
+struct Conversion {
+    formats: Formats,
+    strict: bool,
+    wanted: Vec<bool>,
+    /// `JSONCommon::NumbersAsRaw`: a DECIMAL reads numbers from their text
+    raw: bool,
+}
+
+impl PhysicalJsonScan {
+    fn conversion(&self) -> Conversion {
+        let scan = &self.scan;
+        Conversion {
+            formats: Formats {
+                date: scan.date_format.clone(),
+                timestamp: scan.timestamp_format.clone(),
+                missing_keys_are_null: true,
+                case_insensitive: scan.case_insensitive,
+                error_duplicate_key: !scan.ignore_errors,
+                map_threshold: None,
+                detected_date: Default::default(),
+                detected_timestamp: Default::default(),
+            },
+            strict: !scan.ignore_errors,
+            wanted: (0..scan.types.len())
+                .map(|column| scan.projection.as_ref().is_none_or(|p| p.contains(&column)))
+                .collect(),
+            raw: scan.types.iter().any(crate::function::json::contains_decimal),
+        }
+    }
+
+    /// The rows of `records` of `data`, onto `rows`. `record` counts the records of the file read so far, on top of
+    /// the `before()` that a part of it starts after, for the errors that say which record they are about.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_records(
+        &self,
+        records: Vec<Record>,
+        data: &[u8],
+        path: &str,
+        format: JsonFormat,
+        record: &mut usize,
+        before: &dyn Fn() -> usize,
+        convert: &Conversion,
+        rows: &mut Vec<Vec<Value>>,
+    ) -> Result<()> {
+        let scan = &self.scan;
+        for item in records {
+            match item {
+                Ok((value, span)) => {
+                    *record += 1;
+                    let text = &data[span];
+                    let row = record_row(scan, &value, text, &convert.formats, convert.strict, &convert.wanted)
+                        .map_err(|error| transform_error(scan, path, format, before() + *record, error))?;
+                    if let Some(row) = row {
+                        rows.push(row);
                     }
-                    None => chunk,
-                })
-            });
+                }
+                // a record that isn't JSON is a row of NULLs (the NULL value it is read as)
+                // only lines can be skipped: elsewhere nothing says where the next record starts
+                Err(_) if scan.ignore_errors && format == JsonFormat::NewlineDelimited => {
+                    *record += 1;
+                    rows.push(scan.types.iter().map(|ty| Value::null(ty.clone())).collect());
+                }
+                Err(error) => return Err(record_error(path, data, format, &error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The chunk of `rows` of a file: their columns, those of the file and the virtual ones, and of all that the
+    /// columns the scan puts out.
+    fn rows_chunk(
+        &self,
+        rows: Vec<Vec<Value>>,
+        path: &str,
+        file: usize,
+        virtual_rows: &mut crate::execution::multi_file::VirtualRows,
+    ) -> Result<DataChunk> {
+        let scan = &self.scan;
+        let count = rows.len();
+        let mut columns = Vec::with_capacity(scan.types.len() + 1 + scan.hive.len());
+        for (index, ty) in scan.types.iter().enumerate() {
+            let mut column = Vector::new(ty.clone(), count);
+            for (row, values) in rows.iter().enumerate() {
+                column.set_value(row, &values[index])?;
+            }
+            columns.push(column);
+        }
+        extra_columns(scan, path, &mut columns)?;
+        let chunk = crate::execution::multi_file::append_virtual_columns(
+            DataChunk::from_columns(columns, count),
+            &scan.virtual_columns,
+            path,
+            file,
+            virtual_rows,
+        )?;
+        Ok(match &scan.projection {
+            Some(columns) => {
+                let count = chunk.len();
+                DataChunk::from_columns(columns.iter().map(|&c| chunk.column(c).clone()).collect(), count)
+            }
+            None => chunk,
+        })
+    }
+
+    /// The chunks of a part of a file of a parallel scan, in the order of its records.
+    fn read_part(&self, part: &JsonPart, data: &[u8], emit: &mut dyn FnMut(DataChunk) -> Result<()>) -> Result<()> {
+        let scan = &self.scan;
+        let path = &scan.files[part.file];
+        let convert = self.conversion();
+        let mut virtual_rows = crate::execution::multi_file::VirtualRows::default();
+        let mut record = 0;
+        if !part.lines {
+            let (records, format) = read_records_with(data, scan.format, convert.raw);
+            let mut records = records.into_iter();
+            loop {
+                let mut rows = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+                while rows.len() < STANDARD_VECTOR_SIZE {
+                    let batch: Vec<Record> = records.by_ref().take(STANDARD_VECTOR_SIZE - rows.len()).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    self.convert_records(batch, data, path, format, &mut record, &|| 0, &convert, &mut rows)?;
+                }
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                emit(self.rows_chunk(rows, path, part.file, &mut virtual_rows)?)?;
+            }
+        }
+        // the records of the file before this part, for an error that says which line it is about
+        let before = || count_lines(data, part.body, part.from);
+        let format = JsonFormat::NewlineDelimited;
+        let mut at = part.from;
+        loop {
+            let mut rows = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+            while rows.len() < STANDARD_VECTOR_SIZE {
+                let (batch, next) = lines_in(data, at, part.to, STANDARD_VECTOR_SIZE - rows.len(), convert.raw);
+                at = next;
+                if batch.is_empty() {
+                    break;
+                }
+                self.convert_records(batch, data, path, format, &mut record, &before, &convert, &mut rows)?;
+            }
+            if rows.is_empty() {
+                return Ok(());
+            }
+            emit(self.rows_chunk(rows, path, part.file, &mut virtual_rows)?)?;
         }
     }
 }
