@@ -5297,12 +5297,12 @@ impl ClientContext {
         binder.session = Some(self.session_values());
         let bound = binder.bind(statement)?;
         let (names, types) = (bound.names.clone(), bound.types.clone());
-        let logical = explain::logical_tree(&bound.plan, None);
+        let logical = explain::logical_tree(&bound.plan, None, false);
         let mut plan = optimize(bound.plan, self.optimizer_options());
         pintail_core::optimizer::join_order::take_error()?;
         let optimized = plan.clone();
         let estimate = estimate_plan(&plan);
-        let logical_optimized = explain::logical_tree(&plan, Some(&estimate));
+        let logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintail_core::execution::join_filter::note_probe_estimates(&plan);
         resolve_column_bindings(&mut plan)?;
         pintail_core::execution::check_plan(&plan)?;

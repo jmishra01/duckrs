@@ -527,6 +527,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] the ORDER BY of DISTINCT ON inside the DISTINCT (`LogicalDistinct::order_by`), so its keys can be dropped (`remove_redundant_order_keys`)
   - [x] the values aggregates keep for their rows count toward `memory_limit` with the bytes of their strings,
     BLOBs and BITs (`bitagg_memory_limit`)
+  - [x] the optimized logical plan of EXPLAIN shows a column of a projection or aggregate without a name by its
+    position (`#0`), as C++ renders `logical_opt` after `ColumnBindingResolver`; the plan before optimization keeps
+    the binding (`#[0.0]`) (`projection_placement` line 252)
+  - [ ] `projection_placement` line 272: `d.i = f.i OR d.i = f.i + 1000000` stays an ANY_JOIN in C++ (the OR is
+    simplified to `i = i` by statistics after the join is planned), pintail makes it a comparison join, and passes
+    one more column below it (`#0, #1, s` against `#0, s`)
   - [ ] EXPLAIN shapes: projection placement (`projection_placement`), filter pullup join order with
     `filter_pullup` disabled (`pullup_filters`), both keys of Q20's DELIM join restricting lineitem
     (`deliminator`, shelved 2026-12-02, see below), recursive CTE join order, grouping sets of the common aggregate
