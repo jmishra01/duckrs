@@ -11,6 +11,7 @@ pub use pintail_common::types::{LogicalType, LogicalTypeId};
 pub use pintail_common::value::Value;
 pub use pintail_common::vector::DataChunk;
 pub use pintail_common::{Error, ErrorKind, Result};
+pub use pintail_common::interrupt::InterruptHandle;
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::Replacement;
 pub use pintail_main::MaterializedQueryResult as QueryResult;
@@ -308,6 +309,13 @@ impl Connection {
     /// `duckdb_register_config_option`); one of that name registered before is an error.
     pub fn register_config_option(&self, option: settings::ExtensionOption) -> Result<()> {
         self.context.add_extension_option(option)
+    }
+
+    /// `Connection::Interrupt`, from another thread: a handle whose [`InterruptHandle::interrupt`] stops the query
+    /// this connection runs with an `INTERRUPT` error ("Interrupted!"). Interrupting while nothing runs stops the next
+    /// statement inside an open transaction; a statement that starts a transaction of its own clears it first.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.context.interrupt_handle()
     }
 
     /// `ClientContext::GetConnectionId`: what tells this connection apart from the others of the process.

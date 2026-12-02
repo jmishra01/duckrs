@@ -1789,6 +1789,8 @@ pub struct ClientContext {
     sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
     /// identifies the connection among the database's connections
     id: u64,
+    /// `ClientContext::interrupt_state`: set from another thread to stop the running query
+    interrupt: pintail_core::execution::interrupt::InterruptHandle,
     /// the statement ran side-effecting CTEs before what is planned now, which its statistics don't see
     after_dml_ctes: bool,
     /// the transaction BEGIN started (`TransactionContext`); without one, each statement is its
@@ -2116,6 +2118,7 @@ impl ClientContext {
             sequence_writes: Arc::default(),
             db,
             id,
+            interrupt: Default::default(),
             after_dml_ctes: false,
             transaction: None,
             settings: SettingValues::default(),
@@ -2579,6 +2582,11 @@ impl ClientContext {
     }
 
     /// `ClientContext::GetConnectionId`.
+    /// `ClientContext::Interrupt`, from another thread: a handle that stops the query the connection runs.
+    pub fn interrupt_handle(&self) -> pintail_core::execution::interrupt::InterruptHandle {
+        self.interrupt.clone()
+    }
+
     pub fn connection_id(&self) -> u64 {
         self.id
     }
@@ -3706,13 +3714,28 @@ impl ClientContext {
     /// (`ClientContext::PendingStatementOrPreparedStatementInternal` + `CleanupInternal`).
     fn run_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
         // `max_execution_time`: the deadline of the statement, which the statements it runs share
+        // and the connection's interrupt flag, which a statement it runs for a statement shares, as an internal
+        // connection is interrupted with its base client (`ClientContext::IsInterrupted`)
         use pintail_core::execution::interrupt;
-        if interrupt::current().is_some() {
+        if interrupt::state().is_active() {
             return self.run_statement_inner(statement);
+        }
+        // `RunFunctionInTransactionInternal`: a statement that starts a transaction of its own starts uninterrupted
+        if self.transaction.is_none() {
+            self.interrupt.clear();
         }
         let limit = self.setting_text("max_execution_time").parse::<u64>().unwrap_or(0);
         let deadline = (limit > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(limit));
-        interrupt::with_deadline(deadline, || self.run_statement_inner(statement))
+        let state = interrupt::InterruptState {
+            deadline,
+            handle: Some(self.interrupt.clone()),
+        };
+        let result = interrupt::with_state(state, || self.run_statement_inner(statement));
+        // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
+        if result.is_err() {
+            self.interrupt.clear();
+        }
+        result
     }
 
     fn run_statement_inner(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
