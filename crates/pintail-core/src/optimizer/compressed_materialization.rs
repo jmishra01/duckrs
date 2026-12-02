@@ -98,6 +98,14 @@ fn replace(kind: &mut K, map: &HashMap<ColumnBinding, (ColumnBinding, LogicalTyp
     for expr in probe.expressions_mut() {
         walk(expr);
     }
+    // a join's keys are not among its expressions: they compare the compressed columns, of their types, which the
+    // join filters on its probe side are made for
+    if let K::Join { conditions, .. } = &mut probe.kind {
+        for condition in conditions {
+            walk(&mut condition.left);
+            walk(&mut condition.right);
+        }
+    }
     *kind = probe.kind;
     visit_bindings(kind, &mut |binding, depth| {
         if depth == 0
