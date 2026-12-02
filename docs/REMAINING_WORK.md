@@ -499,7 +499,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
     (`left_join_cardinality_estimation`); join enumeration of a CTE under a cross product
     (`recursive_cte_projection_join_order`); semi joins' estimates (`current_domain_semi_anti`)
   - [x] LEFT join equality groups, `debug_force_no_cross_product`, `approximate_join_order_threshold`
-  - [ ] LEFT joins reordered inside the join graph (C++'s CD-C conflict detector, `left_join_cardinality_estimation`)
+  - [ ] shelved (2026-12-02): LEFT joins reordered inside the join graph (`left_join_cardinality_estimation`). For
+    `large LEFT JOIN medium ON l_id = m_id LEFT JOIN small ON l_id = s_id` C++ puts the join with `small` below the
+    one with `medium`; pintail keeps every LEFT join a fixed relation, so no estimate gets there. C++ needs its
+    conflict detector (`JoinOrderConflictDetector`, CD-C, `join_order_operator.cpp`, about 300 lines) wired into
+    `query_graph_manager.cpp` and `plan_enumerator.cpp`, and a LEFT join's cost counts its right input
+    (`CostModel::ComputeCost`); it moves the order of many LEFT join queries for one failing file
 - [ ] 17. Column lifetime, unused columns, TopN, expression rewriter (small dirs under `test/optimizer`)
   - [x] `DUPLICATE_GROUPS` (`RemoveDuplicateGroups`): a group of the same column as an earlier one goes, and so does
     one computed of a single column that is a group (not of floats or intervals), computed again in a projection
@@ -640,7 +645,17 @@ Each item gives the number of failing files in `test/` that it should fix, where
     transaction, whether the query reads it or not; RETURNING rows as a table; WITH before INSERT/UPDATE/DELETE;
     prepared; EXPLAIN as C++'s `PIPELINE_DEPENDENT` CTE; refused below the top level and in views
   - [ ] the EXPLAIN shapes of materialized CTEs, and their runtime filters
-- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 25 failing, 3 erroring)
+- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 5 of 115 failing, 2026-12-02)
+  - [x] `row(a, b) IN (SELECT x, y ...)` is a hash MARK join with a condition per column, not a nested loop join on
+    a row predicate: a row without a match is NULL only where some build row compares to it as unknown, neither
+    equal nor unequal in a column (`InitializeUncorrelatedMarkJoin`, `MarkJoinChunkHasUnknown`); a row that is not
+    equal to itself (a NULL key, a UNION of NULL) is one that can, and only those rows are compared one by one
+    (`test_multi_column_mark_join_nulls`, which timed out; 60 random IN / NOT IN queries match the C++ reference)
+  - [ ] what the 5 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
+    `lateral_nested_domain_filter`, which times out), an UNNEST kept over a constant list
+    (`lateral_unnest_intermediate_projection`), the correlation key plan of a correlated aggregate
+    (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
+    (`test_try_subquery`)
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 46 failing)
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
 - [ ] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: 3 failing)
