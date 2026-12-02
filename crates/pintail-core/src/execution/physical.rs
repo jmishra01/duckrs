@@ -4376,10 +4376,8 @@ impl PhysicalAggregate {
             }
             let (ids, new_rows) = match table.find_or_create_direct(&groups)? {
                 Some(found) => found,
-                None => {
-                    let hashes = GroupTable::hash(&groups)?;
-                    table.find_or_create_runs(&groups, &hashes)?
-                }
+                // hashed there: of a run of rows with the same group, only the first is
+                None => table.find_or_create_runs(&groups)?,
             };
             state.group_count = table.len();
             self.add_groups(set, vectors, count, new_rows, state)?;
