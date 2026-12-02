@@ -8,7 +8,9 @@
 //! - `sum(x + C)` of integers, ungrouped, as `sum(x) + C * count(x)`;
 //! - `list(x ORDER BY x)` as `list_sort(list(x), ...)`.
 //!
-//! Not ported: the direct rewrites of the aggregate functions themselves (`TryDirectAggregateRewrite`).
+//! Before those, the direct rewrites of the aggregate functions themselves (`TryDirectAggregateRewrite`):
+//! `first`, `last` and `any_value` with an ORDER BY as `arg_min_null`, `arg_max_null` and `arg_min` of a sort key
+//! (`RewriteOrderedFirst` of duckdb/src/function/aggregate/distributive/first_last_any.cpp).
 
 use super::common_subplan::{max_table_index, visit_bindings};
 use crate::execution::expression_executor::try_evaluate_scalar;
@@ -37,6 +39,7 @@ struct RewriteInfo {
 
 /// Runs the pass over a plan; `common_aggregate` and `statistics` say whether those passes run.
 pub fn rewrite(mut plan: LogicalOperator, common_aggregate: bool, statistics: bool) -> LogicalOperator {
+    rewrite_aggregate_callbacks(&mut plan);
     let mut next = max_table_index(&plan) + 1;
     for rule in [Rule::Avg, Rule::Sum, Rule::List] {
         let root = plan.clone();
@@ -390,6 +393,85 @@ fn sum_addition(aggregate: &BoundAggregate) -> Option<(BoundExpr, BoundExpr)> {
     let (constant, main) = (&children[constant_at], &children[1 - constant_at]);
     (small(&constant.return_type) && small(&main.return_type) && !main.is_volatile())
         .then(|| (constant.clone(), main.clone()))
+}
+
+/// `RewriteAggregateCallbacks`: each aggregate replaced by its function's direct rewrite, where it has one.
+fn rewrite_aggregate_callbacks(op: &mut LogicalOperator) {
+    for child in &mut op.children {
+        rewrite_aggregate_callbacks(child);
+    }
+    if let K::Aggregate {
+        aggregates,
+        groups,
+        grouping_sets,
+        ..
+    } = &mut op.kind
+    {
+        for aggregate in aggregates.iter_mut() {
+            // `OrderedAggregateOptimizer`: the ORDER BY without what does not change it, then the direct rewrite
+            if aggregate.function.export.is_some() {
+                continue;
+            }
+            simplify_order(&mut aggregate.order_by, groups, grouping_sets);
+            if let Some(rewritten) = rewrite_ordered_first(aggregate) {
+                *aggregate = rewritten;
+            }
+        }
+    }
+}
+
+/// `BoundOrderModifier::Simplify`: a key that came before, in any direction, orders nothing more, nor does a group
+/// of the aggregate (one value per group) unless a grouping set leaves it out.
+fn simplify_order(
+    order_by: &mut Vec<(BoundExpr, pintail_common::sort_key::OrderModifiers)>,
+    groups: &[BoundExpr],
+    grouping_sets: &[std::collections::BTreeSet<usize>],
+) {
+    let mut seen: Vec<BoundExpr> = Vec::new();
+    order_by.retain(|(expr, _)| {
+        if seen.iter().any(|e| equals(e, expr)) {
+            return false;
+        }
+        seen.push(expr.clone());
+        match groups.iter().position(|g| equals(g, expr)) {
+            Some(at) => grouping_sets.iter().any(|set| !set.contains(&at)),
+            None => true,
+        }
+    });
+}
+
+/// `RewriteOrderedFirst`: `first`, `last` or `any_value` with an ORDER BY is the argument at the smallest (largest)
+/// sort key of the order, which `arg_min_null`, `arg_max_null` or (skipping NULLs) `arg_min` find without sorting.
+/// A state that is exported is not rewritten (`TryDirectAggregateRewrite`).
+fn rewrite_ordered_first(aggregate: &BoundAggregate) -> Option<BoundAggregate> {
+    if aggregate.order_by.is_empty() || aggregate.function.export.is_some() || aggregate.distinct {
+        return None;
+    }
+    let name = match aggregate.function.name.as_str() {
+        "first" | "arbitrary" => "arg_min_null",
+        "last" => "arg_max_null",
+        "any_value" => "arg_min",
+        _ => return None,
+    };
+    let mut keys = Vec::with_capacity(aggregate.order_by.len() * 2);
+    for (expr, modifiers) in &aggregate.order_by {
+        let order = match modifiers.order {
+            OrderType::Ascending => "ASC",
+            OrderType::Descending => "DESC",
+        };
+        let nulls = match modifiers.nulls {
+            NullOrder::NullsFirst => "NULLS FIRST",
+            NullOrder::NullsLast => "NULLS LAST",
+        };
+        keys.push(expr.clone());
+        keys.push(BoundExpr::constant(Value::varchar(format!("{order} {nulls}"))));
+    }
+    let key = crate::function::extras::bind_function("create_sort_key", &[], keys).ok()?;
+    let mut children = aggregate.children.clone();
+    children.push(key);
+    let set = BuiltinFunctions::get().aggregate(name)?;
+    let rewritten = bind_aggregate_function(set, children, aggregate.filter.clone(), false).ok()?;
+    (rewritten.return_type == aggregate.return_type).then_some(rewritten)
 }
 
 fn bind_aggregate(name: &str, child: BoundExpr) -> Option<BoundAggregate> {

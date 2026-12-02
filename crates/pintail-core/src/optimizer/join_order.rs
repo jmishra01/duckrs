@@ -37,15 +37,18 @@ thread_local! {
     static FORCE_NO_CROSS_PRODUCT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// whether `build_side_probe_side` runs, which picks the sides of SEMI and ANTI joins again
     static BUILD_SIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// whether `filter_pullup` runs, which in C++ is what makes columns equal to the same column equal to each other
+    static IMPLIED_EQUALITIES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// what the join order refused, for the client to raise
     static ERROR: std::cell::RefCell<Option<pintail_common::Error>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The settings of the join order for the plans optimized from here on.
-pub fn configure(approximate_threshold: usize, force_no_cross_product: bool, build_sides: bool) {
+pub fn configure(approximate_threshold: usize, force_no_cross_product: bool, build_sides: bool, filter_pullup: bool) {
     APPROXIMATE_THRESHOLD.with(|t| t.set(approximate_threshold));
     FORCE_NO_CROSS_PRODUCT.with(|f| f.set(force_no_cross_product));
     BUILD_SIDES.with(|b| b.set(build_sides));
+    IMPLIED_EQUALITIES.with(|i| i.set(filter_pullup));
 }
 
 /// The error the last join order ran into (`PlanEnumerator::SolveJoinOrder` throws).
@@ -236,7 +239,14 @@ struct Predicate {
 /// `b.y = c.z` holds too, and `b` and `c` can be joined first on it. Adds the equalities that are
 /// not there, and gives all of those of a set its number, as a join needs only one of them: each
 /// side of a join has had the equalities between its own relations, so one across makes the rest.
+///
+/// C++'s join order does neither: the equalities come from `FilterPullup` and the `FilterCombiner` of the pushdown
+/// after it, and every one that applies to a join is a condition of it. So without `filter_pullup` there are none
+/// and nothing is dropped, and the joins keep the order of the equalities as written (`pullup_filters`).
 fn add_implied_equalities(predicates: &mut Vec<Predicate>, relation_of: &HashMap<ColumnBinding, usize>) {
+    if !IMPLIED_EQUALITIES.with(|i| i.get()) {
+        return;
+    }
     let plain = |expr: &BoundExpr| match expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } if relation_of.contains_key(&binding) => Some(binding),
         _ => None,
