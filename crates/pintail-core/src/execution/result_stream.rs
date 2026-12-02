@@ -1,0 +1,42 @@
+// Ported from duckdb/src/main/buffered_data/ (`BufferedData`, `BatchedBufferedData`) @ rust-port-baseline
+//
+//! A query result that goes to its reader while the query runs (`StreamQueryResult`), instead of being gathered
+//! first. C++ pauses its tasks once the buffer of a stream is full; pintail's executor can't pause, so the result
+//! collector sends each chunk through a bounded channel, and a reader that falls behind blocks the threads that
+//! produce rows until it catches up.
+
+use pintail_common::{Error, ErrorKind, Result};
+use pintail_common::types::LogicalType;
+use pintail_common::vector::DataChunk;
+use std::sync::mpsc;
+
+/// How many chunks a stream holds for its reader before the query waits (`BufferedData::BUFFER_SIZE`, in chunks).
+pub const STREAM_BUFFER_CHUNKS: usize = 4;
+
+/// What a streaming result gives its reader: the names and types of its columns once, then its rows a chunk at a
+/// time, in the order the query gives them.
+#[derive(Debug)]
+pub enum StreamItem {
+    Columns { names: Vec<String>, types: Vec<LogicalType> },
+    Chunk(DataChunk),
+}
+
+/// Where a streaming query sends its result.
+#[derive(Debug, Clone)]
+pub struct ResultSender(mpsc::SyncSender<StreamItem>);
+
+/// A stream for one query result: what the query sends to, and what the reader receives from.
+pub fn result_stream() -> (ResultSender, mpsc::Receiver<StreamItem>) {
+    let (sender, receiver) = mpsc::sync_channel(STREAM_BUFFER_CHUNKS);
+    (ResultSender(sender), receiver)
+}
+
+impl ResultSender {
+    /// Sends `item`, waiting while the reader has [`STREAM_BUFFER_CHUNKS`] chunks it hasn't read. An error once the
+    /// reader is gone, which stops the query.
+    pub fn send(&self, item: StreamItem) -> Result<()> {
+        self.0
+            .send(item)
+            .map_err(|_| Error::new(ErrorKind::Interrupt, "The reader of the query result stopped reading"))
+    }
+}

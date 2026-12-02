@@ -702,6 +702,7 @@ pub fn user_aggregate_function(
         kind: AggregateKind::User,
         export: None,
         user: Some(UserAggregate(function)),
+        proven_no_overflow: false,
     }
 }
 

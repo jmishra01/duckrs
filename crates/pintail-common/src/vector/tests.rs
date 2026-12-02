@@ -300,4 +300,42 @@ mod copy_props {
         assert_eq!(collect(&target, 5), [b.clone(), a.clone(), b.clone(), a, b]);
         assert_eq!(target.list_size(), 1 + 2 + 1 + 2 + 1);
     }
+
+    /// A range of a source that is not flat is its rows through the selection: a dictionary, a range of one, a
+    /// constant, with NULLs and without.
+    #[test]
+    fn copies_ranges_of_sliced_sources() {
+        let values = |nulls: bool| {
+            let mut source = Vector::new(LogicalType::BIGINT, 40);
+            source.prepare_flat(40);
+            for row in 0..40 {
+                let value = match nulls && row % 7 == 3 {
+                    true => Value::null(LogicalType::BIGINT),
+                    false => Value::bigint(row as i64 * 10),
+                };
+                source.set_value(row, &value).unwrap();
+            }
+            source
+        };
+        for nulls in [false, true] {
+            let rows: Vec<u32> = (0..30).map(|i| (i * 11 + 3) % 40).collect();
+            let mut sliced = values(nulls);
+            sliced.slice(&SelectionVector::from_vec(rows), 30);
+            let constant = Vector::constant(&Value::bigint(7));
+            for (source, rows) in [(sliced.clone(), 30), (sliced.range(4, 20), 20), (constant, 30)] {
+                for (start, count, offset) in [(0, rows, 0), (5, 9, 2), (rows - 1, 1, 50)] {
+                    let mut target = Vector::new(LogicalType::BIGINT, 4);
+                    target.copy_range_from(&source, start, count, offset, StringCopy::Deep);
+                    let expected: Vec<Value> = (start..start + count).map(|row| source.get_value(row)).collect();
+                    let copied: Vec<Value> = (offset..offset + count).map(|row| target.get_value(row)).collect();
+                    assert_eq!(
+                        copied,
+                        expected,
+                        "rows {start}..{} to {offset}, NULLs {nulls}",
+                        start + count
+                    );
+                }
+            }
+        }
+    }
 }
