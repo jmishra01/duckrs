@@ -1,0 +1,18 @@
+# pintail-server configuration. Run with:  pintail-server serve --config pintail-server.toml
+
+# Where clients connect (Postgres protocol). Default 127.0.0.1:5433.
+listen = "127.0.0.1:5433"
+
+# Database `sales` is the file <data_dir>/sales.db. Leave it out to keep every database in memory.
+data_dir = "/var/lib/pintail"
+
+# Whether SQL may read and write the server's files and URLs (read_csv, COPY ... TO, ATTACH). Off by default.
+external_access = false
+
+# One entry per user. Make one with:
+#   echo 'the password' | pintail-server hash-password alice --database sales
+[[users]]
+name = "alice"
+salt = "<from hash-password>"
+salted_password = "<from hash-password>"
+databases = ["sales"]   # or ["*"] for every database
