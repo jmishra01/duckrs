@@ -475,6 +475,7 @@ pub fn optimize_timed(
             options.approximate_join_order_threshold,
             options.force_no_cross_product,
             options.build_side_probe_side,
+            options.filter_pullup,
         );
         plan = run("join_order", plan, &mut join_order::reorder_joins);
     }
