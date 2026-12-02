@@ -4385,10 +4385,8 @@ impl PhysicalAggregate {
             }
             let (ids, new_rows) = match table.find_or_create_direct(&groups)? {
                 Some(found) => found,
-                None => {
-                    let hashes = GroupTable::hash(&groups)?;
-                    table.find_or_create_runs(&groups, &hashes)?
-                }
+                // hashed there: of a run of rows with the same group, only the first is
+                None => table.find_or_create_runs(&groups)?,
             };
             state.group_count = table.len();
             self.add_groups(set, vectors, count, new_rows, state)?;
@@ -4462,10 +4460,9 @@ impl PhysicalAggregate {
         }
         state.part_groups += table.len();
         state.group_count = 0;
-        // a new table as large as the old got, whose growth counts from there; what the groups take stays counted
-        let mut fresh = GroupTable::new(state.group_values.types().to_vec())?;
-        fresh.reserve(table.len());
-        *table = fresh;
+        // the table again without groups, as large as it got, whose growth counts from there; what the groups
+        // take stays counted
+        table.clear();
         state.table_bytes = table.size_in_bytes();
         Ok(())
     }
@@ -4656,6 +4653,20 @@ impl PhysicalAggregate {
     /// The rows of a grouping set: its groups, NULL for the others, then the aggregates and the
     /// results of the GROUPING calls.
     fn set_output(&self, set: &GroupingSet, state: &AggregateSinkState, output: &mut Vec<DataChunk>) -> Result<()> {
+        match &state.table {
+            Some(table) => self.set_output_of(set, state, table.scan(), output),
+            None => self.set_output_of(set, state, state.group_values.chunks().cloned(), output),
+        }
+    }
+
+    /// [`Self::set_output`] of a state whose groups have the values `values`, in the order of their ids.
+    fn set_output_of(
+        &self,
+        set: &GroupingSet,
+        state: &AggregateSinkState,
+        values: impl Iterator<Item = DataChunk>,
+        output: &mut Vec<DataChunk>,
+    ) -> Result<()> {
         let finalize = |group: usize, count: usize| -> Result<Vec<Vector>> {
             self.aggregates
                 .iter()
@@ -4692,14 +4703,7 @@ impl PhysicalAggregate {
             return Ok(());
         }
         let mut offset = 0;
-        if let Some(table) = &state.table {
-            for chunk in table.scan() {
-                output.push(row_chunk(chunk.columns(), offset, chunk.len())?);
-                offset += chunk.len();
-            }
-            return Ok(());
-        }
-        for chunk in state.group_values.chunks() {
+        for chunk in values {
             output.push(row_chunk(chunk.columns(), offset, chunk.len())?);
             offset += chunk.len();
         }
@@ -5041,16 +5045,18 @@ impl PhysicalAggregate {
             .map(|part| source.gather(part))
             .collect();
         let hashes: Vec<u64> = ids.iter().map(|&id| source.hashes()[id]).collect();
-        self.absorb_values(into, &values, &hashes, states)
+        self.absorb_values(into, &values, &hashes, states, None)
     }
 
     /// [`Self::absorb`] of groups whose values are the rows of `values`, with `hashes` and `states` in that order.
+    /// `new_values` gets the values of the groups new to `into`, in the order of their ids: rows of `values`.
     fn absorb_values(
         &self,
         into: &mut AggregateSinkState,
         values: &[DataChunk],
         hashes: &[u64],
         states: Vec<Vec<AggregateState>>,
+        mut new_values: Option<&mut Vec<DataChunk>>,
     ) -> Result<()> {
         if into.table.is_none() {
             if into.group_count > 0 {
@@ -5063,9 +5069,24 @@ impl PhysicalAggregate {
         }
         let table = into.table.as_mut().expect("made above");
         let mut targets = Vec::with_capacity(hashes.len());
+        // per chunk, its rows and whether each is a new group, in the order of the rows: groups of threads that
+        // read different parts of a table in the order of its key are mostly those
+        let mut chunks: Vec<(usize, bool)> = Vec::with_capacity(values.len());
         let mut offset = 0;
         for chunk in values {
-            let (found, _) = table.find_or_create(chunk, &hashes[offset..offset + chunk.len()])?;
+            let (found, new_rows) = table.find_or_create(chunk, &hashes[offset..offset + chunk.len()])?;
+            let whole = new_rows.len() == chunk.len() && new_rows.iter().enumerate().all(|(i, &row)| row as usize == i);
+            if let Some(new_values) = new_values.as_deref_mut() {
+                if whole {
+                    new_values.push(chunk.clone());
+                } else if !new_rows.is_empty() {
+                    let count = new_rows.len();
+                    let mut made = chunk.clone();
+                    made.slice(&SelectionVector::from_vec(new_rows), count);
+                    new_values.push(made);
+                }
+            }
+            chunks.push((chunk.len(), whole));
             targets.extend(found);
             offset += chunk.len();
         }
@@ -5076,17 +5097,38 @@ impl PhysicalAggregate {
         for (i, (aggregate, sourced)) in self.aggregates.iter().zip(states).enumerate() {
             let kind = aggregate.function.kind;
             let merged = &mut into.states[i];
-            merged.resize(into.group_count, kind.initial_state());
+            merged.reserve(into.group_count - merged.len());
             placed.fill(false);
-            for (&target, source) in targets.iter().zip(sourced) {
-                let slot = &mut merged[target];
-                if target >= before && !std::mem::replace(&mut placed[target - before], true) {
-                    // a group new here has no state yet
-                    *slot = source;
+            let mut sourced = sourced.into_iter();
+            let mut first = 0;
+            for &(count, whole) in &chunks {
+                let targets = &targets[first..first + count];
+                first += count;
+                if whole {
+                    // the states of the chunk are those of the next groups, as they are
+                    debug_assert_eq!(targets.first().copied().unwrap_or(merged.len()), merged.len());
+                    placed[merged.len() - before..][..count].fill(true);
+                    merged.extend(sourced.by_ref().take(count));
                     continue;
                 }
-                let current = std::mem::replace(slot, kind.initial_state());
-                *slot = combine_states(kind, current, source)?;
+                for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+                    // groups get their ids in the order they are found, so a new one is mostly the next state; one
+                    // found after a later row (its entry had another group's salt) leaves a gap for those between
+                    if target >= merged.len() {
+                        merged.resize(target, kind.initial_state());
+                        placed[target - before] = true;
+                        merged.push(source);
+                        continue;
+                    }
+                    let slot = &mut merged[target];
+                    if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                        // a group new here has no state yet
+                        *slot = source;
+                        continue;
+                    }
+                    let current = std::mem::replace(slot, kind.initial_state());
+                    *slot = combine_states(kind, current, source)?;
+                }
             }
         }
         Ok(())
@@ -5131,11 +5173,15 @@ impl PhysicalAggregate {
             let mut table = GroupTable::new(types.clone())?;
             table.reserve(total);
             merged.table = Some(table);
+            merged.states.iter_mut().for_each(|states| states.reserve(total));
+            // the values of the groups in the order of their ids, as the parts had them: the table has them for
+            // comparing, and reading them back out of its rows would copy each a second time
+            let mut values = Vec::new();
             for part in parts {
-                self.absorb_values(&mut merged, &part.values, &part.hashes, part.states)?;
+                self.absorb_values(&mut merged, &part.values, &part.hashes, part.states, Some(&mut values))?;
             }
             let mut output = Vec::new();
-            self.set_output(set, &merged, &mut output)?;
+            self.set_output_of(set, &merged, values.into_iter(), &mut output)?;
             Ok(output)
         };
         let threads = std::thread::available_parallelism()
@@ -5223,7 +5269,7 @@ impl PhysicalAggregate {
     fn merge_groups(&self, state: &mut AggregateSinkState, mut local: AggregateSinkState) -> Result<()> {
         for part in std::mem::take(&mut local.parts) {
             if !part.hashes.is_empty() {
-                self.absorb_values(state, &part.values, &part.hashes, part.states)?;
+                self.absorb_values(state, &part.values, &part.hashes, part.states, None)?;
             }
         }
         // a thread that found no group of a set with groups adds nothing (a set without them has its one group)

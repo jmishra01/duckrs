@@ -756,6 +756,24 @@ fn renders_match_recognize_and_remaining_statements_like_duckdb() {
             "SELECT * FROM duckdb_external_resources(discover := true)",
         ),
         (
+            "SHOW EXTERNAL RESOURCES WITH TYPE kv",
+            "SELECT * FROM duckdb_external_resources(\"type\" := 'kv')",
+        ),
+        (
+            "SELECT * FROM (SHOW ALL EXTERNAL RESOURCES WITH TYPE 'kv')",
+            "SELECT * FROM (SELECT * FROM duckdb_external_resources(discover := true, \"type\" := 'kv'))",
+        ),
+        // `AnyAllSubqueryTail`: the subquery ends the operand, so what follows applies to the comparison
+        (
+            "SELECT x = ANY (SELECT 1) + 1, x > ALL (SELECT 1), x = ANY ((SELECT 1))",
+            "SELECT ((x = ANY(SELECT 1)) + 1), (NOT (x <= ANY(SELECT 1))), (x = ANY(SELECT 1))",
+        ),
+        // not a subquery in parentheses: an expression, whose values are unnested (`OtherOperatorExpressionTail`)
+        (
+            "SELECT x = ANY ([1]), x = ANY ((SELECT [1]) || [2])",
+            "SELECT (x = ANY(SELECT UNNEST(list_value(1)))), (x = ANY(SELECT UNNEST(((SELECT list_value(1)) || list_value(2)))))",
+        ),
+        (
             "ATTACH TO EXTERNAL RESOURCE r AS db (READ_ONLY)",
             "ATTACH TO EXTERNAL RESOURCE r AS db (read_only true);",
         ),
