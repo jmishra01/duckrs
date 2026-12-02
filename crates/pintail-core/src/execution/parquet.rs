@@ -2497,6 +2497,122 @@ pub struct PhysicalParquetScan {
     pub opened: Mutex<Vec<bool>>,
 }
 
+impl PhysicalParquetScan {
+    /// The chunk the scan gives of a batch of a file: its columns and the virtual ones, the rows the filter keeps
+    /// (`None` if it keeps none), the pushed fields, and of all that the columns the scan puts out.
+    fn batch_output(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<Option<DataChunk>> {
+        state.batch_numbers = state.row_map.as_mut().map(|map| map.take(batch.num_rows()));
+        let chunk = with_utf8_validation(self.scan.utf8_validation, || {
+            batch_chunk(&self.scan, state, batch, path)
+        })?;
+        let own_columns = chunk.column_count();
+        let mut chunk = crate::execution::multi_file::append_virtual_columns(
+            chunk,
+            &self.scan.virtual_columns,
+            path,
+            state.file,
+            &mut state.virtual_rows,
+        )?;
+        if let Some(numbers) = state.batch_numbers.take() {
+            for (at, column) in self.scan.virtual_columns.iter().enumerate() {
+                match column {
+                    crate::execution::multi_file::VirtualColumn::FileRowNumber => {
+                        *chunk.column_mut(own_columns + at) = numbers.clone();
+                    }
+                    crate::execution::multi_file::VirtualColumn::FileRowGroupNumber => {
+                        *chunk.column_mut(own_columns + at) =
+                            state.virtual_rows.row_group_numbers_of(&numbers, chunk.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(filter) = &self.filter {
+            let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
+            if matched == 0 {
+                return Ok(None);
+            }
+            if matched != chunk.len() {
+                chunk.slice(&sel, matched);
+            }
+        }
+        // the pushed fields, of the columns they are of
+        if !self.scan.extracts.is_empty() {
+            let mut columns: Vec<_> = (0..chunk.column_count()).map(|c| chunk.column(c).clone()).collect();
+            for (base, extract) in &self.scan.extracts {
+                let input = DataChunk::from_columns(vec![chunk.column(*base).clone()], chunk.len());
+                columns.push(crate::execution::expression_executor::execute(
+                    &extract.expression,
+                    &input,
+                )?);
+            }
+            chunk = DataChunk::from_columns(columns, chunk.len());
+        }
+        if let Some(output) = &self.scan.output {
+            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
+            chunk = DataChunk::from_columns(columns, chunk.len());
+        }
+        Ok(Some(chunk))
+    }
+
+    /// Morsel `index` of a parallel scan: the chunks of its row group, in order.
+    fn read_morsel(
+        &self,
+        shared: &ParallelParquetScan,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let (file, group) = shared.morsels[index];
+        let path = &self.scan.files[file];
+        if join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
+            return Ok(());
+        }
+        // a reader of the one row group, as a Top-N filter has them: the rows it gives are numbered as they are in
+        // the file
+        let mut state = ParquetScanState {
+            file,
+            ..ParquetScanState::default()
+        };
+        let logger = shared.logger.as_ref();
+        let bytes = open_file(&self.scan, self.prune.as_ref(), &mut state, path, logger, group)?;
+        self.mark_opened(file);
+        if let Some(profiler) = crate::execution::profiler::current() {
+            profiler.add_bytes_scanned(self, bytes);
+        }
+        loop {
+            let reader = state.reader.as_mut().expect("just opened");
+            let Some(batch) = guarded(path, || Ok(reader.next()))? else {
+                return Ok(());
+            };
+            let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
+            if batch.num_rows() > 0
+                && let Some(chunk) = self.batch_output(&mut state, &batch, path)?
+            {
+                emit(chunk)?;
+            }
+        }
+    }
+
+    fn mark_opened(&self, file: usize) {
+        let mut opened = self.opened.lock();
+        if opened.len() <= file {
+            opened.resize(file + 1, false);
+        }
+        opened[file] = true;
+    }
+}
+
+/// What the threads of a parallel scan share: its morsels, in the order of their rows.
+struct ParallelParquetScan {
+    /// a file and a row group of it, or the whole of a file without row groups, which is opened for what opening
+    /// it checks
+    morsels: Vec<(usize, Option<usize>)>,
+    /// the logger of the scan's row groups: the statement's, which the threads that read have no other way to
+    logger: Option<Arc<crate::logging::LogTarget>>,
+    /// the logger of the files the thread that started the scan opens, for the threads that open them
+    file_logger: Option<Arc<crate::logging::LogTarget>>,
+}
+
 impl PhysicalOperator for PhysicalParquetScan {
     fn name(&self) -> &'static str {
         "READ_PARQUET"
@@ -2541,6 +2657,49 @@ impl PhysicalOperator for PhysicalParquetScan {
         }
         (total > 0).then_some((scanned, total))
     }
+    /// `ParquetScanFunction::ParquetScanParallelStateNext`: a row group of a file is a morsel, in the order of the
+    /// files and of the row groups in them, which is the order of the rows.
+    fn parallel_source(&self) -> Option<(super::physical::SharedSourceState, usize)> {
+        // a Top-N filter rules row groups out as the rows before them tighten it, in their order
+        if top_n_filters(self.filter.as_ref()).next().is_some()
+            || !self.filter.as_ref().is_none_or(super::physical::parallel_expression)
+        {
+            return None;
+        }
+        let mut morsels = Vec::new();
+        for (file, path) in self.scan.files.iter().enumerate() {
+            // a file that can't be read gives its error where the files are read in order
+            let (metadata, _) = read_metadata(path).ok()?;
+            match metadata.num_row_groups() {
+                0 => morsels.push((file, None)),
+                groups => morsels.extend((0..groups).map(|group| (file, Some(group)))),
+            }
+        }
+        if morsels.len() < 2 {
+            return None;
+        }
+        let count = morsels.len();
+        let file_logger = crate::logging::current_file_logger();
+        let logger = self.logger.clone().or_else(|| file_logger.clone());
+        let shared = ParallelParquetScan {
+            morsels,
+            logger,
+            file_logger,
+        };
+        Some((Box::new(shared), count))
+    }
+    fn parallel_chunks(
+        &self,
+        state: &super::physical::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
+        match &shared.file_logger {
+            Some(target) => crate::logging::with_file_logging(target, || self.read_morsel(shared, index, emit)),
+            None => self.read_morsel(shared, index, emit),
+        }
+    }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut ParquetScanState = state.downcast_mut().expect("parquet scan state");
         loop {
@@ -2575,13 +2734,7 @@ impl PhysicalOperator for PhysicalParquetScan {
                     only = Some(group);
                 }
                 let bytes = open_file(&self.scan, self.prune.as_ref(), state, path, logger.as_ref(), only)?;
-                {
-                    let mut opened = self.opened.lock();
-                    if opened.len() <= state.file {
-                        opened.resize(state.file + 1, false);
-                    }
-                    opened[state.file] = true;
-                }
+                self.mark_opened(state.file);
                 if let Some(profiler) = crate::execution::profiler::current() {
                     profiler.add_bytes_scanned(self, bytes);
                 }
@@ -2590,59 +2743,9 @@ impl PhysicalOperator for PhysicalParquetScan {
             match guarded(path, || Ok(reader.next()))? {
                 Some(batch) => {
                     let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
-                    if batch.num_rows() > 0 {
-                        state.batch_numbers = state.row_map.as_mut().map(|map| map.take(batch.num_rows()));
-                        let chunk = with_utf8_validation(self.scan.utf8_validation, || {
-                            batch_chunk(&self.scan, state, &batch, path)
-                        })?;
-                        let own_columns = chunk.column_count();
-                        let mut chunk = crate::execution::multi_file::append_virtual_columns(
-                            chunk,
-                            &self.scan.virtual_columns,
-                            path,
-                            state.file,
-                            &mut state.virtual_rows,
-                        )?;
-                        if let Some(numbers) = state.batch_numbers.take() {
-                            for (at, column) in self.scan.virtual_columns.iter().enumerate() {
-                                match column {
-                                    crate::execution::multi_file::VirtualColumn::FileRowNumber => {
-                                        *chunk.column_mut(own_columns + at) = numbers.clone();
-                                    }
-                                    crate::execution::multi_file::VirtualColumn::FileRowGroupNumber => {
-                                        *chunk.column_mut(own_columns + at) =
-                                            state.virtual_rows.row_group_numbers_of(&numbers, chunk.len());
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if let Some(filter) = &self.filter {
-                            let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
-                            if matched == 0 {
-                                continue;
-                            }
-                            if matched != chunk.len() {
-                                chunk.slice(&sel, matched);
-                            }
-                        }
-                        // the pushed fields, of the columns they are of
-                        if !self.scan.extracts.is_empty() {
-                            let mut columns: Vec<_> =
-                                (0..chunk.column_count()).map(|c| chunk.column(c).clone()).collect();
-                            for (base, extract) in &self.scan.extracts {
-                                let input = DataChunk::from_columns(vec![chunk.column(*base).clone()], chunk.len());
-                                columns.push(crate::execution::expression_executor::execute(
-                                    &extract.expression,
-                                    &input,
-                                )?);
-                            }
-                            chunk = DataChunk::from_columns(columns, chunk.len());
-                        }
-                        if let Some(output) = &self.scan.output {
-                            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
-                            chunk = DataChunk::from_columns(columns, chunk.len());
-                        }
+                    if batch.num_rows() > 0
+                        && let Some(chunk) = self.batch_output(state, &batch, path)?
+                    {
                         return Ok(Some(chunk));
                     }
                 }
