@@ -9,6 +9,7 @@
 //! the lower 48 bits, where C++ has a pointer to the row; 0 is an empty entry.
 
 use pintail_common::Result;
+use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::comparison::ComparisonType;
 use pintail_common::hash::{combine_hash, hash_vector};
 use pintail_common::row::{RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
@@ -49,8 +50,12 @@ pub struct GroupTable {
     unindexed: bool,
     /// for an unindexed table with groups, the value of the last one
     last_key: i128,
-    /// for an unindexed table, its groups in stretches that each start after a [`Self::cut`]
-    stretches: Vec<Stretch>,
+    /// The groups that came in that order and were never looked up, in stretches that each start after a
+    /// [`Self::cut`]: only their values, as columns. They get their hashes and rows when a lookup needs them
+    /// ([`Self::store_ordered`]); a table that has them has no rows.
+    ordered: Vec<Stretch>,
+    /// how many groups `ordered` has
+    ordered_len: usize,
     /// whether the next new group starts a stretch
     cut: bool,
 }
@@ -60,11 +65,12 @@ pub type OrderedStretch = (std::ops::Range<usize>, (i128, i128));
 
 /// Groups of an unindexed table that came one after another: from the id `start` on, with the values `first` to
 /// `last`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Stretch {
     start: usize,
     first: i128,
     last: i128,
+    values: ColumnDataCollection,
 }
 
 /// The groups of a table by the offsets of their values from the minima of their ranges, side by side in the bits
@@ -176,29 +182,40 @@ impl GroupTable {
             direct: None,
             unindexed: true,
             last_key: 0,
-            stretches: Vec::new(),
+            ordered: Vec::new(),
+            ordered_len: 0,
             cut: false,
         })
     }
 
-    /// A table of the groups `values` with `hashes`, whose one column goes up from `first` to `last` without a
-    /// value twice: as [`Self::find_or_create_runs`] makes one of rows in that order.
-    pub fn from_ordered(
-        types: Vec<LogicalType>,
-        values: &[DataChunk],
-        hashes: Vec<u64>,
-        (first, last): (i128, i128),
-    ) -> Result<Self> {
+    /// A table of the groups `values`, each once, in rows with their hashes: none of them looked up yet.
+    pub fn from_values(types: Vec<LogicalType>, values: &[DataChunk]) -> Result<Self> {
         let mut table = Self::new(types)?;
-        table.rows.reserve(hashes.len());
         for chunk in values {
-            let rows = table.data.append(chunk);
-            table.rows.extend(rows);
+            table.store(chunk)?;
         }
-        table.hashes = hashes;
-        table.last_key = last;
-        table.stretches.push(Stretch { start: 0, first, last });
         Ok(table)
+    }
+
+    /// The rows of `chunk` as the next groups, in rows with their hashes.
+    fn store(&mut self, chunk: &DataChunk) -> Result<()> {
+        let hashes = Self::hash(chunk)?;
+        let rows = self.data.append(chunk);
+        self.rows.extend(rows);
+        self.hashes.extend(hashes);
+        Ok(())
+    }
+
+    /// The groups that were never looked up into rows with their hashes, as those of a lookup are: for what reads
+    /// the rows or the hashes of the groups ([`Self::hashes`], [`Self::gather`]).
+    pub fn store_ordered(&mut self) -> Result<()> {
+        self.ordered_len = 0;
+        for stretch in std::mem::take(&mut self.ordered) {
+            for chunk in stretch.values.chunks() {
+                self.store(chunk)?;
+            }
+        }
+        Ok(())
     }
 
     /// The groups that follow are not known to go on from those so far: the rows of another part of the input,
@@ -211,22 +228,25 @@ impl GroupTable {
     /// lookup: its stretches, as the ids of their groups with the first and the last value. `None` for a table
     /// without groups or with groups that were looked up.
     pub fn ordered_stretches(&self) -> Option<Vec<OrderedStretch>> {
-        if !self.unindexed || self.rows.is_empty() {
+        if self.ordered.is_empty() {
             return None;
         }
-        let ends = self
-            .stretches
-            .iter()
-            .skip(1)
-            .map(|next| next.start)
-            .chain([self.rows.len()]);
-        Some(
-            self.stretches
-                .iter()
-                .zip(ends)
-                .map(|(stretch, end)| (stretch.start..end, (stretch.first, stretch.last)))
-                .collect(),
-        )
+        let stretch = |stretch: &Stretch| {
+            let ids = stretch.start..stretch.start + stretch.values.len();
+            (ids, (stretch.first, stretch.last))
+        };
+        Some(self.ordered.iter().map(stretch).collect())
+    }
+
+    /// [`Self::ordered_stretches`] with the values of the groups of each, which leave the table: it has no group
+    /// after it.
+    pub fn take_ordered(&mut self) -> Option<Vec<(OrderedStretch, Vec<DataChunk>)>> {
+        let stretches = self.ordered_stretches()?;
+        self.ordered_len = 0;
+        let values = std::mem::take(&mut self.ordered)
+            .into_iter()
+            .map(|stretch| stretch.values.chunks().cloned().collect());
+        Some(stretches.into_iter().zip(values).collect())
     }
 
     /// Finds groups by their slot in `ranges` from here on, in [`Self::find_or_create_direct`]: for integer groups
@@ -308,7 +328,8 @@ impl GroupTable {
         self.data.clear();
         self.rows.clear();
         self.hashes.clear();
-        self.stretches.clear();
+        self.ordered.clear();
+        self.ordered_len = 0;
         self.cut = false;
         // an unindexed table has written no entry
         if !std::mem::replace(&mut self.unindexed, true) {
@@ -326,22 +347,24 @@ impl GroupTable {
 
     /// How many groups it has.
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.len() + self.ordered_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.len() == 0
     }
 
     /// What it takes of memory (`GetSizeInBytes`): its rows and their strings, the entries, and per group its row
     /// pointer and hash. An unindexed table counts the entries its groups take once they are looked up, which any
-    /// chunk can ask for.
+    /// chunk can ask for, and groups never looked up the rows they then take.
     pub fn size_in_bytes(&self) -> usize {
+        let groups = self.len();
         let entries = match self.unindexed {
-            true => self.entries.len().max((self.rows.len() * 2).next_power_of_two()),
+            true => self.entries.len().max((groups * 2).next_power_of_two()),
             false => self.entries.len(),
         };
-        self.data.size_in_bytes() + (entries + 2 * self.rows.len()) * std::mem::size_of::<u64>()
+        let rows = self.data.size_in_bytes() + self.ordered_len * self.data.layout().row_width();
+        rows + (entries + 2 * groups) * std::mem::size_of::<u64>()
     }
 
     /// The hash of the groups of each row of `groups` (`VectorOperations::Hash` and `CombineHash`).
@@ -368,7 +391,7 @@ impl GroupTable {
     /// The group of each row of `groups`, whose hashes are `hashes`, made where there is none yet
     /// (`FindOrCreateGroupsInternal`); and the rows that made one, in the order of their ids.
     pub fn find_or_create(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<(Vec<usize>, Vec<u32>)> {
-        self.index();
+        self.index()?;
         let count = groups.len();
         // room for every row to be new, at a load of at most a half (`ResizeThreshold`)
         if (self.rows.len() + count) * 2 > self.entries.len() {
@@ -484,41 +507,40 @@ impl GroupTable {
         let found = run_leaders(groups, &mut leaders, &mut runs, &mut order);
         // values that never go down, the first not below the last group's: each run but a first that goes on
         // from the last group is a group the table doesn't have, with no lookup
-        let ascending =
-            order.filter(|&(first, _, _)| self.unindexed && (self.rows.is_empty() || first >= self.last_key));
+        let ascending = order.filter(|&(first, _, _)| {
+            self.unindexed && self.rows.is_empty() && (self.ordered_len == 0 || first >= self.last_key)
+        });
         if let (true, Some((first, second, last))) = (found, ascending) {
-            let known = usize::from(!self.rows.is_empty() && first == self.last_key);
-            let base = self.rows.len() - known;
+            let known = usize::from(self.ordered_len > 0 && first == self.last_key);
+            let base = self.ordered_len - known;
             let new_rows = leaders[known..].to_vec();
-            let appended = if new_rows.len() == count {
-                Self::hash(groups).map(|hashes| (self.data.append(groups), hashes))
-            } else if new_rows.is_empty() {
-                Ok((Vec::new(), Vec::new()))
-            } else {
-                let mut firsts = groups.clone();
-                firsts.slice(&SelectionVector::from_vec(new_rows.clone()), new_rows.len());
-                Self::hash(&firsts).map(|hashes| (self.data.append(&firsts), hashes))
-            };
+            if !new_rows.is_empty() {
+                if self.cut || self.ordered.is_empty() {
+                    // the first new group: the second run when the first goes on from the last group
+                    self.ordered.push(Stretch {
+                        start: self.ordered_len,
+                        first: if known == 1 { second } else { first },
+                        last,
+                        values: ColumnDataCollection::new(self.data.layout().types().to_vec()),
+                    });
+                    self.cut = false;
+                }
+                let stretch = self.ordered.last_mut().expect("pushed above");
+                // only their values, side by side: no hash and no row until a lookup asks
+                if new_rows.len() == count {
+                    stretch.values.append(groups);
+                } else {
+                    let mut firsts = groups.clone();
+                    firsts.slice(&SelectionVector::from_vec(new_rows.clone()), new_rows.len());
+                    stretch.values.append(&firsts);
+                }
+                stretch.last = last;
+                self.ordered_len += new_rows.len();
+            }
+            self.last_key = last;
             let ids = runs.iter().map(|&run| base + run as usize).collect();
             self.scratch.leaders = leaders;
             self.scratch.runs = runs;
-            let (rows, hashes) = appended?;
-            if !rows.is_empty() && (self.cut || self.rows.is_empty()) {
-                // the first new group: the second run when the first goes on from the last group
-                let first = if known == 1 { second } else { first };
-                self.stretches.push(Stretch {
-                    start: self.rows.len(),
-                    first,
-                    last,
-                });
-                self.cut = false;
-            }
-            self.rows.extend(rows);
-            self.hashes.extend(hashes);
-            self.last_key = last;
-            if let Some(stretch) = self.stretches.last_mut() {
-                stretch.last = last;
-            }
             return Ok((ids, new_rows));
         }
         if !found || leaders.len() * 4 > count * 3 {
@@ -553,8 +575,8 @@ impl GroupTable {
     }
 
     /// The group of each row of `groups` that has one, without making any (`LookupGroups`).
-    pub fn find(&mut self, groups: &DataChunk, hashes: &[u64]) -> Vec<Option<usize>> {
-        self.index();
+    pub fn find(&mut self, groups: &DataChunk, hashes: &[u64]) -> Result<Vec<Option<usize>>> {
+        self.index()?;
         let count = groups.len();
         let mask = self.mask();
         let mut ids = vec![None; count];
@@ -611,7 +633,7 @@ impl GroupTable {
             }
             remaining = missed;
         }
-        ids
+        Ok(ids)
     }
 
     /// A table of at least `wanted` entries, a power of two, with every group in it again (`Resize`).
@@ -639,28 +661,37 @@ impl GroupTable {
     }
 
     /// The groups of an unindexed table into its entries, for the lookups that follow.
-    fn index(&mut self) {
-        if !std::mem::take(&mut self.unindexed) || self.rows.is_empty() {
-            return;
+    fn index(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.unindexed) {
+            return Ok(());
+        }
+        self.store_ordered()?;
+        if self.rows.is_empty() {
+            return Ok(());
         }
         if self.rows.len() * 2 > self.entries.len() {
             self.entries = vec![0; (self.rows.len() * 2).next_power_of_two()];
         }
         self.enter_all();
+        Ok(())
     }
 
     /// The values of the groups, in the order of their ids.
     pub fn scan(&self) -> impl Iterator<Item = DataChunk> + '_ {
-        self.data.scan()
+        let ordered = self.ordered.iter().flat_map(|stretch| stretch.values.chunks().cloned());
+        ordered.chain(self.data.scan())
     }
 
-    /// The hash of each group, by its id.
+    /// The hash of each group, by its id; of a table whose groups are in rows ([`Self::store_ordered`]).
     pub fn hashes(&self) -> &[u64] {
+        debug_assert!(self.ordered.is_empty(), "groups without hashes");
         &self.hashes
     }
 
-    /// The values of the groups `ids`, in that order (`TupleDataCollection::Gather`).
+    /// The values of the groups `ids`, in that order (`TupleDataCollection::Gather`); of a table whose groups are in
+    /// rows ([`Self::store_ordered`]).
     pub fn gather(&self, ids: &[usize]) -> DataChunk {
+        debug_assert!(self.ordered.is_empty(), "groups without rows");
         let rows: Vec<RowPtr> = ids.iter().map(|&id| self.rows[id]).collect();
         let types = self.data.layout().types().to_vec();
         let mut chunk = DataChunk::with_capacity(&types, rows.len().max(1));
