@@ -608,7 +608,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             types,
             children,
             remaining: Mutex::new((offset, limit)),
-            failure,
+            failure: failure.map(|failure| failure.error),
         }),
         LogicalOperatorKind::LimitPercent { percent, offset } => {
             let data = Mutex::new(ColumnDataCollection::new(types.clone()));

@@ -228,6 +228,11 @@ fn element_type(name: &str, children: &[BoundExpr]) -> Result<LogicalType> {
     let mut element = LogicalType::SQLNULL;
     for child in children {
         let ty = expression_return_type(child);
+        // the first type that is not NULL is the element's, an aggregate state's too (`ResolveTemplate`)
+        if element.id() == pintail_common::types::LogicalTypeId::SqlNull {
+            element = ty;
+            continue;
+        }
         element = try_max_logical_type(&element, &ty).ok_or_else(|| {
             let types: Vec<String> = children.iter().map(|c| c.return_type.to_string()).collect();
             binder_error(format!(
@@ -251,6 +256,11 @@ fn bind_unpivot_list(children: Vec<BoundExpr>) -> Result<BoundExpr> {
     let mut element = LogicalType::SQLNULL;
     for child in &children {
         let ty = expression_return_type(child);
+        // the first type that is not NULL is the element's, an aggregate state's too (`ResolveTemplate`)
+        if element.id() == pintail_common::types::LogicalTypeId::SqlNull {
+            element = ty;
+            continue;
+        }
         element = try_max_logical_type(&element, &ty).ok_or_else(|| {
             binder_error(format!(
                 "Cannot unpivot columns of types {element} and {ty} - an explicit cast is required"

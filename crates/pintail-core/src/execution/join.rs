@@ -1940,7 +1940,8 @@ impl PhysicalJoin {
         // `left column i = right column i` for all i, of the columns of two chunks side by side
         let width = self.conditions.len();
         let reference = |at: usize, ty: &LogicalType| BoundExpr::new(BoundExprKind::Reference(at), ty.clone());
-        let comparison = |left: &dyn Fn(&JoinCondition) -> &LogicalType, right: &dyn Fn(&JoinCondition) -> &LogicalType| {
+        let comparison = |left: &dyn Fn(&JoinCondition) -> &LogicalType,
+                          right: &dyn Fn(&JoinCondition) -> &LogicalType| {
             let children = self
                 .conditions
                 .iter()
@@ -2006,7 +2007,8 @@ impl PhysicalJoin {
             while start < total {
                 let run = (total - start).min(pintail_common::STANDARD_VECTOR_SIZE);
                 let mut columns = Self::rows_of(&left, vec![row as u32; run]).columns().to_vec();
-                columns.extend_from_slice(Self::rows_of(right, (start as u32..(start + run) as u32).collect()).columns());
+                columns
+                    .extend_from_slice(Self::rows_of(right, (start as u32..(start + run) as u32).collect()).columns());
                 let pairs = DataChunk::from_columns(columns, run);
                 let result = execute(&predicate, &pairs)?.to_unified(run);
                 if (0..run).any(|i| !result.is_valid(i)) {

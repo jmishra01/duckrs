@@ -1131,7 +1131,11 @@ pub(super) fn column_statistics(
             return None;
         }
         // a cut bound differs from its prefix, which tells it was cut (`TRUNCATED_STATS`); a cut minimum was longer
-        let mut bytes = if is_min { strings.min.clone() } else { strings.max.clone() };
+        let mut bytes = if is_min {
+            strings.min.clone()
+        } else {
+            strings.max.clone()
+        };
         match is_min {
             true if !strings.min_exact => bytes.push(0),
             false if !strings.max_exact => bytes.push(0xFF),

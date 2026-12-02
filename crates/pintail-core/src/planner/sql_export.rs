@@ -1156,12 +1156,13 @@ impl Exporter<'_> {
                 Body::Select(select)
             }
             Op::Limit { limit, offset, failure } => {
-                if failure.is_some() {
-                    return Err("A LIMIT that fails has no SQL export".into());
-                }
                 let child = self.export_child(op, 0)?;
                 let mut select = self.limitable(child);
-                select.limit = Some(self.limit_values(*limit, *offset, false)?);
+                select.limit = Some(match failure {
+                    // `ExportLimitExpression`: a LIMIT that fails when a row reaches it, as it was written
+                    Some(failure) => (failure.limit.clone(), failure.offset.clone(), false),
+                    None => self.limit_values(*limit, *offset, false)?,
+                });
                 Body::Select(select)
             }
             Op::LimitPercent { percent, offset } => {
@@ -2070,13 +2071,38 @@ impl Exporter<'_> {
                 fields: fields.clone(),
             });
         }
-        let scope = Scope::of(&select, &fields);
+        let mut scope = Scope::of(&select, &fields);
         let mut group_exprs = Vec::new();
         for g in groups {
             group_exprs.push(self.expr(&scope, g)?);
         }
         let texts: BTreeSet<String> = group_exprs.iter().map(|g| g.to_string()).collect();
-        if texts.len() != group_exprs.len() {
+        if texts.len() != group_exprs.len() && select.columns.len() == fields.len() {
+            // `stage_groups`: equal group expressions can still occupy distinct grouping-set positions, so a SELECT
+            // below computes each as a column of its own, which the groups read
+            let mut staged = select;
+            let mut staged_fields = fields.clone();
+            for (at, (expr, group)) in group_exprs.iter().zip(groups).enumerate() {
+                staged.columns.push(Column {
+                    expr: expr.clone(),
+                    kind: Kind::Computed,
+                    volatile: false,
+                    throws: false,
+                });
+                staged_fields.push(Field {
+                    binding: ColumnBinding::new(usize::MAX, at),
+                    ty: group.return_type.clone(),
+                });
+            }
+            select = self.subquery(Relation {
+                body: Body::Select(staged),
+                fields: staged_fields,
+            });
+            scope = Scope::of(&select, &fields);
+            group_exprs = (0..groups.len())
+                .map(|at| select.columns[fields.len() + at].expr.clone())
+                .collect();
+        } else if texts.len() != group_exprs.len() {
             // binding the SQL would make one group of them
             return Err("Distinct groups with the same SQL have no SQL export".into());
         }
@@ -2977,7 +3003,12 @@ impl Exporter<'_> {
                     }
                     call.into()
                 } else {
-                    system_function(&function.name, args)
+                    // an alias binds to the function it names (`ArraySliceFun::ALIAS`), whose name is its own
+                    let name = match function.name.as_str() {
+                        "array_slice" => "list_slice",
+                        name => name,
+                    };
+                    system_function(name, args)
                 }
             }
             BoundExprKind::Subquery {
@@ -3089,8 +3120,9 @@ impl Exporter<'_> {
         if preserves {
             return Ok(expr);
         }
+        // `PreserveCollation`: a value of the type, which the result is cast to
         if has_nested_collation(&e.return_type) && !matches!(e.kind, BoundExprKind::Cast { .. }) {
-            return Err("Changing nested collations requires a typed SQL representation".into());
+            return cast_to_constructed_type(&e.return_type, expr);
         }
         Ok(collate(&e.return_type, expr))
     }
@@ -3254,6 +3286,183 @@ fn representable(ty: &LogicalType) -> bool {
     ty.child_type().is_none_or(representable) && ty.struct_children().iter().all(|(_, t)| representable(t))
 }
 
+/// `ExportAggregateFunction::StateToSQL`: a state as `to_aggregate_state` of its values, with the name of its
+/// aggregate, the types of its arguments (their names where one is `ANY`, the canonical signature) and the constants
+/// they were bound to.
+fn state_to_sql(value: &Value) -> Res<Expr> {
+    let ty = value.logical_type();
+    let unsupported = || Unsupported::from("Aggregate state SQL parameters are not representable");
+    let Some((function, _, arguments, _)) = ty.aggregate_state_info() else {
+        return Err(unsupported());
+    };
+    if !ty.aggregate_state_orders().is_empty() {
+        return Err(unsupported());
+    }
+    let layout = ty.state_layout();
+    let storage = value.reinterpret(&layout).map_err(|_| unsupported())?;
+    let state = from_value(&storage)?.0;
+    let has_any = arguments.iter().any(|t| t.id() == LogicalTypeId::Any);
+    let collated = |t: &LogicalType| t.collation().is_some_and(|c| !c.is_empty()) || has_nested_collation(t);
+    let mut signature = Vec::with_capacity(arguments.len());
+    let mut constants = Vec::with_capacity(arguments.len());
+    for (at, argument) in arguments.iter().enumerate() {
+        if has_any && ((argument.id() != LogicalTypeId::Any && !representable(argument)) || collated(argument)) {
+            return Err(unsupported());
+        }
+        signature.push(if has_any {
+            Expr::constant(Literal::string(argument.to_string()))
+        } else {
+            system_function("get_type", vec![cast(argument, Expr::constant(Literal::null()), false)])
+        });
+        let constant = ty
+            .aggregate_state_constants()
+            .get(at)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| Value::null(LogicalType::SQLNULL));
+        let constant = from_value(&constant).map_err(|_| unsupported())?.0;
+        constants.push(cast(&LogicalType::new(LogicalTypeId::Variant), constant, false));
+    }
+    Ok(system_function(
+        "to_aggregate_state",
+        vec![
+            state,
+            Expr::constant(Literal::string(function.to_string())),
+            system_function("list_value", signature),
+            system_function("list_value", constants),
+        ],
+    ))
+}
+
+/// `CastToConstructedType`: `expr` cast to the type of a value of `ty`, which SQL spells with constructors.
+fn cast_to_constructed_type(ty: &LogicalType, expr: Expr) -> Res<Expr> {
+    let witness = from_value(&Value::null(ty.clone()))?.0;
+    Ok(system_function("cast_to_type", vec![expr, witness]))
+}
+
+/// `NestedValueExpression`: a value of `ty` built of the constructors of its nested types, whose arguments carry
+/// the types inside it; `None` is a value of the type that is only there for its type (a type witness), and a NULL
+/// or an empty list takes its type from a witness in a `CASE` branch that never runs.
+fn nested_value(ty: &LogicalType, value: Option<&Value>) -> Res<Expr> {
+    use LogicalTypeId as T;
+    if ty.id() != T::Tuple && representable(ty) && !has_nested_collation(ty) {
+        let value = match value {
+            Some(value) if value.logical_type() == ty => value.clone(),
+            Some(value) => value.reinterpret(ty).unwrap_or_else(|_| value.clone()),
+            None => Value::null(ty.clone()),
+        };
+        return Ok(from_value(&value)?.0);
+    }
+    let empty_list = value.is_some_and(|v| {
+        !v.is_null() && ty.id() == T::List && matches!(v.data(), ValueData::List(items) if items.is_empty())
+    });
+    if let Some(value) = value
+        && (value.is_null() || empty_list)
+    {
+        let witness = nested_value(ty, None)?;
+        let otherwise = if empty_list {
+            system_function("list_value", Vec::new())
+        } else {
+            Expr::constant(Literal::null())
+        };
+        return Ok(ExprKind::Case {
+            checks: vec![(Expr::constant(Literal::boolean(false)), witness)],
+            else_expr: Box::new(otherwise),
+        }
+        .into());
+    }
+    let with_alias = |expr: Expr| {
+        if ty.alias().is_some() {
+            cast(ty, expr, false)
+        } else {
+            expr
+        }
+    };
+    let children = |value: Option<&Value>| -> Option<Vec<Value>> {
+        match value.map(Value::data) {
+            Some(ValueData::List(items)) | Some(ValueData::Struct(items)) => Some(items.clone()),
+            _ => None,
+        }
+    };
+    match ty.id() {
+        T::Map => {
+            let (key_type, value_type) = match ty.struct_children() {
+                [(_, key), (_, value)] => (key.clone(), value.clone()),
+                _ => match ty.child_type().map(|entry| entry.struct_children().to_vec()) {
+                    Some(pair) if pair.len() == 2 => (pair[0].1.clone(), pair[1].1.clone()),
+                    _ => return Err("The nested value type has no SQL constructor".into()),
+                },
+            };
+            let (mut keys, mut values) = (Vec::new(), Vec::new());
+            for entry in children(value).unwrap_or_default() {
+                let ValueData::Struct(pair) = entry.data() else {
+                    return Err("A MAP entry that is not a pair".into());
+                };
+                keys.push(pair[0].clone());
+                values.push(pair[1].clone());
+            }
+            let keys = Value::list(key_type, keys).map_err(|e| e.to_string())?;
+            let values = Value::list(value_type, values).map_err(|e| e.to_string())?;
+            Ok(with_alias(system_function(
+                "map",
+                vec![from_value(&keys)?.0, from_value(&values)?.0],
+            )))
+        }
+        // a UNION of one member: that member, by its name
+        T::Union if ty.struct_children().len() == 2 => {
+            let (name, member_type) = &ty.struct_children()[1];
+            let member = children(value).and_then(|fields| fields.get(1).cloned());
+            let child = nested_value(member_type, member.as_ref())?;
+            let mut function = FunctionExpr::new("union_value", Vec::new());
+            function.name.qualification = vec!["system".into(), "main".into()];
+            function.args = vec![FunctionArgument {
+                name: name.clone(),
+                expr: child.with_alias(name.clone()),
+            }];
+            Ok(with_alias(function.into()))
+        }
+        T::Struct | T::Tuple => {
+            let unnamed = ty.id() == T::Tuple;
+            let items = children(value);
+            let mut args = Vec::new();
+            for (at, (name, child_type)) in ty.struct_children().iter().enumerate() {
+                let child = nested_value(child_type, items.as_ref().and_then(|items| items.get(at)))?;
+                args.push(if unnamed {
+                    FunctionArgument::positional(child)
+                } else {
+                    FunctionArgument {
+                        name: name.clone(),
+                        expr: child.with_alias(name.clone()),
+                    }
+                });
+            }
+            let mut function = FunctionExpr::new(if unnamed { "row" } else { "struct_pack" }, Vec::new());
+            function.name.qualification = vec!["system".into(), "main".into()];
+            function.args = args;
+            Ok(with_alias(function.into()))
+        }
+        T::List | T::Array => {
+            let child_type = ty.child_type().ok_or("The nested value type has no SQL constructor")?;
+            let items: Vec<Option<Value>> = match children(value) {
+                Some(items) => items.into_iter().map(Some).collect(),
+                None if ty.id() == T::Array => vec![None; ty.array_size().unwrap_or(0) as usize],
+                None => vec![None],
+            };
+            let args = items
+                .iter()
+                .map(|item| nested_value(child_type, item.as_ref()))
+                .collect::<Res<Vec<_>>>()?;
+            let name = if ty.id() == T::Array {
+                "array_value"
+            } else {
+                "list_value"
+            };
+            Ok(with_alias(system_function(name, args)))
+        }
+        _ => Err("The nested value type has no SQL constructor".into()),
+    }
+}
+
 fn from_value(value: &Value) -> Res<(Expr, bool)> {
     use LogicalTypeId as T;
     let ty = value.logical_type();
@@ -3267,7 +3476,7 @@ fn from_value(value: &Value) -> Res<(Expr, bool)> {
         }
     }
     if ty.is_aggregate_state() {
-        return Err("Aggregate state SQL parameters are not representable".into());
+        return Ok((state_to_sql(value)?, true));
     }
     if ty.id() == T::Varchar && ty.collation().is_some_and(|c| !c.is_empty()) {
         let plain = value.reinterpret(&LogicalType::VARCHAR).map_err(|e| e.to_string())?;
@@ -3275,15 +3484,16 @@ fn from_value(value: &Value) -> Res<(Expr, bool)> {
         let expr = cast(&LogicalType::VARCHAR, expr, false);
         return Ok((collate(ty, expr), true));
     }
+    // `RequiresTypeWitness`: a cast cannot keep a collation inside the type, so the value is built of constructors
     if has_nested_collation(ty) {
-        return Err("The nested value type has no SQL constructor".into());
+        return Ok((nested_value(ty, Some(value))?, true));
     }
     if let ValueData::Bytes(bytes) = value.data()
         && bytes.len() > MAX_VALUE_BYTES
     {
         return Err("The value is too large to spell".into());
     }
-    if value.is_null() {
+    if value.is_null() && !(ty.id() == T::Geometry && ty.crs().is_some()) {
         if ty.id() == T::SqlNull {
             return Ok((Expr::constant(Literal::null()), true));
         }
@@ -3378,7 +3588,34 @@ fn from_value(value: &Value) -> Res<(Expr, bool)> {
             );
             Ok((cast(ty, map, false), true))
         }
-        (T::Geometry, _) if ty.crs().is_some() => Err("A GEOMETRY of a CRS has no SQL constructor".into()),
+        // `GeometryExpression`: the geometry of no CRS with `st_setcrs`, whose result has the CRS
+        (T::Geometry, _) if let Some(crs) = ty.crs() => {
+            let plain = LogicalType::geometry(None);
+            let base = if value.is_null() {
+                cast(
+                    &plain,
+                    Expr::constant(Literal::string("GEOMETRYCOLLECTION EMPTY".to_string())),
+                    false,
+                )
+            } else {
+                string_cast(&value.reinterpret(&plain).map_err(|e| e.to_string())?)?.0
+            };
+            let result = system_function(
+                "st_setcrs",
+                vec![base, Expr::constant(Literal::string(crs.definition.clone()))],
+            );
+            if value.is_null() {
+                return Ok((
+                    ExprKind::Case {
+                        checks: vec![(Expr::constant(Literal::boolean(false)), result)],
+                        else_expr: Box::new(Expr::constant(Literal::null())),
+                    }
+                    .into(),
+                    true,
+                ));
+            }
+            Ok((result, true))
+        }
         (T::Enum, _) if ty.enum_values().is_empty() => Err("The nested value type has no SQL constructor".into()),
         (T::Enum, _) if ty.alias().is_none() && ty.enum_values().len() > MAX_ENUM_VALUES => {
             Err("The ENUM type is too large to spell".into())
