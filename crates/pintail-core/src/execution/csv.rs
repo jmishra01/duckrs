@@ -7,7 +7,7 @@
 
 use super::csv_sniffer::{Parsing, can_cast, line_size_error, numeric_text, sniff};
 pub use super::csv_state_machine::Dialect;
-use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ValueScanner, skip_rows};
+use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ScannedInto, ValueScanner, skip_rows};
 use super::file_system::{Compression, read_file};
 use crate::catalog::TableCatalogEntry;
 use crate::function::cast::{CastMode, cast_vector};
@@ -1303,6 +1303,23 @@ fn unterminated_field(line: &[u8], dialect: &Dialect) -> Option<(usize, usize)> 
 
 /// The next rows of `data`, typed; `None` past its last. With a `margin`, a row starts only with that many bytes of
 /// `data` after it, as `data` is a buffer of a file that goes on.
+/// The rows of a chunk being read: their values one row after the other, and where each row ends.
+struct FlatRows<'r, 'a> {
+    fields: &'r [Field<'a>],
+    ends: &'r [usize],
+}
+
+impl<'r, 'a> FlatRows<'r, 'a> {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn row(&self, row: usize) -> &'r [Field<'a>] {
+        let from = if row == 0 { 0 } else { self.ends[row - 1] };
+        &self.fields[from..self.ends[row]]
+    }
+}
+
 fn read_rows(
     data: &[u8],
     scan: &CsvScanData,
@@ -1315,22 +1332,27 @@ fn read_rows(
     let strict = file.dialect.strict;
     let empty_is_null = scan.options.null_strs.iter().any(String::is_empty);
     loop {
-        let mut rows: Vec<Vec<Field<'_>>> = Vec::with_capacity(CHUNK_ROWS);
+        // the values of the rows, one row after the other, and where each row ends
+        let mut fields: Vec<Field<'_>> = Vec::with_capacity(CHUNK_ROWS * file.columns.max(1));
+        let mut ends: Vec<usize> = Vec::with_capacity(CHUNK_ROWS);
         let mut spans = Vec::with_capacity(CHUNK_ROWS);
         let mut doomed = Vec::with_capacity(CHUNK_ROWS);
         // the errors of these rows go in by line, those of a line together, as the scanner meets them
         let rejects_start = state.rejects.len();
-        while rows.len() < CHUNK_ROWS {
+        while ends.len() < CHUNK_ROWS {
+            // the values of a row start where those of the row before end; a row that was not kept leaves none
+            let base = ends.last().copied().unwrap_or(0);
+            fields.truncate(base);
             let scanner = state.scanner.as_mut().expect("a scan has a scanner");
             let before = scanner.machine.position;
             if margin.is_some_and(|margin| data.len() - before < margin) {
                 break;
             }
             // `prior`: the line of a row whose unquoted value was already reported, rescanned to check the rest
-            let (row, prior) = match scanner.next(data) {
+            let ((row_start, row_end), prior) = match scanner.next_into(data, &mut fields) {
                 None => break,
-                Some(Scanned::Row(row)) => (row, None),
-                Some(Scanned::EmptyLine) => {
+                Some(ScannedInto::Row { start, end }) => ((start, end), None),
+                Some(ScannedInto::EmptyLine) => {
                     let position = scanner.machine.position;
                     state.line += count_lines(data, before, position);
                     if file.columns == 1 && empty_is_null {
@@ -1346,12 +1368,13 @@ fn read_rows(
                             start: before,
                             end: before,
                         });
-                        rows.push(vec![field]);
+                        fields.push(field);
+                        ends.push(fields.len());
                         doomed.push(false);
                     }
                     continue;
                 }
-                Some(Scanned::Unterminated) => {
+                Some(ScannedInto::Unterminated) => {
                     let fixes = format!(
                         "Possible fixes:\n{}* Enable ignore errors (ignore_errors=true) to skip this row\n* Set quote \
                          to empty or to a different value (e.g., quote='')\n",
@@ -1371,11 +1394,15 @@ fn read_rows(
                     // `StringValueScanner`: the scanner goes on past the quote to the end of the line, whose other
                     // values are checked too, so their errors are reported with it; the row does not stay
                     match unquoted_row(data, file, before) {
-                        Some(row) => (row, Some(line)),
+                        Some(row) => {
+                            let at = (row.start, row.end);
+                            fields.extend(row.fields);
+                            (at, Some(line))
+                        }
                         None => continue,
                     }
                 }
-                Some(Scanned::Invalid) => {
+                Some(ScannedInto::Invalid) => {
                     let fixes = if scan.options.strict_mode {
                         format!("Possible fixes:\n{}", strict_fix(scan))
                     } else {
@@ -1399,27 +1426,26 @@ fn read_rows(
             let (position, span) = match prior {
                 // (`bad_line` took the scanner past it and counted its lines)
                 Some(line) => (
-                    row.end,
+                    row_end,
                     RowSpan {
                         line,
-                        start: row.start,
-                        end: row.end,
+                        start: row_start,
+                        end: row_end,
                     },
                 ),
                 None => {
                     let position = state.scanner.as_ref().expect("a scan has a scanner").machine.position;
                     let span = RowSpan {
-                        line: state.line + count_lines(data, before, row.start.max(before)) + 1,
-                        start: row.start,
-                        end: row.end,
+                        line: state.line + count_lines(data, before, row_start.max(before)) + 1,
+                        start: row_start,
+                        end: row_end,
                     };
                     state.line += count_lines(data, before, position);
                     (position, span)
                 }
             };
-            let mut row_fields = row.fields;
             // (the comment lines skipped before the row are not part of its line)
-            let first_value = row_fields
+            let first_value = fields[base..]
                 .first()
                 .map_or(span.start, |f| f.offset)
                 .clamp(span.start, data.len());
@@ -1459,9 +1485,9 @@ fn read_rows(
                 doomed_row = true;
             }
             // (most values are ASCII, which needs no decoding to know it is UTF-8)
-            let invalid: Vec<usize> = (0..row_fields.len())
+            let invalid: Vec<usize> = (0..fields[base..].len())
                 .filter(|&f| {
-                    let text = &row_fields[f].text;
+                    let text = &fields[base..][f].text;
                     !text.is_ascii() && std::str::from_utf8(text).is_err()
                 })
                 .collect();
@@ -1489,9 +1515,9 @@ fn read_rows(
                     if varchar {
                         // (reported once: what is left of the value reads as NULL, and is not cast again)
                         if let Some(null) = scan.options.null_strs.first().filter(|n| !n.starts_with('\\')) {
-                            row_fields[field].text = std::borrow::Cow::Owned(null.as_bytes().to_vec());
-                            row_fields[field].quoted = false;
-                            row_fields[field].escaped = false;
+                            fields[base..][field].text = std::borrow::Cow::Owned(null.as_bytes().to_vec());
+                            fields[base..][field].quoted = false;
+                            fields[base..][field].escaped = false;
                         }
                         reject(
                             scan,
@@ -1500,7 +1526,7 @@ fn read_rows(
                                 file: state.file,
                                 line: span.line,
                                 row_position: span.start + 1,
-                                position: Some(row_fields[field].offset + 1),
+                                position: Some(fields[base..][field].offset + 1),
                                 column: Some(field + 1),
                                 column_name: column.and_then(|c| scan.names.get(c)).cloned(),
                                 kind: "INVALID ENCODING",
@@ -1509,22 +1535,22 @@ fn read_rows(
                             },
                         );
                     }
-                    if std::str::from_utf8(&row_fields[field].text).is_err() {
-                        let valid = make_valid(&row_fields[field].text, '?');
-                        row_fields[field].text = std::borrow::Cow::Owned(valid.into_bytes());
+                    if std::str::from_utf8(&fields[base..][field].text).is_err() {
+                        let valid = make_valid(&fields[base..][field].text, '?');
+                        fields[base..][field].text = std::borrow::Cow::Owned(valid.into_bytes());
                     }
                 }
                 doomed_row = true;
             }
             // a NULL as the first value too many is no value (`HandleTooManyColumnsError`)
-            let trailing = row_fields.len() == file.columns + 1
-                && row_fields
+            let trailing = fields[base..].len() == file.columns + 1
+                && fields[base..]
                     .last()
                     .is_some_and(|f| is_null(f, &scan.options, &file.dialect));
-            if trailing || (!strict && row_fields.len() > file.columns) {
-                row_fields.truncate(file.columns);
+            if trailing || (!strict && fields[base..].len() > file.columns) {
+                fields.truncate(base + file.columns);
             }
-            let found = row_fields.len();
+            let found = fields[base..].len();
             if found != file.columns && !(padding && found < file.columns) {
                 let message = format!("Expected Number of Columns: {} Found: {found}", file.columns);
                 if !ignore {
@@ -1556,7 +1582,11 @@ fn read_rows(
                     let (kind, column_name, position) = if missing {
                         ("MISSING COLUMNS", scan.names.get(column).cloned(), span.end)
                     } else {
-                        ("TOO MANY COLUMNS", None, row_fields[column].offset.saturating_sub(1))
+                        (
+                            "TOO MANY COLUMNS",
+                            None,
+                            fields[base..][column].offset.saturating_sub(1),
+                        )
                     };
                     let shown = if missing { column } else { column + 1 };
                     reject(
@@ -1575,31 +1605,49 @@ fn read_rows(
                         },
                     );
                 }
-                rows.push(row_fields);
+                ends.push(fields.len());
                 spans.push(span);
                 doomed.push(true);
                 continue;
             }
-            rows.push(row_fields);
+            ends.push(fields.len());
             spans.push(span);
             doomed.push(doomed_row);
         }
-        if rows.is_empty() {
+        if ends.is_empty() {
             return Ok(None);
         }
         loop {
-            match typed_chunk(data, &rows, scan, file, &spans, &doomed, state)? {
+            match typed_chunk(
+                data,
+                &FlatRows {
+                    fields: &fields,
+                    ends: &ends,
+                },
+                scan,
+                file,
+                &spans,
+                &doomed,
+                state,
+            )? {
                 Typed::Chunk(chunk) => {
                     state.rejects[rejects_start..].sort_by_key(|reject| (reject.file, reject.line));
                     return Ok(Some(chunk));
                 }
                 Typed::Reject(bad) => {
                     for &row in bad.iter().rev() {
-                        rows.remove(row);
+                        // the values of the row go, and the rows after it end that many values sooner
+                        let from = if row == 0 { 0 } else { ends[row - 1] };
+                        let gone = ends[row] - from;
+                        fields.drain(from..ends[row]);
+                        ends.remove(row);
+                        for end in &mut ends[row..] {
+                            *end -= gone;
+                        }
                         spans.remove(row);
                         doomed.remove(row);
                     }
-                    if rows.is_empty() {
+                    if ends.is_empty() {
                         state.rejects[rejects_start..].sort_by_key(|reject| (reject.file, reject.line));
                         break;
                     }
@@ -1708,7 +1756,7 @@ enum Typed {
 
 fn typed_chunk(
     data: &[u8],
-    rows: &[Vec<Field<'_>>],
+    rows: &FlatRows<'_, '_>,
     scan: &CsvScanData,
     file: &CsvFile,
     spans: &[RowSpan],
@@ -1729,7 +1777,9 @@ fn typed_chunk(
             result.push(Vector::constant_null(ty.clone()));
             continue;
         }
-        let fields: Vec<_> = rows.iter().map(|row| column.and_then(|c| row.get(c))).collect();
+        let fields: Vec<_> = (0..count)
+            .map(|row| column.and_then(|c| rows.row(row).get(c)))
+            .collect();
         let mut strings = varchar_vector(&fields, &scan.options, &file.dialect)?;
         if scan.force_not_null.get(index).copied().unwrap_or(false) {
             for row in 0..count {
