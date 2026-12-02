@@ -272,6 +272,87 @@ fn omitted_projection(op: &mut LogicalOperator) -> Option<LogicalOperator> {
 }
 
 /// [`create_plan`] once the join filters are in place.
+/// The aggregates C++ updates a state with for a run of rows at once (`GetStateClusterUpdateCallback`), which a
+/// partitioned aggregate needs.
+const CLUSTER_UPDATE_AGGREGATES: &[&str] = &[
+    "count",
+    "count_star",
+    "min",
+    "max",
+    "first",
+    "last",
+    "any_value",
+    "arbitrary",
+    "sum",
+    "sum_no_overflow",
+    "product",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+];
+
+/// `CanUsePartitionedAggregate`: one grouping set, no DISTINCT, aggregates of runs of rows, and groups that each
+/// file of the scan below has one value of.
+fn partitioned_aggregate(op: &LogicalOperator) -> bool {
+    let LogicalOperatorKind::Aggregate {
+        groups,
+        aggregates,
+        grouping_sets,
+        grouping_functions,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    if groups.is_empty() || grouping_sets.len() > 1 || !grouping_functions.is_empty() {
+        return false;
+    }
+    if aggregates
+        .iter()
+        .any(|a| a.distinct || !CLUSTER_UPDATE_AGGREGATES.contains(&a.function.name.as_str()))
+    {
+        return false;
+    }
+    let mut columns = Vec::with_capacity(groups.len());
+    for group in groups {
+        let crate::planner::expression::BoundExprKind::Reference(at) = group.kind else {
+            return false;
+        };
+        columns.push(at);
+    }
+    op.children.len() == 1 && single_value_partitions(&op.children[0], columns)
+}
+
+/// `HasSingleValuePartitions`: whether each file of the scan below `op` has one value of its output columns
+/// `columns`, followed through projections and filters (`MultiFileReader::GetPartitionInfo`: they are hive
+/// partitions).
+fn single_value_partitions(op: &LogicalOperator, columns: Vec<usize>) -> bool {
+    use crate::planner::expression::BoundExprKind;
+    match &op.kind {
+        LogicalOperatorKind::Projection { expressions, .. } => {
+            let mut below = Vec::with_capacity(columns.len());
+            for column in columns {
+                match expressions.get(column).map(|e| &e.kind) {
+                    Some(BoundExprKind::Reference(at)) => below.push(*at),
+                    _ => return false,
+                }
+            }
+            op.children.len() == 1 && single_value_partitions(&op.children[0], below)
+        }
+        LogicalOperatorKind::Filter { .. } => {
+            op.children.len() == 1 && single_value_partitions(&op.children[0], columns)
+        }
+        LogicalOperatorKind::ParquetScan { scan, .. } => columns.iter().all(|&column| {
+            let at = match &scan.output {
+                Some(output) => output.get(column).copied(),
+                None => Some(column),
+            };
+            at.and_then(|at| scan.hive_column(at)).is_some()
+        }),
+        _ => false,
+    }
+}
+
 fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     if matches!(op.kind, LogicalOperatorKind::ColumnSelect { .. }) {
         return create_column_select(op);
@@ -287,6 +368,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
         return create_physical(child);
     }
     let types = op.types();
+    let partitioned = partitioned_aggregate(&op);
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {
@@ -507,6 +589,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 let mut aggregate =
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
                 aggregate.perfect_hash = perfect_hash;
+                aggregate.partitioned = partitioned;
                 Box::new(aggregate)
             }
         },
