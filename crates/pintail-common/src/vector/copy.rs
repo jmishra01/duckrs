@@ -34,6 +34,9 @@ impl Vector {
             source.physical_type(),
             PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
         );
+        if fixed && source.vector_type() != super::VectorType::Flat && source.logical_type() == self.logical_type() {
+            return self.copy_selected_range(source, start, count, target_offset);
+        }
         if !(fixed || shared_strings)
             || source.vector_type() != super::VectorType::Flat
             || source.logical_type() != self.logical_type()
@@ -83,6 +86,62 @@ impl Vector {
             _ => {
                 let sel = SelectionVector::from_vec((start..start + count).map(|i| i as u32).collect());
                 self.copy_from(source, &sel, count, target_offset, strings);
+            }
+        }
+    }
+
+    /// [`Self::copy_range_from`] of a fixed-width source that is not flat (a dictionary, a constant): the rows
+    /// are read through its selection, whose kind is looked at once rather than per row.
+    fn copy_selected_range(&mut self, source: &Vector, start: usize, count: usize, target_offset: usize) {
+        let end = target_offset + count;
+        if self.capacity() < end {
+            self.resize(end.next_power_of_two());
+        }
+        let u = source.to_unified(start + count);
+        if !(u.validity.all_valid() && self.validity().all_valid()) {
+            for i in 0..count {
+                let valid = u.validity.is_valid(u.sel.get(start + i));
+                self.validity_mut().set(target_offset + i, valid);
+            }
+        }
+        macro_rules! copy {
+            ($t:ty) => {{
+                let input = u.data::<$t>();
+                let out = &mut self.data_mut::<$t>()[target_offset..end];
+                let mut gather = |rows: &[u32]| {
+                    for (value, &row) in out.iter_mut().zip(rows) {
+                        *value = input[row as usize];
+                    }
+                };
+                match &u.sel {
+                    SelectionVector::Identity => out.copy_from_slice(&input[start..start + count]),
+                    SelectionVector::Zero => out.fill(input[0]),
+                    SelectionVector::Explicit(rows) => gather(&rows[start..start + count]),
+                    SelectionVector::Window {
+                        indices,
+                        start: first,
+                    } => gather(&indices[first + start..first + start + count]),
+                }
+            }};
+        }
+        match self.physical_type() {
+            PhysicalType::Bool => copy!(bool),
+            PhysicalType::Int8 => copy!(i8),
+            PhysicalType::Int16 => copy!(i16),
+            PhysicalType::Int32 => copy!(i32),
+            PhysicalType::Int64 => copy!(i64),
+            PhysicalType::Int128 => copy!(i128),
+            PhysicalType::UInt8 => copy!(u8),
+            PhysicalType::UInt16 => copy!(u16),
+            PhysicalType::UInt32 => copy!(u32),
+            PhysicalType::UInt64 => copy!(u64),
+            PhysicalType::UInt128 => copy!(u128),
+            PhysicalType::Float => copy!(f32),
+            PhysicalType::Double => copy!(f64),
+            PhysicalType::Interval => copy!(Interval),
+            _ => {
+                let sel = SelectionVector::from_vec((start..start + count).map(|i| i as u32).collect());
+                self.copy_from(source, &sel, count, target_offset, StringCopy::Deep);
             }
         }
     }

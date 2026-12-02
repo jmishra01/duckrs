@@ -137,3 +137,25 @@ fn implied_equalities_keep_the_rows() {
         assert_eq!(rows(&mut actual, query), rows(&mut expected, query), "{query}");
     }
 }
+
+/// TPC-H Q21's shape: a NOT EXISTS with `<>` under an EXISTS with `<>`. The EXISTS is a MARK join by
+/// the time the NOT EXISTS loses its distinct values, and the outer column it compares is never NULL
+/// through it, so the NOT EXISTS too becomes an ANTI join without a `DELIM_JOIN`.
+#[test]
+fn not_exists_above_an_exists_loses_the_distinct_values() {
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    c.query(
+        "CREATE TABLE l (k BIGINT NOT NULL, s BIGINT NOT NULL, late BOOLEAN NOT NULL); \
+         INSERT INTO l SELECT i // 4, i * 7 % 11, i % 3 = 0 FROM range(40000) r(i)",
+    )
+    .unwrap();
+    let query = "SELECT count(*), sum(l1.s) FROM l l1 WHERE l1.late \
+                 AND EXISTS (SELECT 1 FROM l l2 WHERE l2.k = l1.k AND l2.s <> l1.s) \
+                 AND NOT EXISTS (SELECT 1 FROM l l3 WHERE l3.k = l1.k AND l3.s <> l1.s AND l3.late)";
+    let plan = rows(&mut c, &format!("EXPLAIN {query}")).concat().concat();
+    assert!(!plan.to_uppercase().contains("DELIM"), "{plan}");
+    let deliminated = rows(&mut c, query);
+    c.query("SET disabled_optimizers='deliminator'").unwrap();
+    assert_eq!(deliminated, rows(&mut c, query));
+}
