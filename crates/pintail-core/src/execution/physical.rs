@@ -3921,7 +3921,10 @@ struct AggregateSinkState {
     /// by partition of their hash, the groups of tables that went out, with their states
     /// (`PartitionedTupleData` of `RadixPartitionedHashTable`): empty, or one per merge partition
     parts: Vec<Vec<PartData>>,
-    /// how many groups `parts` has, some of them the same group
+    /// the groups of tables that went out in the order of their value, with their states: not in partitions,
+    /// as runs of several threads that share no group need no lookup to be put together
+    runs: Vec<OrderedRun>,
+    /// how many groups `parts` and `runs` have, some of them the same group
     part_groups: usize,
 }
 
@@ -3947,6 +3950,7 @@ impl AggregateSinkState {
             table_bytes: 0,
             may_flush: false,
             parts: Vec::new(),
+            runs: Vec::new(),
             part_groups: 0,
         }
     }
@@ -3960,6 +3964,17 @@ impl AggregateSinkState {
 /// The groups of one merge partition that a table of a thread had: their values, hashes and states.
 #[derive(Debug)]
 struct PartData {
+    values: Vec<DataChunk>,
+    hashes: Vec<u64>,
+    /// per aggregate, the states of the groups, in the order of the values
+    states: Vec<Vec<AggregateState>>,
+}
+
+/// The groups of a table of a thread whose one group column went up row by row (a table read in the order of its
+/// key): their values, each once and above the one before it, from the first to the last of `range`.
+#[derive(Debug)]
+struct OrderedRun {
+    range: (i128, i128),
     values: Vec<DataChunk>,
     hashes: Vec<u64>,
     /// per aggregate, the states of the groups, in the order of the values
@@ -4435,14 +4450,48 @@ impl PhysicalAggregate {
     }
 
     /// Moves the groups of the table of `state` to their partitions in `parts` with their states, and starts
-    /// the table again (`AbandonInternal`): their values are read out while the table is still in the caches.
+    /// the table again (`AbandonInternal`): their values are read out while the table is still in the caches. The
+    /// groups of a table in the order of its value stay together, as a run.
     fn flush_table(&self, state: &mut AggregateSinkState) -> Result<()> {
         let Some(table) = state.table.as_mut().filter(|table| !table.is_empty()) else {
             return Ok(());
         };
+        let mut states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
+        match table.ordered_stretches() {
+            Some(stretches) => {
+                // a run per stretch, from the last, whose states are the end of the lists
+                let first = state.runs.len();
+                for (ids, range) in stretches.into_iter().rev() {
+                    let ids: Vec<usize> = ids.collect();
+                    state.runs.push(OrderedRun {
+                        range,
+                        values: ids
+                            .chunks(STANDARD_VECTOR_SIZE)
+                            .map(|batch| table.gather(batch))
+                            .collect(),
+                        hashes: table.hashes()[ids[0]..ids[0] + ids.len()].to_vec(),
+                        states: states.iter_mut().map(|states| states.split_off(ids[0])).collect(),
+                    });
+                }
+                state.runs[first..].reverse();
+            }
+            None => self.partition_table(table, states, &mut state.parts),
+        }
+        state.part_groups += table.len();
+        state.group_count = 0;
+        // the table again without groups, as large as it got, whose growth counts from there; what the groups
+        // take stays counted
+        table.clear();
+        state.table_bytes = table.size_in_bytes();
+        Ok(())
+    }
+
+    /// The groups of `table`, whose states per aggregate are `states`, into `parts` by the partition of their hash:
+    /// a piece per partition.
+    fn partition_table(&self, table: &GroupTable, states: Vec<Vec<AggregateState>>, parts: &mut Vec<Vec<PartData>>) {
         let partitions = merge_partitions();
-        if state.parts.is_empty() {
-            state.parts = (0..partitions).map(|_| Vec::new()).collect();
+        if parts.is_empty() {
+            *parts = (0..partitions).map(|_| Vec::new()).collect();
         }
         let partition_of: Vec<u32> = table
             .hashes()
@@ -4476,24 +4525,16 @@ impl PhysicalAggregate {
                 piece
             })
             .collect();
-        let states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
         for (i, states) in states.into_iter().enumerate() {
             for (s, &partition) in states.into_iter().zip(&partition_of) {
                 pieces[partition as usize].states[i].push(s);
             }
         }
-        for (parts, piece) in state.parts.iter_mut().zip(pieces) {
+        for (parts, piece) in parts.iter_mut().zip(pieces) {
             if !piece.hashes.is_empty() {
                 parts.push(piece);
             }
         }
-        state.part_groups += table.len();
-        state.group_count = 0;
-        // the table again without groups, as large as it got, whose growth counts from there; what the groups
-        // take stays counted
-        table.clear();
-        state.table_bytes = table.size_in_bytes();
-        Ok(())
     }
 
     /// Whether the groups of a state can be found in a [`GroupTable`] while rows come in: one grouping set, and
@@ -4809,6 +4850,11 @@ impl PhysicalOperator for PhysicalAggregate {
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if !self.in_morsel_order() {
+            // the groups of the next morsel are not known to go on from those of this one
+            let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+            for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
+                table.cut();
+            }
             return Ok(());
         }
         // the morsel's sums apart, to be added in the order of the morsels rather than of the threads
@@ -5169,11 +5215,41 @@ impl PhysicalAggregate {
     fn merge_parts(&self, locals: Vec<AggregateSinkState>) -> Result<Vec<DataChunk>> {
         let set = &self.grouping_sets[0];
         let types = locals[0].group_values.types().to_vec();
-        let partitions = locals.iter().map(|local| local.parts.len()).max().unwrap_or(0);
+        let partitions = merge_partitions();
         let mut by_partition: Vec<Vec<PartData>> = (0..partitions).map(|_| Vec::new()).collect();
+        let mut runs: Vec<OrderedRun> = Vec::new();
         for local in locals {
             for (p, parts) in local.parts.into_iter().enumerate() {
                 by_partition[p].extend(parts);
+            }
+            runs.extend(local.runs);
+        }
+        if !runs.is_empty() {
+            // in the order of their values, each run ends where the next starts or before it when no two have a
+            // group in common but that one
+            runs.sort_by_key(|run| run.range);
+            let apart = runs.windows(2).all(|pair| pair[0].range.1 <= pair[1].range.0);
+            if apart && by_partition.iter().all(Vec::is_empty) {
+                return self.merge_runs(runs, &types);
+            }
+            // runs that overlap, or groups in partitions besides: the runs into partitions too, on threads
+            let types = &types;
+            let pieces = super::workers::run_all(
+                runs.into_iter()
+                    .map(|run| {
+                        move || -> Result<Vec<Vec<PartData>>> {
+                            let table = GroupTable::from_ordered(types.clone(), &run.values, run.hashes, run.range)?;
+                            let mut parts = Vec::new();
+                            self.partition_table(&table, run.states, &mut parts);
+                            Ok(parts)
+                        }
+                    })
+                    .collect(),
+            );
+            for parts in pieces {
+                for (p, parts) in parts?.into_iter().enumerate() {
+                    by_partition[p].extend(parts);
+                }
             }
         }
         // adjacent partitions together until they have enough groups for a table of their own; a group is in one
@@ -5229,6 +5305,56 @@ impl PhysicalAggregate {
         .into_iter()
         .collect::<Result<()>>()?;
         Ok(outputs.into_iter().flat_map(Mutex::into_inner).collect())
+    }
+
+    /// [`Self::merge_parts`] of runs in the order of their values that share no group but the one a run ends with
+    /// and the next starts with (a group whose rows two threads read): the state of that one is put together, and
+    /// each run gives its output as it is, with no lookup. The groups come out in the order of their values.
+    fn merge_runs(&self, mut runs: Vec<OrderedRun>, types: &[LogicalType]) -> Result<Vec<DataChunk>> {
+        for next in 1..runs.len() {
+            let (before, after) = runs.split_at_mut(next);
+            let (run, next) = (&mut before[next - 1], &mut after[0]);
+            if run.range.1 != next.range.0 {
+                continue;
+            }
+            // the last group of the run goes into the first of the next, and leaves the run
+            for ((aggregate, states), next_states) in self.aggregates.iter().zip(&mut run.states).zip(&mut next.states)
+            {
+                let kind = aggregate.function.kind;
+                let (Some(state), Some(slot)) = (states.pop(), next_states.first_mut()) else {
+                    return Err(Error::new(ErrorKind::Internal, "a run of groups without a state"));
+                };
+                let first = std::mem::replace(slot, kind.initial_state());
+                *slot = combine_states(kind, state, first)?;
+            }
+            run.hashes.pop();
+            if let Some(chunk) = run.values.last_mut() {
+                let count = chunk.len() - 1;
+                chunk.set_len(count);
+                if count == 0 {
+                    run.values.pop();
+                }
+            }
+        }
+        let set = &self.grouping_sets[0];
+        let outputs = super::workers::run_all(
+            runs.into_iter()
+                .map(|run| {
+                    move || -> Result<Vec<DataChunk>> {
+                        let mut state = AggregateSinkState::new(types.to_vec(), &self.aggregates);
+                        state.states = run.states;
+                        let mut output = Vec::new();
+                        self.set_output_of(set, &state, run.values.into_iter(), &mut output)?;
+                        Ok(output)
+                    }
+                })
+                .collect(),
+        );
+        let mut output = Vec::new();
+        for chunks in outputs {
+            output.extend(chunks?);
+        }
+        Ok(output)
     }
 
     /// The groups of `state` in `partitions` states, by the hash of their key.
@@ -5298,6 +5424,9 @@ impl PhysicalAggregate {
             if !part.hashes.is_empty() {
                 self.absorb_values(state, &part.values, &part.hashes, part.states, None)?;
             }
+        }
+        for run in std::mem::take(&mut local.runs) {
+            self.absorb_values(state, &run.values, &run.hashes, run.states, None)?;
         }
         // a thread that found no group of a set with groups adds nothing (a set without them has its one group)
         if local.table.is_none() && local.group_count == 0 && !local.group_values.types().is_empty() {
