@@ -545,7 +545,7 @@ impl Transformer<'_> {
     /// and the type asked for.
     pub(in crate::transformer) fn show_external_resources(&mut self, node: &ParseNode) -> Result<SelectStatement> {
         let mut arguments = Vec::new();
-        if self.sub(node, "ShowAllModifier").is_some() {
+        if self.has(node, "ALL") {
             arguments.push("discover := true".to_string());
         }
         if let Some(with_type) = self.sub(node, "ShowExternalResourcesType") {
@@ -559,7 +559,8 @@ impl Transformer<'_> {
         }
     }
 
-    /// `ExternalResourceStatement`: CREATE/REGISTER/DESTROY/SHOW resources, ATTACH and CONNECT to one.
+    /// `ExternalResourceStatement`: CREATE/REGISTER/DESTROY resources, ATTACH and CONNECT to one. SHOW is a query
+    /// (`show_external_resources`, from `DescribeStatement`).
     pub(in crate::transformer) fn external_resource(&mut self, node: &ParseNode) -> Result<Statement> {
         let statement = self.alt(node)?;
         let alias = |s: &Self| -> Result<String> {
@@ -595,10 +596,6 @@ impl Transformer<'_> {
             "DestroyExternalResourceStmt" => {
                 resource.operation = ExternalResourceOperation::Destroy;
                 resource.name = Self::text(self.req(statement, "ColId")?);
-            }
-            // `TransformShowExternalResources`: a scan of `duckdb_external_resources`, `discover` with ALL
-            "ShowExternalResourcesStmt" => {
-                return Ok(Statement::Select(self.show_external_resources(statement)?));
             }
             "AttachToExternalResource" => {
                 let source = self.external_resource_source(self.req(statement, "ExternalResourceSource")?)?;

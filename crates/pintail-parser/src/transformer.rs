@@ -1119,29 +1119,19 @@ impl<'g> Transformer<'g> {
         Ok(f.into())
     }
 
+    /// `OtherOperatorTail`: `op ANY (SELECT ...)` (`TransformAnyAllSubqueryTail`), or an operator and the expression
+    /// on its right (`TransformOtherOperatorExpressionTail`).
     fn other_operator_tail(&mut self, node: &ParseNode) -> Result<(ParsedOperator, Expr)> {
-        let op_node = self.alt(self.req(node, "OtherOperator")?)?;
+        let tail = self.alt(node)?;
+        if self.name(tail) == "AnyAllSubqueryTail" {
+            let mut op = self.any_all_operator(self.req(tail, "AnyAllParsedOperator")?)?;
+            op.subquery_syntax = true;
+            let statement = self.subquery_reference(self.req(tail, "SubqueryReference")?)?;
+            return Ok((op, subquery(statement, SubqueryType::Scalar, None, ComparisonOp::Equal)));
+        }
+        let op_node = self.alt(self.req(tail, "OtherOperator")?)?;
         let op = if self.name(op_node) == "AnyAllParsedOperator" {
-            let any_all = self.req(op_node, "AnyAllOperator")?;
-            let is_any = self.name(self.alt(self.req(any_all, "AnyOrAll")?)?) == "SubqueryAny";
-            let right = self.req(node, "BitwiseExpression")?;
-            ParsedOperator {
-                name: Self::text(self.req(any_all, "AnyOperatorLiteral")?),
-                any_all: Some(is_any),
-                subquery_syntax: {
-                    // `((SELECT ...))` too: parentheses, then a query
-                    let mut tokens = Vec::new();
-                    leading_tokens(right, 16, &mut tokens);
-                    let opened = tokens.iter().take_while(|t| *t == "(").count();
-                    opened > 0
-                        && tokens.get(opened).is_some_and(|keyword| {
-                            matches!(
-                                keyword.to_ascii_uppercase().as_str(),
-                                "SELECT" | "WITH" | "FROM" | "VALUES" | "TABLE" | "PIVOT" | "UNPIVOT"
-                            )
-                        })
-                },
-            }
+            self.any_all_operator(op_node)?
         } else {
             let named = self.alt(op_node)?;
             let name = if self.name(named) == "QualifiedOperator" {
@@ -1155,7 +1145,18 @@ impl<'g> Transformer<'g> {
                 subquery_syntax: false,
             }
         };
-        Ok((op, self.expr(self.req(node, "BitwiseExpression")?)?))
+        Ok((op, self.expr(self.req(tail, "BitwiseExpression")?)?))
+    }
+
+    /// `TransformAnyAllParsedOperator`: the operator of `op ANY` / `op ALL`.
+    fn any_all_operator(&self, node: &ParseNode) -> Result<ParsedOperator> {
+        let any_all = self.req(node, "AnyAllOperator")?;
+        let is_any = self.name(self.alt(self.req(any_all, "AnyOrAll")?)?) == "SubqueryAny";
+        Ok(ParsedOperator {
+            name: Self::text(self.req(any_all, "AnyOperatorLiteral")?),
+            any_all: Some(is_any),
+            subquery_syntax: false,
+        })
     }
 
     fn qualified_operator(&self, node: &ParseNode) -> Result<String> {
@@ -3919,33 +3920,4 @@ fn group_by_unfolding(item: GroupByItem, result: &mut GroupByNode) -> Result<Vec
         }
     }
     Ok(sets)
-}
-
-/// The texts of the first `count` tokens a parse node spans.
-fn leading_tokens(node: &ParseNode, count: usize, out: &mut Vec<String>) {
-    if out.len() >= count {
-        return;
-    }
-    match node {
-        ParseNode::Terminal { value, .. } => match value {
-            TerminalValue::Literal(t)
-            | TerminalValue::Identifier(t)
-            | TerminalValue::Number(t)
-            | TerminalValue::Operator(t) => out.push(t.clone()),
-            TerminalValue::String { value, .. } => out.push(value.clone()),
-            TerminalValue::EndOfInput => {}
-        },
-        ParseNode::List(children) | ParseNode::Repeat(children) => {
-            for child in children {
-                leading_tokens(child, count, out);
-            }
-        }
-        ParseNode::Choice { child, .. } => leading_tokens(child, count, out),
-        ParseNode::Rule { child, .. } => leading_tokens(child, count, out),
-        ParseNode::Optional(child) => {
-            if let Some(child) = child {
-                leading_tokens(child, count, out);
-            }
-        }
-    }
 }
