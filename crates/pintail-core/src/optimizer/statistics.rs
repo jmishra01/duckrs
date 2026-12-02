@@ -672,6 +672,67 @@ fn string_stats_bounds(stats: &Stats) -> Stats {
     }
 }
 
+/// `StringStats::CheckZonemap` of one constant: `Some(false)` where `x op constant` holds for no string within the
+/// statistics, `Some(true)` where it holds for all, `None` where it can't be told. A bound is cut (`TRUNCATED_STATS`)
+/// where the prefix kept is not the value itself, and a cut bound decides only by the bytes it keeps.
+fn string_check_zonemap(op: ComparisonOp, stats: &Stats, constant: &[u8]) -> Option<bool> {
+    let strings = stats.strings.as_ref()?;
+    let (low, high) = strings.bounds.as_ref()?;
+    let (ValueData::Bytes(min_value), ValueData::Bytes(max_value)) = (stats.min.as_ref()?.data(), stats.max.as_ref()?.data())
+    else {
+        return None;
+    };
+    let mut min = low.clone();
+    let mut min_exact = low == min_value;
+    let max_exact = high == max_value;
+    // `CompareStringStats`: a cut bound compares with as many bytes of the input as it has
+    let compare = |input: &[u8], bound: &[u8], exact: bool| {
+        if !exact && input.len() > bound.len() {
+            input[..bound.len()].cmp(bound)
+        } else {
+            input.cmp(bound)
+        }
+    };
+    // a constant equal to a cut minimum, of as many bytes, where all strings are longer: the bound is the
+    // constant followed by a 0 byte
+    if !min_exact
+        && constant.len() == min.len()
+        && strings.min_length.is_some_and(|length| length > constant.len() as u64)
+        && compare(constant, &min, false).is_eq()
+    {
+        min.push(0);
+        min_exact = true;
+    }
+    let min_comp = compare(constant, &min, min_exact);
+    let max_comp = compare(constant, high, max_exact);
+    let all_equal = min_comp.is_eq() && max_comp.is_eq() && min_exact && max_exact;
+    match op {
+        ComparisonOp::Equal => {
+            if all_equal {
+                Some(true)
+            } else if min_comp.is_ge() && max_comp.is_le() {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        ComparisonOp::NotEqual => {
+            if min_comp.is_lt() || max_comp.is_gt() {
+                Some(true)
+            } else if all_equal {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ComparisonOp::GreaterThan => (!(max_comp.is_lt() || (max_comp.is_eq() && !max_exact))).then_some(false),
+        ComparisonOp::GreaterThanOrEqual => max_comp.is_gt().then_some(false),
+        ComparisonOp::LessThan => (!(min_comp.is_gt() || (min_comp.is_eq() && !min_exact))).then_some(false),
+        ComparisonOp::LessThanOrEqual => min_comp.is_lt().then_some(false),
+        _ => None,
+    }
+}
+
 /// `ListSearchNeverMatches` of `list_position`, which also finds a NULL element for a NULL needle: whether the
 /// statistics prove that no element of the list matches the needle.
 fn list_search_never_matches(
@@ -1389,6 +1450,28 @@ impl StatisticsPropagator {
                 Vec::new()
             };
             Self::settle(expr, answer, sides, in_filter);
+        } else if in_filter && self.filter_on_scan {
+            // `PropagateTableFilter`: what the filter's own check of the column's statistics decides
+            // (`ExpressionFilter::CheckStatistics`), here of strings against a constant
+            let column = |side: &BoundExpr| matches!(side.kind, BoundExprKind::ColumnRef { depth: 0, .. });
+            let checked = match (&left.kind, &right.kind) {
+                (_, BoundExprKind::Constant(constant)) if column(left) => Some((op, &left_stats, constant)),
+                (BoundExprKind::Constant(constant), _) if column(right) => Some((flip(op), &right_stats, constant)),
+                _ => None,
+            };
+            let answer = checked.and_then(|(op, stats, constant)| {
+                let ValueData::Bytes(constant) = constant.data() else {
+                    return None;
+                };
+                match string_check_zonemap(op, stats, &constant[..])? {
+                    // with NULLs only an answer of false holds for every row
+                    true if stats.can_be_null => None,
+                    answer => Some(answer),
+                }
+            });
+            if let Some(answer) = answer {
+                Self::settle(expr, answer, Vec::new(), in_filter);
+            }
         }
         Stats {
             can_be_null,
