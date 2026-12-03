@@ -2009,6 +2009,7 @@ name = "pintail-server"
 version = "1.0.0"
 dependencies = [
  "arrow-flight",
+ "arrow-ipc",
  "async-trait",
  "base64 0.22.1",
  "bytes",

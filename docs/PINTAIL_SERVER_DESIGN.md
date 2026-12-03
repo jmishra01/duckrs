@@ -85,8 +85,16 @@ certificate):
 - **Updates:** `DoPut(CommandStatementUpdate)` returns the rows changed.
 - Statements are counted in `/metrics` and logged as the Postgres ones are; shutdown ends idle
   sessions at once and interrupts running ones.
-- **Not yet:** prepared statements, the metadata commands (`GetCatalogs`, `GetTables`,
-  `GetSqlInfo`, ...), transactions and `CancelFlightInfo`.
+- **Prepared statements (phase 202):** `CreatePreparedStatement` gives a handle of the session and
+  the result and parameter schemas; `DoPut` binds Arrow values (one row for a query, a row per run
+  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it.
+- **Metadata (phase 202):** `GetSqlInfo` (server name and version, read-only, no transactions or
+  cancel), `GetCatalogs` (the session's databases), `GetDbSchemas`, `GetTables` (tables and
+  views, each table's Arrow schema when asked, filtered by catalog, patterns and types) and
+  `GetTableTypes`, read from `duckdb_databases()`, `duckdb_schemas()`, `duckdb_tables()` and
+  `duckdb_views()`.
+- **Not yet:** transactions, `CancelFlightInfo`, bulk ingest (`CommandStatementIngest`), keys and
+  `GetXdbcTypeInfo`.
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -231,7 +239,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
