@@ -184,6 +184,22 @@ impl TableSource for AppendedTable {
         self.groups[group].2
     }
 
+    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.group_vectors(inner, columns),
+            _ => Ok(None),
+        }
+    }
+
+    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.column_vectors(inner, column),
+            _ => Ok(None),
+        }
+    }
+
     fn read_group(&self, group: usize, columns: &[usize]) -> Result<DataChunk> {
         let (part, inner, rows) = self.groups[group];
         match &self.parts[part] {

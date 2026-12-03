@@ -8,6 +8,7 @@ pub mod buffer_manager;
 pub mod buffer_pool;
 pub mod checkpoint;
 pub mod checksum;
+mod column_scan;
 pub mod compression;
 mod dict_fsst_analyze;
 mod dict_fsst_compress;

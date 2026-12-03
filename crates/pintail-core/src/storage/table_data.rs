@@ -247,7 +247,7 @@ pub(super) fn fixed_width(physical: PhysicalType) -> Option<usize> {
 }
 
 /// The bytes from a segment's start to the end of its block.
-fn segment(buffer: &BufferManager, pointer: &DataPointer) -> Result<std::sync::Arc<Vec<u8>>> {
+pub(super) fn segment(buffer: &BufferManager, pointer: &DataPointer) -> Result<std::sync::Arc<Vec<u8>>> {
     let block = u64::try_from(pointer.block_id).map_err(|_| {
         let name = storage_name(pointer.compression);
         corrupted(&format!("Persistent {name} segment is missing its data block"))
@@ -263,7 +263,7 @@ fn segment(buffer: &BufferManager, pointer: &DataPointer) -> Result<std::sync::A
 
 /// The rows come from the file, so before a decoder gets to allocate them: its segments must add
 /// up to the rows of the column, which their parent vouches for or which are bounded themselves.
-fn check_rows(column: &PersistentColumn, rows: usize) -> Result<()> {
+pub(super) fn check_rows(column: &PersistentColumn, rows: usize) -> Result<()> {
     let total = column
         .pointers
         .iter()
@@ -311,7 +311,7 @@ fn scan_fixed(
 
 /// Whether the values of a vector of `physical` are the bytes the file has: integers and floats on a
 /// little-endian machine (booleans and intervals are read value by value).
-fn numbers_as_in_file(physical: PhysicalType) -> bool {
+pub(super) fn numbers_as_in_file(physical: PhysicalType) -> bool {
     use PhysicalType::*;
     cfg!(target_endian = "little")
         && matches!(
@@ -397,7 +397,7 @@ fn scan_strings(
 }
 
 /// Whether every segment of a string column is DICT_FSST, so that its rows can be a dictionary vector.
-fn dictionary_column(column: &PersistentColumn) -> bool {
+pub(super) fn dictionary_column(column: &PersistentColumn) -> bool {
     !column.pointers.is_empty() && column.pointers.iter().all(|p| p.compression == COMPRESSION_DICT_FSST)
 }
 
@@ -437,7 +437,11 @@ fn scan_dictionary_column(
     Ok(dictionary)
 }
 
-fn scan_validity_column(buffer: &BufferManager, column: &PersistentColumn, rows: usize) -> Result<Vec<bool>> {
+pub(super) fn scan_validity_column(
+    buffer: &BufferManager,
+    column: &PersistentColumn,
+    rows: usize,
+) -> Result<Vec<bool>> {
     check_rows(column, rows)?;
     let mut valid = Vec::with_capacity(rows);
     for pointer in &column.pointers {
@@ -1032,6 +1036,12 @@ impl DiskTable {
     }
 
     /// `RowGroup::LoadColumn`: what the file has of a column of a group, which loads it.
+    fn column_reader(&self, group: usize, column: usize) -> Result<super::column_scan::ColumnReader> {
+        let rows = self.table.row_groups[group].tuple_count as usize;
+        let stored = self.persistent_column(group, column)?;
+        super::column_scan::ColumnReader::new(self.buffer.clone(), stored, &self.table.columns[column].ty, rows)
+    }
+
     fn persistent_column(&self, group: usize, column: usize) -> Result<Arc<PersistentColumn>> {
         self.loaded[group][column].store(true, Ordering::Relaxed);
         let cell = &self.columns[group][column].0;
@@ -1444,6 +1454,29 @@ impl TableSource for DiskTable {
             vector.slice(&selection, alive.len());
         }
         Ok(DataChunk::from_columns(vectors, alive.len()))
+    }
+
+    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+        if self.alive[group].is_some() {
+            return Ok(None);
+        }
+        let rows = self.table.row_groups[group].tuple_count as usize;
+        let readers = columns
+            .iter()
+            .map(|&column| self.column_reader(group, column))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Box::new(super::column_scan::GroupReader {
+            readers,
+            rows,
+            next: 0,
+        })))
+    }
+
+    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+        if self.alive[group].is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.column_reader(group, column)?)))
     }
 
     fn read_all(&self) -> Result<ColumnDataCollection> {
