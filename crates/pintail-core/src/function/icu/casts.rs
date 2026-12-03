@@ -7,6 +7,7 @@
 //! is the formatting of the value, which [`pintail_common::types::timestamp_to_string`] does in the zone.
 
 use super::Zone;
+use super::calendared::{self, Cal};
 use crate::function::cast::{CastMode, cast_vector, conversion_error};
 use pintail_common::Result;
 use pintail_common::executor;
@@ -101,11 +102,14 @@ fn core_cast(source: &Vector, ty: LogicalType, count: usize, mode: CastMode) -> 
 }
 
 /// `ICUFromNaiveTimestamp::TryOperation`: the instant of a local time.
-fn instant_of(zone: &Zone, local: i64) -> Option<i64> {
+fn instant_of(zone: &Zone, cal: &mut Option<Cal>, local: i64) -> Option<i64> {
     if !is_finite(local) {
         return Some(local);
     }
-    zone.instant(local).filter(|v| is_finite(*v))
+    match cal {
+        Some(cal) => calendared::from_naive(cal, local),
+        None => zone.instant(local).filter(|v| is_finite(*v)),
+    }
 }
 
 /// `ICUFromNaiveTimestamp::CastFromNaive`: TIMESTAMP (of any precision) or DATE to TIMESTAMPTZ.
@@ -115,7 +119,8 @@ fn from_naive(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, m
     } else {
         core_cast(source, LogicalType::TIMESTAMP, count, mode)?
     };
-    executor::unary_fallible::<i64, i64>(&naive, result, count, |local| match instant_of(zone, local) {
+    let mut cal = calendared::calendar_of(zone);
+    executor::unary_fallible::<i64, i64>(&naive, result, count, |local| match instant_of(zone, &mut cal, local) {
         Some(instant) => Ok(Some(instant)),
         None => fail(mode, "ICU date overflows timestamp range"),
     })
@@ -123,12 +128,13 @@ fn from_naive(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, m
 
 /// TIMESTAMP_NS to TIMESTAMPTZ_NS: the microseconds move by the offset, the nanoseconds stay.
 fn from_naive_ns(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
+    let mut cal = calendared::calendar_of(zone);
     executor::unary_fallible::<i64, i64>(source, result, count, |naive| {
         if !is_finite(naive) {
             return Ok(Some(naive));
         }
         let (micros, nanos) = (naive / NANOS_PER_MICRO, naive % NANOS_PER_MICRO);
-        let Some(instant) = instant_of(zone, micros) else {
+        let Some(instant) = instant_of(zone, &mut cal, micros) else {
             return fail(mode, "ICU date overflows timestamp range");
         };
         match instant.checked_mul(NANOS_PER_MICRO).and_then(|v| v.checked_add(nanos)) {
@@ -139,11 +145,14 @@ fn from_naive_ns(zone: &Zone, source: &Vector, result: &mut Vector, count: usize
 }
 
 /// `ICUToNaiveTimestamp::TryOperation`: the local time of an instant.
-fn local_of(zone: &Zone, instant: i64) -> Option<i64> {
+fn local_of(zone: &Zone, cal: &mut Option<Cal>, instant: i64) -> Result<Option<i64>> {
     if !is_finite(instant) {
-        return Some(instant);
+        return Ok(Some(instant));
     }
-    zone.local(instant).filter(|v| is_finite(*v))
+    match cal {
+        Some(cal) => Ok(calendared::to_naive(cal, instant)?.ok()),
+        None => Ok(zone.local(instant).filter(|v| is_finite(*v))),
+    }
 }
 
 /// `ICUToNaiveTimestamp::CastToNaive`: TIMESTAMPTZ to TIMESTAMP, then to the precision of the target.
@@ -154,9 +163,12 @@ fn to_naive(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mod
     } else {
         Vector::new(LogicalType::TIMESTAMP, count.max(1))
     };
-    executor::unary_fallible::<i64, i64>(source, &mut naive, count, |instant| match local_of(zone, instant) {
-        Some(local) => Ok(Some(local)),
-        None => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
+    let mut cal = calendared::calendar_of(zone);
+    executor::unary_fallible::<i64, i64>(source, &mut naive, count, |instant| {
+        match local_of(zone, &mut cal, instant)? {
+            Some(local) => Ok(Some(local)),
+            None => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
+        }
     })?;
     if target.id() == LogicalTypeId::Timestamp {
         *result = naive;
@@ -196,12 +208,13 @@ fn round_to_micros(value: i64, nanos: i64) -> i64 {
 /// TIMESTAMPTZ_NS to TIMESTAMP: shifted in microseconds, as the local time can lie outside the range of
 /// TIMESTAMP_NS.
 fn ns_to_naive_micros(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
+    let mut cal = calendared::calendar_of(zone);
     executor::unary_fallible::<i64, i64>(source, result, count, |instant| {
         if !is_finite(instant) {
             return Ok(Some(instant));
         }
         let (micros, nanos) = (instant / NANOS_PER_MICRO, instant % NANOS_PER_MICRO);
-        match local_of(zone, micros) {
+        match local_of(zone, &mut cal, micros)? {
             Some(local) => Ok(Some(round_to_micros(local, nanos))),
             None => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
         }
@@ -210,11 +223,22 @@ fn ns_to_naive_micros(zone: &Zone, source: &Vector, result: &mut Vector, count: 
 
 /// TIMESTAMPTZ_NS to TIMESTAMP_NS.
 fn ns_to_naive_ns(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
+    let mut cal = calendared::calendar_of(zone);
     executor::unary_fallible::<i64, i64>(source, result, count, |instant| {
         if !is_finite(instant) {
             return Ok(Some(instant));
         }
         let micros = instant.div_euclid(NANOS_PER_MICRO);
+        if cal.is_some() {
+            let local = local_of(zone, &mut cal, micros)?;
+            return match local.and_then(|l| {
+                l.checked_mul(NANOS_PER_MICRO)?
+                    .checked_add(instant.rem_euclid(NANOS_PER_MICRO))
+            }) {
+                Some(local) if is_finite(local) => Ok(Some(local)),
+                _ => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
+            };
+        }
         let offset = i64::from(zone.offset_at(micros)) * MICROS_PER_SEC * NANOS_PER_MICRO;
         match instant.checked_add(offset) {
             Some(local) if is_finite(local) => Ok(Some(local)),
@@ -234,12 +258,27 @@ fn date_of(zone: &Zone, instant: i64) -> i32 {
 
 /// `ICUMakeDate::CastToDate`: the local date of a TIMESTAMPTZ.
 fn to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    if let Some(mut cal) = calendared::calendar_of(zone) {
+        return executor::unary_fallible::<i64, i32>(source, result, count, |instant| {
+            calendared::to_date(&mut cal, instant).map(Some)
+        });
+    }
     executor::unary::<i64, i32>(source, result, count, |instant| date_of(zone, instant));
     Ok(())
 }
 
 /// `ICUMakeDate::CastNsToDate`: the date of the microsecond instant, floored so no instant moves past midnight.
 fn ns_to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    if let Some(mut cal) = calendared::calendar_of(zone) {
+        return executor::unary_fallible::<i64, i32>(source, result, count, |instant| {
+            let micros = if is_finite(instant) {
+                instant.div_euclid(NANOS_PER_MICRO)
+            } else {
+                instant
+            };
+            calendared::to_date(&mut cal, micros).map(Some)
+        });
+    }
     executor::unary::<i64, i32>(source, result, count, |instant| {
         if !is_finite(instant) {
             return Timestamp(instant).date().0;
@@ -347,6 +386,7 @@ fn varchar_to_timestamp_tz(
     mode: CastMode,
 ) -> Result<()> {
     let nanoseconds = result.logical_type().id() == LogicalTypeId::TimestampTzNs;
+    let mut cal = calendared::calendar_of(zone);
     from_strings(source, result, count, |input, text| {
         let mut nanos = 0;
         let parsed = match try_convert_timestamp_tz(input, nanoseconds.then_some(&mut nanos)) {
@@ -383,7 +423,14 @@ fn varchar_to_timestamp_tz(
                 },
                 None => None,
             };
-            match instant_of(named.as_deref().unwrap_or(zone), timestamp.0) {
+            let instant = match &named {
+                Some(named) => {
+                    let mut named_cal = calendared::calendar_in(named, zone.calendar);
+                    instant_of(named, &mut named_cal, timestamp.0)
+                }
+                None => instant_of(zone, &mut cal, timestamp.0),
+            };
+            match instant {
                 Some(instant) => instant,
                 None => return fail(mode, "ICU date overflows timestamp range"),
             }

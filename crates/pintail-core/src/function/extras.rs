@@ -830,8 +830,9 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
     let zone = (child.id() == LogicalTypeId::TimestampTz)
         .then(super::icu::current)
         .flatten();
-    let step_from = |current: i64| match &zone {
-        Some(zone) => super::icu::functions::add(zone, current, *step),
+    let mut clock = zone.as_deref().map(super::icu::functions::Clock::new);
+    let mut step_from = |current: i64| match &mut clock {
+        Some(clock) => clock.add(current, *step),
         None => super::dates::add_interval(current, *step),
     };
     let mut items = Vec::new();

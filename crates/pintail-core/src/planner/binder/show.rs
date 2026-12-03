@@ -272,7 +272,7 @@ const LINKED_EXTENSIONS: [&str; 5] = ["core_functions", "json", "parquet", "tpcd
 
 const DESCRIBE_NAMES: [&str; 6] = ["column_name", "column_type", "null", "key", "default", "extra"];
 
-const SYSTEM_TABLES: [&str; 30] = [
+const SYSTEM_TABLES: [&str; 31] = [
     "duckdb_eviction_queues",
     "duckdb_available_metrics",
     "duckdb_dependencies",
@@ -289,6 +289,7 @@ const SYSTEM_TABLES: [&str; 30] = [
     "duckdb_dialects",
     "duckdb_keywords",
     "pg_timezone_names",
+    "icu_calendar_names",
     "pragma_version",
     "pragma_platform",
     "duckdb_triggers",
@@ -2351,6 +2352,20 @@ impl Binder<'_> {
             }
             // `DuckDBDialectsFunction`: the dialect extensions, of which there are none
             "duckdb_dialects" => (vec![("dialect_name", varchar.clone())], Vec::new()),
+            // `ICUCalendarFunction`: the calendar systems of ICU
+            "icu_calendar_names" => {
+                if crate::function::icu::current().is_none() {
+                    return Err(pintail_common::Error::new(
+                        ErrorKind::Catalog,
+                        "Table Function with name icu_calendar_names does not exist!",
+                    ));
+                }
+                let rows = crate::function::icu::calendar::available_types()
+                    .iter()
+                    .map(|name| vec![text(name)])
+                    .collect();
+                (vec![("name", varchar.clone())], rows)
+            }
             // `ICUTimeZoneFunction`: the zones of ICU, with their offsets now; the short name is the zone's own
             "pg_timezone_names" => {
                 if crate::function::icu::current().is_none() {

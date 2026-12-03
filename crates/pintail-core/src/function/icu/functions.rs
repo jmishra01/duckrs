@@ -5,6 +5,7 @@
 //! loaded.
 
 use super::Zone;
+use super::calendared::{self, Cal};
 use crate::function::dates::{Part, date_part_of, parse_part, truncate};
 use pintail_common::executor;
 use pintail_common::types::{DatePart, Interval, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_SEC, NANOS_PER_MICRO};
@@ -17,6 +18,117 @@ fn is_finite(value: i64) -> bool {
 
 fn overflow() -> Error {
     Error::new(ErrorKind::Conversion, "ICU date overflows timestamp range")
+}
+
+/// A zone with the session's calendar: what the C++ keeps as its `Calendar`. A calendar other than the Gregorian
+/// one goes through [`super::calendared`]; the Gregorian one through the faster arithmetic of this file.
+pub struct Clock<'a> {
+    pub zone: &'a Zone,
+    cal: Option<Cal>,
+}
+
+impl<'a> Clock<'a> {
+    /// The calendar of the zone's `calendar`.
+    pub fn new(zone: &'a Zone) -> Clock<'a> {
+        Clock {
+            zone,
+            cal: calendared::calendar_of(zone),
+        }
+    }
+
+    /// The calendar named `calendar` in a zone that does not carry the session's, as one a function names.
+    pub fn named(zone: &'a Zone, calendar: &str) -> Clock<'a> {
+        if calendar == zone.calendar {
+            return Clock::new(zone);
+        }
+        Clock {
+            zone,
+            cal: calendared::calendar_in(zone, calendar),
+        }
+    }
+
+    /// The session's calendar system, for a zone a function names.
+    pub fn session_calendar() -> &'static str {
+        super::current().map_or("gregorian", |zone| zone.calendar)
+    }
+
+    pub fn calendar(&mut self) -> Option<&mut Cal> {
+        self.cal.as_mut()
+    }
+
+    /// `ICUBindIntervalMonths`: INTERVALs need a calendar of at most 12 months.
+    pub fn check_intervals(&self) -> Result<()> {
+        self.cal.as_ref().map_or(Ok(()), calendared::check_intervals)
+    }
+
+    pub(crate) fn part(&mut self, part: DatePart, instant: i64) -> Result<Option<Part>> {
+        match &mut self.cal {
+            Some(cal) => calendared::part_of(cal, part, instant),
+            None => part_of(self.zone, part, instant),
+        }
+    }
+
+    pub fn truncate(&mut self, part: DatePart, instant: i64) -> Result<i64> {
+        match &mut self.cal {
+            Some(cal) => calendared::truncate(cal, part, instant),
+            None => truncate_instant(self.zone, part, instant),
+        }
+    }
+
+    pub fn add(&mut self, instant: i64, interval: Interval) -> Result<i64> {
+        match &mut self.cal {
+            Some(cal) => calendared::add(cal, instant, interval),
+            None => add(self.zone, instant, interval),
+        }
+    }
+
+    pub fn subtract(&mut self, end: i64, start: i64) -> Result<Interval> {
+        match &mut self.cal {
+            Some(cal) => calendared::between(cal, end, start, false),
+            None => subtract(self.zone, end, start),
+        }
+    }
+
+    /// `SubtractFactory(DAY)`: the whole days from `start` to `end`.
+    fn day_difference(&mut self, start: i64, end: i64) -> Result<i64> {
+        match &mut self.cal {
+            Some(cal) => calendared::subtract_part(cal, DatePart::Day, start, end),
+            None => day_difference(self.zone, start, end),
+        }
+    }
+
+    /// `SubtractFactory(MONTH)` of the starts of two months.
+    fn month_difference(&mut self, start: i64, end: i64) -> Result<i64> {
+        let zone = self.zone;
+        match &mut self.cal {
+            Some(cal) => {
+                let months = calendared::subtract_part(cal, DatePart::Month, start, end)?;
+                i32::try_from(months).map(i64::from).map_err(|_| {
+                    Error::new(
+                        ErrorKind::Conversion,
+                        format!("Type INT64 with value {months} can't be cast because the value is out of range for the destination type INT32"),
+                    )
+                })
+            }
+            None => {
+                let month_of = |instant: i64| -> Result<i64> {
+                    let local = zone.local(instant).ok_or_else(overflow)?;
+                    let (year, month, _) =
+                        pintail_common::types::Date(local.div_euclid(MICROS_PER_DAY) as i32).to_ymd();
+                    Ok(i64::from(year) * 12 + i64::from(month))
+                };
+                Ok(month_of(end)? - month_of(start)?)
+            }
+        }
+    }
+
+    /// The offset of the zone at an instant, in seconds.
+    fn offset_at(&mut self, instant: i64) -> Result<i64> {
+        match &mut self.cal {
+            Some(cal) => Ok(calendared::offset_at(cal, instant)? / 1000),
+            None => Ok(i64::from(self.zone.offset_at(instant))),
+        }
+    }
 }
 
 /// `ICUDatePart`: a part of the local time of an instant in microseconds; `None` for an infinity, which has none.
@@ -71,24 +183,25 @@ fn micros_of(instant: i64, nanoseconds: bool) -> i64 {
 
 /// A part of each row of `input` (TIMESTAMPTZ or TIMESTAMPTZ_NS), into BIGINT or DOUBLE `result`.
 pub fn date_part(zone: &Zone, part: DatePart, input: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    let mut clock = Clock::new(zone);
     let nanoseconds = input.logical_type().id() == LogicalTypeId::TimestampTzNs;
     if result.logical_type().id() == LogicalTypeId::Double {
         executor::unary_fallible::<i64, f64>(input, result, count, |instant| {
-            Ok(
-                part_of(zone, part, micros_of(instant, nanoseconds))?.map(|part| match part {
+            Ok(clock
+                .part(part, micros_of(instant, nanoseconds))?
+                .map(|part| match part {
                     Part::Integer(v) => v as f64,
                     Part::Double(v) => v,
-                }),
-            )
+                }))
         })
     } else {
         executor::unary_fallible::<i64, i64>(input, result, count, |instant| {
-            Ok(
-                part_of(zone, part, micros_of(instant, nanoseconds))?.map(|part| match part {
+            Ok(clock
+                .part(part, micros_of(instant, nanoseconds))?
+                .map(|part| match part {
                     Part::Integer(v) => v,
                     Part::Double(v) => v as i64,
-                }),
-            )
+                }))
         })
     }
 }
@@ -151,24 +264,25 @@ fn with_parts_flat<R: pintail_common::types::NativeType>(
 
 /// `date_part(specifier, TIMESTAMPTZ)` with the specifier a column.
 pub fn date_part_call(zone: &Zone, parts: &Vector, input: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    let mut clock = Clock::new(zone);
     let nanoseconds = input.logical_type().id() == LogicalTypeId::TimestampTzNs;
     if result.logical_type().id() == LogicalTypeId::Double {
         with_parts::<f64>(parts, input, result, count, |part, instant| {
-            Ok(
-                part_of(zone, part, micros_of(instant, nanoseconds))?.map(|part| match part {
+            Ok(clock
+                .part(part, micros_of(instant, nanoseconds))?
+                .map(|part| match part {
                     Part::Integer(v) => v as f64,
                     Part::Double(v) => v,
-                }),
-            )
+                }))
         })
     } else {
         with_parts::<i64>(parts, input, result, count, |part, instant| {
-            Ok(
-                part_of(zone, part, micros_of(instant, nanoseconds))?.map(|part| match part {
+            Ok(clock
+                .part(part, micros_of(instant, nanoseconds))?
+                .map(|part| match part {
                     Part::Integer(v) => v,
                     Part::Double(v) => v as i64,
-                }),
-            )
+                }))
         })
     }
 }
@@ -214,8 +328,9 @@ pub fn truncate_instant(zone: &Zone, part: DatePart, instant: i64) -> Result<i64
 
 /// `date_trunc(specifier, TIMESTAMPTZ)` into TIMESTAMPTZ.
 pub fn date_trunc(zone: &Zone, parts: &Vector, input: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    let mut clock = Clock::new(zone);
     with_parts::<i64>(parts, input, result, count, |part, instant| {
-        truncate_instant(zone, part, instant).map(Some)
+        clock.truncate(part, instant).map(Some)
     })
 }
 
@@ -313,8 +428,10 @@ fn subtract_instants(args: &DataChunk, result: &mut Vector) -> Result<()> {
         ));
     };
     let (ends, starts) = (&args.columns()[0], &args.columns()[1]);
+    let mut clock = Clock::new(&zone);
+    clock.check_intervals()?;
     executor::binary_fallible::<i64, i64, Interval>(ends, starts, result, args.len(), |end, start| {
-        subtract(&zone, end, start).map(Some)
+        clock.subtract(end, start).map(Some)
     })
 }
 
@@ -328,6 +445,8 @@ pub fn add_intervals(
     negate: bool,
 ) -> Result<()> {
     let nanoseconds = instants.logical_type().id() == LogicalTypeId::TimestampTzNs;
+    let mut clock = Clock::new(zone);
+    clock.check_intervals()?;
     executor::binary_fallible::<i64, Interval, i64>(instants, intervals, result, count, |instant, interval| {
         let interval = if negate {
             // `Interval::Invert`, which checks the days, then the micros, then the months
@@ -339,10 +458,11 @@ pub fn add_intervals(
             interval
         };
         if !nanoseconds || !is_finite(instant) {
-            return add(zone, instant, interval).map(Some);
+            return clock.add(instant, interval).map(Some);
         }
         let (micros, nanos) = (instant.div_euclid(NANOS_PER_MICRO), instant.rem_euclid(NANOS_PER_MICRO));
-        add(zone, micros, interval)?
+        clock
+            .add(micros, interval)?
             .checked_mul(NANOS_PER_MICRO)
             .and_then(|v| v.checked_add(nanos))
             .map(Some)
@@ -602,6 +722,7 @@ pub fn strftime(zone: &Zone, input: &Vector, formats: &Vector, result: &mut Vect
     let values = input.to_unified(rows);
     let raw = values.data::<i64>();
     let texts = formats.to_unified(rows);
+    let mut clock = Clock::new(zone);
     result.prepare_flat(rows.max(1));
     for row in 0..rows {
         let (value_index, format_index) = (values.sel.get(row), texts.sel.get(row));
@@ -619,10 +740,28 @@ pub fn strftime(zone: &Zone, input: &Vector, formats: &Vector, result: &mut Vect
         } else {
             (value, 0)
         };
-        let offset = zone.offset_at(instant);
-        let local = instant
-            .checked_add(i64::from(offset) * MICROS_PER_SEC)
-            .ok_or_else(overflow)?;
+        let (offset, local) = match clock.calendar() {
+            // the fields of the calendar with its extended year, as a Gregorian date: strftime knows no eras
+            Some(cal) => {
+                let c = calendared::components(cal, instant)?;
+                let date = pintail_common::types::Date::from_ymd(c.year, c.month, c.day).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Conversion,
+                        format!("Date out of range: {}-{}-{}", c.year, c.month, c.day),
+                    )
+                })?;
+                let time = ((i64::from(c.hour) * 60 + i64::from(c.minute)) * 60 + i64::from(c.second)) * MICROS_PER_SEC
+                    + i64::from(c.micros);
+                (c.offset, i64::from(date.0) * MICROS_PER_DAY + time)
+            }
+            None => {
+                let offset = zone.offset_at(instant);
+                let local = instant
+                    .checked_add(i64::from(offset) * MICROS_PER_SEC)
+                    .ok_or_else(overflow)?;
+                (offset, local)
+            }
+        };
         let format = String::from_utf8_lossy(texts.str_at(row));
         let text = crate::function::dates::strftime_in_zone(
             &format,
@@ -643,6 +782,9 @@ pub fn strftime(zone: &Zone, input: &Vector, formats: &Vector, result: &mut Vect
 /// month, day or time past its end carries into the next.
 fn make_instant(zone: &Zone, parts: [i64; 5], seconds: f64) -> Result<i64> {
     use pintail_common::types::Date;
+    if let Some(cal) = Clock::named(zone, Clock::session_calendar()).calendar() {
+        return calendared::make(cal, parts, seconds);
+    }
     let [year, month, day, hour, minute] = parts;
     let out_of_range = || Error::new(ErrorKind::Conversion, "ICU date overflows timestamp range");
     // a negative year counts from 1 BC
@@ -878,21 +1020,21 @@ fn day_difference(zone: &Zone, start: i64, end: i64) -> Result<i64> {
 }
 
 /// `FormerOccurrence`: a bucket whose local time occurs twice, and that is after `ts`, starts at its former occurrence.
-fn former_occurrence(zone: &Zone, bucket: i64, ts: i64) -> i64 {
-    let (ts_offset, bucket_offset) = (zone.offset_at(ts), zone.offset_at(bucket));
+fn former_occurrence(clock: &mut Clock, bucket: i64, ts: i64) -> Result<i64> {
+    let (ts_offset, bucket_offset) = (clock.offset_at(ts)?, clock.offset_at(bucket)?);
     if ts_offset <= bucket_offset {
-        return bucket;
+        return Ok(bucket);
     }
-    let former = bucket - i64::from(ts_offset - bucket_offset) * MICROS_PER_SEC;
-    if ts < former || zone.offset_at(former) != ts_offset {
-        bucket
+    let former = bucket - (ts_offset - bucket_offset) * MICROS_PER_SEC;
+    if ts < former || clock.offset_at(former)? != ts_offset {
+        Ok(bucket)
     } else {
-        former
+        Ok(former)
     }
 }
 
 /// `ICUTimeBucket`: the start of the bucket of `width` that `ts` is in, counted from `origin`.
-fn bucket(zone: &Zone, width: Width, ts: i64, origin: i64) -> Result<i64> {
+fn bucket(clock: &mut Clock, width: Width, ts: i64, origin: i64) -> Result<i64> {
     match width {
         Width::Micros(width) => {
             let delta = ts.checked_sub(origin).ok_or_else(overflow)?;
@@ -900,8 +1042,7 @@ fn bucket(zone: &Zone, width: Width, ts: i64, origin: i64) -> Result<i64> {
             if delta < 0 && delta % width != 0 {
                 start = start.checked_sub(width).ok_or_else(overflow)?;
             }
-            add(
-                zone,
+            clock.add(
                 origin,
                 Interval {
                     months: 0,
@@ -911,27 +1052,22 @@ fn bucket(zone: &Zone, width: Width, ts: i64, origin: i64) -> Result<i64> {
             )
         }
         Width::Days(width) => {
-            let elapsed = day_difference(zone, origin, ts)?;
+            let elapsed = clock.day_difference(origin, ts)?;
             let start = i32::try_from(elapsed / i64::from(width) * i64::from(width))
                 .map_err(|_| Error::new(ErrorKind::OutOfRange, "Timestamp out of range"))?;
-            let mut bucket = add(zone, origin, days(start))?;
+            let mut bucket = clock.add(origin, days(start))?;
             if ts < bucket {
-                bucket = former_occurrence(zone, bucket, ts);
+                bucket = former_occurrence(clock, bucket, ts)?;
             }
             while ts < bucket {
-                bucket = add(zone, bucket, days(-width))?;
+                bucket = clock.add(bucket, days(-width))?;
             }
             Ok(bucket)
         }
         Width::Months(width) => {
-            let truncated_ts = truncate_instant(zone, DatePart::Month, ts)?;
-            let truncated_origin = truncate_instant(zone, DatePart::Month, origin)?;
-            let month_of = |instant: i64| -> Result<i64> {
-                let local = zone.local(instant).ok_or_else(overflow)?;
-                let (year, month, _) = pintail_common::types::Date(local.div_euclid(MICROS_PER_DAY) as i32).to_ymd();
-                Ok(i64::from(year) * 12 + i64::from(month))
-            };
-            let elapsed = month_of(truncated_ts)? - month_of(truncated_origin)?;
+            let truncated_ts = clock.truncate(DatePart::Month, ts)?;
+            let truncated_origin = clock.truncate(DatePart::Month, origin)?;
+            let elapsed = clock.month_difference(truncated_origin, truncated_ts)?;
             let width64 = i64::from(width);
             let mut start = elapsed / width64 * width64;
             if elapsed < 0 && elapsed % width64 != 0 {
@@ -939,12 +1075,12 @@ fn bucket(zone: &Zone, width: Width, ts: i64, origin: i64) -> Result<i64> {
             }
             let start =
                 i32::try_from(start).map_err(|_| Error::new(ErrorKind::OutOfRange, "Timestamp out of range"))?;
-            let mut bucket = add(zone, truncated_origin, months(start))?;
+            let mut bucket = clock.add(truncated_origin, months(start))?;
             if ts < bucket {
-                bucket = former_occurrence(zone, bucket, ts);
+                bucket = former_occurrence(clock, bucket, ts)?;
             }
             while ts < bucket {
-                bucket = add(zone, bucket, months(-width))?;
+                bucket = clock.add(bucket, months(-width))?;
             }
             Ok(bucket)
         }
@@ -956,7 +1092,8 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
     use crate::function::cast::{CastMode, cast_vector};
     // buckets are those of UTC, unless the third argument names a zone (`cache.SetTimeZone(.., "UTC")`)
     let utc = super::find_zone("UTC")?;
-    let zone = &utc;
+    let calendar = Clock::session_calendar();
+    let mut clock = Clock::named(&utc, calendar);
     let count = args.len();
     let columns = args.columns();
     let constant = columns.iter().all(|c| c.vector_type() == VectorType::Constant);
@@ -1007,8 +1144,9 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                         days: -offset.days,
                         micros: -offset.micros,
                     };
-                    let shifted = add(zone, ts, negated)?;
-                    Some(add(zone, bucket(zone, width, shifted, origin)?, offset)?)
+                    let shifted = clock.add(ts, negated)?;
+                    let start = bucket(&mut clock, width, shifted, origin)?;
+                    Some(clock.add(start, offset)?)
                 }
             }
             (Some(LogicalTypeId::Varchar), Some(e)) => {
@@ -1030,8 +1168,13 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                 if !is_finite(ts) {
                     Some(ts)
                 } else {
-                    let origin = named.instant(origin).ok_or_else(overflow)?;
-                    Some(bucket(&named, width, ts, origin)?)
+                    let mut named_clock = Clock::named(&named, calendar);
+                    let origin = match named_clock.calendar() {
+                        Some(cal) => calendared::from_naive(cal, origin),
+                        None => named.instant(origin),
+                    }
+                    .ok_or_else(overflow)?;
+                    Some(bucket(&mut named_clock, width, ts, origin)?)
                 }
             }
             (Some(_), Some(e)) => {
@@ -1041,7 +1184,7 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                 } else {
                     let width = classify(width)?;
                     if is_finite(ts) {
-                        Some(bucket(zone, width, ts, origin)?)
+                        Some(bucket(&mut clock, width, ts, origin)?)
                     } else {
                         Some(ts)
                     }
@@ -1057,7 +1200,7 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                     } else {
                         ORIGIN_DAYS
                     };
-                    Some(bucket(zone, width, ts, origin)?)
+                    Some(bucket(&mut clock, width, ts, origin)?)
                 }
             }
         };
@@ -1076,8 +1219,9 @@ pub fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// times (`SubtractField(CAL_ERA)`), each era being BC (0) or AD (1).
 pub fn era_difference(zone: &Zone, args: &DataChunk, result: &mut Vector) -> Result<()> {
     let nanoseconds = args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTzNs;
-    let era = |instant: i64| -> Result<i64> {
-        match part_of(zone, DatePart::Era, micros_of(instant, nanoseconds))? {
+    let mut clock = Clock::new(zone);
+    let mut era = |instant: i64| -> Result<i64> {
+        match clock.part(DatePart::Era, micros_of(instant, nanoseconds))? {
             Some(Part::Integer(era)) => Ok(era),
             _ => Ok(0),
         }
@@ -1094,4 +1238,142 @@ pub fn era_difference(zone: &Zone, args: &DataChunk, result: &mut Vector) -> Res
             Ok(Some(era(end)? - era(start)?))
         },
     )
+}
+
+/// A TIMESTAMPTZ or TIMESTAMPTZ_NS column as microseconds.
+fn micros_column(column: &Vector, count: usize) -> Vector {
+    if column.logical_type().id() == LogicalTypeId::TimestampTzNs {
+        truncated_micros(column, count)
+    } else {
+        column.clone()
+    }
+}
+
+/// `last_day`, `monthname` and `dayname` of a TIMESTAMPTZ in a calendar other than the Gregorian one
+/// (`ICUDatePart::UnaryTimestampFunction`); `None` for the Gregorian calendar. An infinity has none.
+pub fn calendar_unary(zone: &Zone, name: &str, args: &DataChunk, result: &mut Vector) -> Option<Result<()>> {
+    let mut cal = calendared::calendar_of(zone)?;
+    let count = args.len();
+    let input = micros_column(&args.columns()[0], count);
+    Some(match name {
+        "last_day" => executor::unary_fallible::<i64, i32>(&input, result, count, |instant| {
+            if !is_finite(instant) {
+                return Ok(None);
+            }
+            calendared::last_day(&mut cal, instant).map(Some)
+        }),
+        _ => (|| {
+            let values = input.to_unified(count);
+            let data = values.data::<i64>();
+            result.prepare_flat(count.max(1));
+            for row in 0..count {
+                let index = values.sel.get(row);
+                if !values.validity.is_valid(index) || !is_finite(data[index]) {
+                    result.set_null(row, true);
+                    continue;
+                }
+                let text = if name == "monthname" {
+                    let Some(Part::Integer(month)) = calendared::part_of(&mut cal, DatePart::Month, data[index])?
+                    else {
+                        unreachable!("a finite instant has a month")
+                    };
+                    // the thirteenth month of the lunisolar calendars
+                    if month == 13 {
+                        "Undecimber"
+                    } else {
+                        crate::function::dates::MONTH_NAMES[month as usize - 1]
+                    }
+                } else {
+                    let Some(Part::Integer(dow)) = calendared::part_of(&mut cal, DatePart::Dow, data[index])? else {
+                        unreachable!("a finite instant has a day of the week")
+                    };
+                    crate::function::dates::DAY_NAMES[dow as usize]
+                };
+                result.set_str(row, text.as_bytes());
+            }
+            if input.vector_type() == VectorType::Constant {
+                result.set_constant();
+            }
+            Ok(())
+        })(),
+    })
+}
+
+/// `date_diff` (`truncate`) and `date_sub` of TIMESTAMPTZ in a calendar other than the Gregorian one
+/// (`ICUDateDiff` and `ICUCalendarSub`); `None` for the Gregorian calendar. An infinity gives NULL.
+pub fn calendar_difference(zone: &Zone, truncate: bool, args: &DataChunk, result: &mut Vector) -> Option<Result<()>> {
+    let mut cal = calendared::calendar_of(zone)?;
+    let count = args.len();
+    let columns = args.columns();
+    let (parts, starts, ends) = (
+        &columns[0],
+        micros_column(&columns[1], count),
+        micros_column(&columns[2], count),
+    );
+    let constant = [parts, &starts, &ends]
+        .iter()
+        .all(|c| c.vector_type() == VectorType::Constant);
+    let rows = if constant { 1 } else { count };
+    let (names, starts, ends) = (parts.to_unified(rows), starts.to_unified(rows), ends.to_unified(rows));
+    Some((|| {
+        result.prepare_flat(rows.max(1));
+        let mut last: Option<(Vec<u8>, DatePart)> = None;
+        for row in 0..rows {
+            let (n, s, e) = (names.sel.get(row), starts.sel.get(row), ends.sel.get(row));
+            if !names.validity.is_valid(n) || !starts.validity.is_valid(s) || !ends.validity.is_valid(e) {
+                result.set_null(row, true);
+                continue;
+            }
+            let name = names.str_at(row);
+            let part = match &last {
+                Some((bytes, part)) if bytes.as_slice() == name => *part,
+                _ => {
+                    let part = parse_part(&String::from_utf8_lossy(name))?;
+                    last = Some((name.to_vec(), part));
+                    part
+                }
+            };
+            let (start, end) = (starts.data::<i64>()[s], ends.data::<i64>()[e]);
+            if !is_finite(start) || !is_finite(end) {
+                result.set_null(row, true);
+                continue;
+            }
+            result.data_mut::<i64>()[row] = if truncate {
+                calendared::diff_part(&mut cal, part, start, end)?
+            } else {
+                calendared::subtract_part(&mut cal, part, start, end)?
+            };
+        }
+        if constant {
+            result.set_constant();
+        }
+        Ok(())
+    })())
+}
+
+/// `age` of TIMESTAMPTZ in a calendar other than the Gregorian one (`ICUCalendarAge`): of two instants, or of one
+/// from midnight today; `None` for the Gregorian calendar.
+pub fn calendar_age(zone: &Zone, args: &DataChunk, now: i64, result: &mut Vector) -> Option<Result<()>> {
+    let mut cal = calendared::calendar_of(zone)?;
+    let count = args.len();
+    Some((|| {
+        calendared::check_intervals(&cal)?;
+        if args.column_count() == 1 {
+            let today = calendared::midnight(&mut cal, now)?;
+            let input = micros_column(&args.columns()[0], count);
+            return executor::unary_fallible::<i64, Interval>(&input, result, count, |start| {
+                if !is_finite(start) {
+                    return Ok(None);
+                }
+                calendared::between(&mut cal, today, start, true).map(Some)
+            });
+        }
+        let (ends, starts) = (
+            micros_column(&args.columns()[0], count),
+            micros_column(&args.columns()[1], count),
+        );
+        executor::binary_fallible::<i64, i64, Interval>(&ends, &starts, result, count, |end, start| {
+            calendared::between(&mut cal, end, start, true).map(Some)
+        })
+    })())
 }
