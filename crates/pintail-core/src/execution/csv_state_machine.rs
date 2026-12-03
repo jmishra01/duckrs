@@ -879,6 +879,19 @@ pub enum Scanned<'a> {
     Invalid,
 }
 
+/// What [`ValueScanner::next_into`] found: a row, whose values it added, or what [`Scanned`] says else.
+#[derive(Debug)]
+pub enum ScannedInto {
+    /// the line that holds the row, without its end
+    Row {
+        start: usize,
+        end: usize,
+    },
+    EmptyLine,
+    Unterminated,
+    Invalid,
+}
+
 #[derive(Debug)]
 pub struct Row<'a> {
     pub fields: Vec<Field<'a>>,
@@ -1110,6 +1123,18 @@ impl ValueScanner {
 
     /// The next row, or `None` at the end of the data.
     pub fn next<'a>(&mut self, data: &'a [u8]) -> Option<Scanned<'a>> {
+        let mut fields = Vec::new();
+        Some(match self.next_into(data, &mut fields)? {
+            ScannedInto::Row { start, end } => Scanned::Row(Row { fields, start, end }),
+            ScannedInto::EmptyLine => Scanned::EmptyLine,
+            ScannedInto::Unterminated => Scanned::Unterminated,
+            ScannedInto::Invalid => Scanned::Invalid,
+        })
+    }
+
+    /// [`Self::next`], with the values of a row put after those `fields` has: the rows of a chunk keep their values
+    /// in one vector, and not in one of each. Only a row adds to it.
+    pub fn next_into<'a>(&mut self, data: &'a [u8], fields: &mut Vec<Field<'a>>) -> Option<ScannedInto> {
         let sink = &mut self.sink;
         sink.spans.clear();
         sink.row_ready = false;
@@ -1138,7 +1163,7 @@ impl ValueScanner {
                     sink.finish(machine, data, data.len());
                 }
             } else if machine.quoted_current() && strict {
-                return Some(Scanned::Unterminated);
+                return Some(ScannedInto::Unterminated);
             } else if sink.comment {
                 sink.unset_comment(machine, data, data.len());
                 if !sink.row_ready {
@@ -1152,47 +1177,42 @@ impl ValueScanner {
                         State::DelimiterFirstByte | State::DelimiterSecondByte | State::DelimiterThirdByte
                     )
                 {
-                    return Some(Scanned::Unterminated);
+                    return Some(ScannedInto::Unterminated);
                 }
                 sink.finish(machine, data, data.len());
             }
         }
         if sink.invalid {
             return Some(if sink.quoted {
-                Scanned::Unterminated
+                ScannedInto::Unterminated
             } else {
-                Scanned::Invalid
+                ScannedInto::Invalid
             });
         }
         if sink.empty_line {
-            return Some(Scanned::EmptyLine);
+            return Some(ScannedInto::EmptyLine);
         }
         let dialect = &self.machine.dialect;
         let escape = dialect.escape.unwrap_or(0);
         let quote = dialect.quote.unwrap_or(0);
-        let fields = sink
-            .spans
-            .iter()
-            .map(|span| {
-                let text = &data[span.start.min(data.len())..span.end.min(data.len())];
-                Field {
-                    text: if span.escaped {
-                        Cow::Owned(remove_escape(text, escape, quote, dialect.strict))
-                    } else {
-                        Cow::Borrowed(text)
-                    },
-                    quoted: span.quoted,
-                    escaped: span.escaped,
-                    offset: span.offset,
-                    end: span.field_end,
-                }
-            })
-            .collect();
-        Some(Scanned::Row(Row {
-            fields,
+        fields.extend(sink.spans.iter().map(|span| {
+            let text = &data[span.start.min(data.len())..span.end.min(data.len())];
+            Field {
+                text: if span.escaped {
+                    Cow::Owned(remove_escape(text, escape, quote, dialect.strict))
+                } else {
+                    Cow::Borrowed(text)
+                },
+                quoted: span.quoted,
+                escaped: span.escaped,
+                offset: span.offset,
+                end: span.field_end,
+            }
+        }));
+        Some(ScannedInto::Row {
             start: sink.row_start,
             end: sink.row_end.min(data.len()),
-        }))
+        })
     }
 
     /// Goes on after the line of an error (`SkipUntilNewLine`).
