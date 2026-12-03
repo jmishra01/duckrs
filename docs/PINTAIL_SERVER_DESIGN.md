@@ -73,7 +73,10 @@ convert a chunk's typed vectors to a record batch (`chunk_batch`) and added
 `Connection::query_arrow_stream`, which gives a batch per chunk while the query runs. Since phase 212
 nested types are copied from their typed child vectors too (a list's or array's items, gathered only
 when they are not already in row order, a struct's children, a map's entries); only the types Arrow
-gets as text (UUID, BIT, ...) still go value by value.
+gets as text (UUID, BIGNUM, ...) still go value by value. Phase 213 gives the rest of the types the
+Arrow types C++ gives them by default: UHUGEINT as DECIMAL(38, 0) (its bits), TIME WITH TIME ZONE as
+its time of day, TIME_NS and TIMESTAMP_TZ_NS in nanoseconds, BIT as its stored bytes, an ENUM as a
+dictionary of its values, an ARRAY as a fixed-size list and a UNION as a sparse union.
 
 Flight SQL as built (phase 200, `[flight] listen`, `src/flight.rs`, on `tonic` with the `[tls]`
 certificate):
@@ -110,7 +113,11 @@ certificate):
   values) and inserted with the appender's query path, which casts to the table's columns. It is all or nothing:
   in the session's transaction if it names one, else in its own. Nested types are read too (phase 208): a list
   as a LIST, a fixed-size list as an ARRAY, a struct as a STRUCT and a map as a MAP, their children into typed
-  child vectors.
+  child vectors. Phase 216 reads the rest of the layouts C++ reads, as it reads them: a nanosecond time as a TIME_NS,
+  a nanosecond timestamp with a time zone as a TIMESTAMP_TZ_NS, a duration as an INTERVAL of micros, a list view as
+  a LIST (its offsets and lengths kept), a run-end encoded array as its values, a sparse union as a UNION (a dense
+  one is refused, as C++ refuses it) and 32-, 64- and 256-bit decimals of up to 38 digits as a DECIMAL. These apply
+  to prepared statements' parameters too.
 - **Keys and types (phase 207):** `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys` and `GetCrossReference`
   from `duckdb_constraints()`, one row per key column with its position, the referenced primary or unique key by
   name, and `NO_ACTION` as the update and delete rule (DuckDB's foreign keys take no actions). `GetXdbcTypeInfo`
@@ -260,7 +267,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
