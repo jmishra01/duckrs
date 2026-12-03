@@ -20,7 +20,9 @@ use pintail::{
     StreamItem, Value,
 };
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// How many messages a query may get ahead of the client by, besides the chunks its stream buffers.
@@ -34,9 +36,42 @@ pub struct Session {
     connection_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
+/// Whose a session is, for its log lines.
+#[derive(Debug)]
+struct Who {
+    /// the session's process id, as clients see it (`pg_backend_pid` in Postgres)
+    session: i32,
+    user: String,
+    database: String,
+    client: String,
+}
+
+/// Logs a statement that ended: who ran it, its command tag, rows, duration and outcome. Never its text or parameter
+/// values, which can hold personal data; nor the error's message, which can quote them: its SQLSTATE says what kind.
+fn log_statement(who: &Who, command: &str, started: Instant, rows: u64, error: Option<ErrorKind>) {
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let outcome = QueryOutcome::of(error).label();
+    match error {
+        None => tracing::info!(
+            target: "pintail_server::statement",
+            session = who.session, user = %who.user, database = %who.database, command, rows, duration_ms, outcome,
+            "statement"
+        ),
+        Some(kind) => tracing::info!(
+            target: "pintail_server::statement",
+            session = who.session, user = %who.user, database = %who.database, command, rows, duration_ms, outcome,
+            sqlstate = encode::sqlstate(kind), "statement"
+        ),
+    }
+}
+
 /// A session once its first statement came: the database is open and the connection made.
 struct Open {
     server: Arc<Server>,
+    who: Arc<Who>,
+    opened: Instant,
+    /// the statements the session ran, for the line logged when it closes
+    statements: Arc<AtomicU64>,
     connection: Arc<Mutex<Connection>>,
     key: (i32, Vec<u8>),
     /// the rows of the query whose result is still streaming, held by its portal: a portal that `Execute` with
@@ -44,6 +79,18 @@ struct Open {
     stream: Mutex<Weak<StreamSlot>>,
     /// the Postgres settings the client has set
     settings: Mutex<compat::Settings>,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.server.unregister_session(&self.key);
+        tracing::info!(
+            target: "pintail_server::session",
+            session = self.who.session, user = %self.who.user, database = %self.who.database,
+            statements = self.statements.load(Ordering::Relaxed), seconds = self.opened.elapsed().as_secs_f64(),
+            "session closed"
+        );
+    }
 }
 
 impl Open {
@@ -78,12 +125,6 @@ impl Open {
     }
 }
 
-impl Drop for Open {
-    fn drop(&mut self) {
-        self.server.unregister_session(&self.key);
-    }
-}
-
 impl Session {
     pub fn new(server: Arc<Server>) -> Self {
         Self {
@@ -108,25 +149,53 @@ impl Session {
         }
         let metadata = client.metadata();
         let user = metadata.get("user").cloned().unwrap_or_default();
-        let database = metadata.get("database").cloned().unwrap_or(user);
+        let database = metadata.get("database").cloned().unwrap_or_else(|| user.clone());
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes().to_vec());
+        let who = Arc::new(Who {
+            session: pid,
+            user,
+            database,
+            client: client.socket_addr().to_string(),
+        });
         let server = self.server.clone();
         // the setup is work for the database like a query: past max_running_queries it waits its turn
-        let permit = self.server.query_permit().await?;
-        let connection = tokio::task::spawn_blocking(move || {
+        let permit = self.server.query_permit().await.inspect_err(|_| {
+            tracing::warn!(
+                target: "pintail_server::session",
+                session = who.session, user = %who.user, database = %who.database,
+                "session not opened: it waited longer than queue_timeout_ms for its turn"
+            );
+        })?;
+        let name = who.database.clone();
+        let opening = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut connection = server.database(&database)?.connect()?;
+            let mut connection = server.database(&name)?.connect()?;
             // the catalog functions and tables Postgres clients query
-            connection.query(&compat::setup(&database))?;
+            connection.query(&compat::setup(&name))?;
             Ok::<_, pintail::Error>(connection)
         })
         .await
-        .map_err(|error| PgWireError::ApiError(Box::new(error)))?
-        .map_err(|error| encode::error(&error))?;
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+        let connection = opening.map_err(|error| {
+            tracing::warn!(
+                target: "pintail_server::session",
+                session = who.session, user = %who.user, database = %who.database,
+                sqlstate = encode::sqlstate(error.kind), "session not opened"
+            );
+            encode::error(&error)
+        })?;
+        tracing::info!(
+            target: "pintail_server::session",
+            session = who.session, user = %who.user, database = %who.database, client = %who.client,
+            "session opened"
+        );
         self.server.register_session(key.clone(), connection.interrupt_handle());
         let made = Arc::new(Open {
             server: self.server.clone(),
+            who,
+            opened: Instant::now(),
+            statements: Arc::default(),
             connection: Arc::new(Mutex::new(connection)),
             key,
             stream: Mutex::default(),
@@ -282,34 +351,59 @@ async fn run_blocking(
     job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) -> Option<ErrorKind> + Send + 'static,
 ) -> PgWireResult<mpsc::Receiver<Message>> {
     open.close_stream().await;
-    let permit = open.server.query_permit().await?;
+    let permit = open.server.query_permit().await.inspect_err(|_| {
+        let who = &open.who;
+        tracing::warn!(
+            target: "pintail_server::statement",
+            session = who.session, user = %who.user, database = %who.database, outcome = QueryOutcome::Rejected.label(),
+            "statement rejected: it waited longer than queue_timeout_ms for its turn"
+        );
+    })?;
     let (sender, receiver) = mpsc::channel(MESSAGE_BUFFER);
     let connection = open.connection.clone();
     let server = open.server.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut connection = lock(&connection);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let error = job(&mut connection, &sender);
         server.metrics().query(QueryOutcome::of(error), Some(started.elapsed()));
     });
     Ok(receiver)
 }
 
-/// Streams the result of `run` to `sender`, then its end; gives back the kind of its error.
+/// Streams the result of `run` to `sender`, then its end; gives back the kind of its error, and logs it as the
+/// statement `command`.
 fn stream_to(
     connection: &mut Connection,
     sender: &mpsc::Sender<Message>,
+    who: &Who,
+    command: &str,
     run: impl FnOnce(&mut Connection, &mut dyn FnMut(StreamItem) -> pintail::Result<()>) -> pintail::Result<()>,
 ) -> Option<ErrorKind> {
+    let started = Instant::now();
+    let mut rows = 0u64;
     let result = run(connection, &mut |item| {
+        if let StreamItem::Chunk(chunk) = &item {
+            rows += chunk.len() as u64;
+        }
         sender
             .blocking_send(Message::Item(item))
             .map_err(|_| pintail::Error::new(pintail::ErrorKind::Interrupt, "the client stopped reading the result"))
     });
     let error = result.as_ref().err().map(|error| error.kind);
+    log_statement(who, command, started, rows, error);
     let _ = sender.blocking_send(Message::End(result));
     error
+}
+
+/// The rows of a statement's outcome, for its log line: those it gave back or changed.
+fn outcome_rows(outcome: &Outcome) -> u64 {
+    match outcome {
+        Outcome::Rows { chunks, .. } => chunks.iter().map(|chunk| chunk.len() as u64).sum(),
+        Outcome::Changed { rows, .. } => *rows as u64,
+        Outcome::Done { .. } | Outcome::Failed(_) => 0,
+    }
 }
 
 /// The kind of the error of a statement that failed.
@@ -431,10 +525,14 @@ impl SimpleQueryHandler for Session {
                 Translated::Done(tag) => (String::new(), Some(tag)),
             })
             .collect();
+        let who = open.who.clone();
+        open.statements.fetch_add(statements.len() as u64, Ordering::Relaxed);
         let receiver = run_blocking(&open, move |connection, sender| {
             let last = statements.len().saturating_sub(1);
             for (index, (text, answered)) in statements.iter().enumerate() {
+                let started = Instant::now();
                 if let Some(tag) = answered {
+                    log_statement(&who, tag, started, 0, None);
                     let done = Outcome::Done {
                         command: (*tag).to_string(),
                         transaction: None,
@@ -448,12 +546,13 @@ impl SimpleQueryHandler for Session {
                 let returns_rows = properties.is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
                 // the last query streams its rows; the statements before it run to their end first
                 if index == last && returns_rows {
-                    return stream_to(connection, sender, |connection, on_item| {
+                    return stream_to(connection, sender, &who, &command(text), |connection, on_item| {
                         connection.query_stream(text, on_item)
                     });
                 }
                 let outcome = outcome(text, properties, connection.query(text));
                 let failed = failure(&outcome);
+                log_statement(&who, &command(text), started, outcome_rows(&outcome), failed);
                 if failed.is_some() {
                     let _ = sender.blocking_send(Message::Outcome(outcome));
                     return failed;
@@ -597,17 +696,23 @@ impl ExtendedQueryHandler for Session {
         let open = self.open(client).await?;
         let statement = portal.statement.statement.clone();
         if let Some(tag) = statement.answered {
+            open.statements.fetch_add(1, Ordering::Relaxed);
+            log_statement(&open.who, tag, Instant::now(), 0, None);
             return Ok(Response::Execution(Tag::new(tag)));
         }
         let values: Vec<Value> = encode::parameters(portal, &statement.parameter_types)?;
         let format = portal.result_column_format.clone();
+        let who = open.who.clone();
+        open.statements.fetch_add(1, Ordering::Relaxed);
         let receiver = run_blocking(&open, move |connection, sender| {
+            let started = Instant::now();
+            let tag = command(&statement.sql);
             let returns_rows = statement
                 .properties
                 .is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
             let outcome = match &statement.prepared {
                 Some(prepared) if returns_rows => {
-                    return stream_to(connection, sender, |connection, on_item| {
+                    return stream_to(connection, sender, &who, &tag, |connection, on_item| {
                         connection.execute_stream(prepared, &values, on_item)
                     });
                 }
@@ -619,6 +724,7 @@ impl ExtendedQueryHandler for Session {
                 None => outcome(&statement.sql, statement.properties, connection.query(&statement.sql)),
             };
             let failed = failure(&outcome);
+            log_statement(&who, &tag, started, outcome_rows(&outcome), failed);
             let _ = sender.blocking_send(Message::Outcome(outcome));
             failed
         })

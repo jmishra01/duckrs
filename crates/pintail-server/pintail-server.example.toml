@@ -37,6 +37,12 @@ key = "/etc/pintail/server.key"
 [http]
 listen = "127.0.0.1:9187"
 
+# Logs go to stderr: a line per statement (user, database, command, rows, duration, outcome; never the SQL or
+# its values), sessions opening and closing, failed logins. Each line shows the default.
+[log]
+# format = "text"                 # or "json": one JSON object per line
+# level = "info"                  # error, warn, info or debug
+
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales
 [[users]]

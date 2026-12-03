@@ -24,8 +24,11 @@ ring.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pki-types = { version = "1.10", features = ["std"] }
 clap.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "json"] }
 
 [dev-dependencies]
+serde_json = "1"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 uuid = "1"

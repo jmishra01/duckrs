@@ -12,6 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 const MAX_REQUEST: usize = 8 * 1024;
 /// How long a client may take to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `/metrics` waits for the databases to report their memory before it answers without it.
+const MEMORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serves the operations endpoints on `listener`, until the task is dropped.
 pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
@@ -20,12 +22,12 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Resul
         let server = server.clone();
         tokio::spawn(async move {
             // a prober that goes away is no error of the server
-            let _ = answer(&server, socket).await;
+            let _ = answer(server, socket).await;
         });
     }
 }
 
-async fn answer(server: &Server, mut socket: TcpStream) -> std::io::Result<()> {
+async fn answer(server: Arc<Server>, mut socket: TcpStream) -> std::io::Result<()> {
     let head = match tokio::time::timeout(REQUEST_TIMEOUT, read_head(&mut socket)).await {
         Ok(Ok(Some(head))) => head,
         Ok(Err(error)) => return Err(error),
@@ -57,7 +59,17 @@ async fn answer(server: &Server, mut socket: TcpStream) -> std::io::Result<()> {
             }
         },
         "/metrics" => {
-            let body = server.render_metrics();
+            // the databases' memory takes a query each: on a blocking thread, and left out if it is slow
+            let reading = server.clone();
+            let memory = tokio::time::timeout(
+                MEMORY_TIMEOUT,
+                tokio::task::spawn_blocking(move || reading.database_memory()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            let body = server.render_metrics_with(memory);
             respond(
                 &mut socket,
                 head_only,
