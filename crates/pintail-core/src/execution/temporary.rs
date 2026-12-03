@@ -16,6 +16,7 @@
 
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::log_writer::serialize_chunk;
+use crate::storage::temporary_memory_manager::TemporaryMemoryState;
 use crate::storage::wal::deserialize_chunk;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
@@ -30,9 +31,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// `TemporaryMemoryManager::MAXIMUM_MEMORY_LIMIT_RATIO`: what of `memory_limit` operators may hold,
-/// the rest staying for the blocks that are read in meanwhile.
-const MAXIMUM_MEMORY_LIMIT_RATIO: f64 = 0.9;
+use crate::storage::temporary_memory_manager::MAXIMUM_MEMORY_LIMIT_RATIO;
+
+/// The number of the next spill file of this process. Queries that run at once share the directory, so the
+/// number goes on across them, or one would write over another's file.
+static NEXT_SPILL_FILE: AtomicUsize = AtomicUsize::new(0);
 
 /// What a query's spilling operators may hold, and where they spill to (`TemporaryMemoryManager`).
 #[derive(Debug)]
@@ -47,7 +50,6 @@ pub struct QueryMemory {
     made_directory: Mutex<bool>,
     max_temp_size: Option<u64>,
     temp_size: AtomicU64,
-    next_file: AtomicUsize,
     /// how many threads the query may run a pipeline on, for what it runs on the side (a subquery)
     threads: AtomicUsize,
     /// `MetaTransaction::start_timestamp` of the query's transaction, `i64::MIN` until it is known
@@ -66,7 +68,6 @@ impl QueryMemory {
             made_directory: Mutex::new(false),
             max_temp_size,
             temp_size: AtomicU64::new(0),
-            next_file: AtomicUsize::new(0),
             threads: AtomicUsize::new(1),
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
@@ -101,7 +102,11 @@ impl QueryMemory {
     /// The limit of the settings' defaults, 80% of the machine's memory, in a pool of its own, and `.tmp`:
     /// for what runs outside of a query.
     pub fn with_defaults() -> Arc<Self> {
-        Self::new(BufferPool::new(default_memory_limit()), Some(PathBuf::from(".tmp")), None)
+        Self::new(
+            BufferPool::new(default_memory_limit()),
+            Some(PathBuf::from(".tmp")),
+            None,
+        )
     }
 
     /// `memory_limit`
@@ -170,15 +175,21 @@ impl QueryMemory {
             "{}{}_{}.tmp",
             pintail_common::SPILL_FILE_PREFIX,
             std::process::id(),
-            self.next_file.fetch_add(1, Ordering::Relaxed)
+            NEXT_SPILL_FILE.fetch_add(1, Ordering::Relaxed)
         );
         let path = directory.join(name);
-        let file = File::create(&path).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("Failed to create the temporary file \"{}\": {e}", path.display()),
-            )
-        })?;
+        // another query that made the directory may have removed it, empty, since: once more, with it made again
+        let file = File::create(&path)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => std::fs::create_dir_all(directory).and_then(|()| File::create(&path)),
+                _ => Err(e),
+            })
+            .map_err(|e| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!("Failed to create the temporary file \"{}\": {e}", path.display()),
+                )
+            })?;
         let encryption = if self.encrypt_files.load(Ordering::Relaxed) {
             Some(crate::storage::encryption::temp_key()?)
         } else {
@@ -211,6 +222,84 @@ impl QueryMemory {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+/// The memory of one operator that can spill (a hash join's build, an aggregate's groups, a sort's rows), shared
+/// by the threads that sink into it. Its [`TemporaryMemoryState`] gets the operator its part of the limit among all
+/// operators that run at once, of all queries; the operator keeps rows in memory while it stays within that part
+/// and the pool has room for them, and spills otherwise.
+#[derive(Debug)]
+pub struct OperatorMemory {
+    tag: MemoryTag,
+    inner: Mutex<OperatorMemoryInner>,
+}
+
+#[derive(Debug, Default)]
+struct OperatorMemoryInner {
+    /// registered when the operator first holds something
+    state: Option<TemporaryMemoryState>,
+    /// what it holds in memory now
+    held: usize,
+    /// what it was given in all, also what went to files since: what it would hold if nothing spilled
+    seen: usize,
+}
+
+impl OperatorMemory {
+    pub fn new(tag: MemoryTag) -> Self {
+        Self {
+            tag,
+            inner: Mutex::default(),
+        }
+    }
+
+    /// The operator is about to hold `bytes` more: true if it may, and they are taken from the pool; false if it
+    /// should spill instead (over its reservation, or no room in the pool).
+    pub fn try_grow(&self, bytes: usize) -> bool {
+        let memory = current();
+        let pool = memory.pool();
+        let context = pool.temporary_memory_context(memory.threads());
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let state = inner
+            .state
+            .get_or_insert_with(|| pool.temporary_memory().register(&context));
+        inner.seen = inner.seen.saturating_add(bytes);
+        let wanted = inner.held.saturating_add(bytes);
+        // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
+        if wanted > state.reservation() {
+            state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
+            if wanted > state.reservation() {
+                return false;
+            }
+        }
+        if !memory.try_reserve(self.tag, bytes) {
+            return false;
+        }
+        inner.held = wanted;
+        true
+    }
+
+    /// The operator let go of `bytes` (they went to a file, or it is done with them).
+    pub fn release(&self, bytes: usize) {
+        let mut inner = self.inner.lock();
+        let released = bytes.min(inner.held);
+        inner.held -= released;
+        current().release(self.tag, released);
+    }
+
+    /// The operator is done: what it holds goes back, and its part of the limit goes to the others.
+    pub fn finish(&self) {
+        let mut inner = self.inner.lock();
+        let held = std::mem::take(&mut inner.held);
+        current().release(self.tag, held);
+        inner.state = None;
+        inner.seen = 0;
+    }
+
+    /// What it holds in memory now.
+    pub fn held(&self) -> usize {
+        self.inner.lock().held
     }
 }
 

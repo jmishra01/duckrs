@@ -11,6 +11,7 @@
 //! be evicted; what operators hold can't, and they spill it themselves when the pool says no.
 
 use super::buffer_manager::BufferManager;
+use super::temporary_memory_manager::{TemporaryMemoryContext, TemporaryMemoryManager};
 use parking_lot::{Mutex, RwLock};
 use pintail_common::memory_tag::{MEMORY_TAG_COUNT, MemoryInformation, MemoryTag, MemoryUsage};
 use pintail_common::string_util::bytes_to_human_readable;
@@ -36,6 +37,10 @@ pub struct BufferPool {
     caches: Mutex<Vec<Weak<BufferManager>>>,
     /// `temp_directory`, where it is set: without one, nothing can be offloaded
     temporary_directory: RwLock<Option<PathBuf>>,
+    /// `GetTemporaryMemoryManager`: what each operator may hold before it spills
+    temporary_memory: Arc<TemporaryMemoryManager>,
+    /// `ConnectionManager::GetConnectionCount` of the instance, as its last query saw it
+    connections: AtomicUsize,
 }
 
 impl BufferPool {
@@ -48,6 +53,8 @@ impl BufferPool {
             clock: AtomicU64::new(0),
             caches: Mutex::default(),
             temporary_directory: RwLock::default(),
+            temporary_memory: Arc::default(),
+            connections: AtomicUsize::new(1),
         })
     }
 
@@ -78,6 +85,35 @@ impl BufferPool {
     /// `SetTemporaryDirectory`, for [`Self::in_memory_warning`].
     pub fn set_temporary_directory(&self, directory: Option<PathBuf>) {
         *self.temporary_directory.write() = directory;
+    }
+
+    /// `HasTemporaryDirectory`
+    pub fn has_temporary_directory(&self) -> bool {
+        self.temporary_directory.read().is_some()
+    }
+
+    /// The connections of the instance, which the operators' reservations leave room for.
+    pub fn set_connection_count(&self, connections: usize) {
+        self.connections.store(connections.max(1), Ordering::Relaxed);
+    }
+
+    /// `GetTemporaryMemoryManager`
+    pub fn temporary_memory(&self) -> &Arc<TemporaryMemoryManager> {
+        &self.temporary_memory
+    }
+
+    /// What the temporary memory manager reads of the instance (`UpdateConfiguration`), with the threads a
+    /// query runs on.
+    pub fn temporary_memory_context(&self, threads: usize) -> TemporaryMemoryContext {
+        let max_memory = self.max_memory();
+        TemporaryMemoryContext {
+            max_memory,
+            has_temporary_directory: self.has_temporary_directory(),
+            threads,
+            connections: self.connections.load(Ordering::Relaxed),
+            // `GetOperatorMemoryLimit`
+            query_max_memory: max_memory,
+        }
     }
 
     /// `InMemoryWarning`: what an out-of-memory error adds when nothing can be offloaded.
@@ -290,9 +326,15 @@ mod tests {
         }
         assert_eq!(pool.used_memory(), 400);
         let error = pool
-            .reserve(MemoryTag::HashTable, 2000, || "could not allocate block of size 2.0 KiB".into())
+            .reserve(MemoryTag::HashTable, 2000, || {
+                "could not allocate block of size 2.0 KiB".into()
+            })
             .unwrap_err();
-        assert!(error.to_string().contains("could not allocate block of size 2.0 KiB (400 bytes/1000 bytes used)"));
+        assert!(
+            error
+                .to_string()
+                .contains("could not allocate block of size 2.0 KiB (400 bytes/1000 bytes used)")
+        );
         assert_eq!(pool.memory_usage_info().len(), MEMORY_TAG_COUNT);
     }
 }
