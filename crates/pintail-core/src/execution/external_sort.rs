@@ -6,18 +6,17 @@
 //! comes first, and of equal keys the one of the earlier run, so ties keep the order they came in,
 //! as the in-memory sort does. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
 
-use super::temporary::{QueryMemory, SpillFile, SpillReader, current, estimated_bytes};
+use super::temporary::{OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
 use crate::storage::log_writer::can_serialize;
-use pintail_common::memory_tag::MemoryTag;
 use pintail_common::Result;
 use pintail_common::STANDARD_VECTOR_SIZE;
 use pintail_common::column_data::ColumnDataCollection;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{OrderModifiers, create_sort_keys, sort_collection};
 use pintail_common::types::LogicalType;
 use pintail_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::Arc;
 
 /// A run has at least this many rows, however little memory there is, so that there are not
 /// too many of them.
@@ -27,13 +26,26 @@ const MIN_RUN_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 const MAX_MERGE_WIDTH: usize = 32;
 
 /// The rows of a sort that does not fit in memory.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SortSpill {
     runs: Vec<SpillFile>,
+    /// what the sort may hold of the limit, among the operators that run at once
+    memory: OperatorMemory,
     /// what the rows in memory took of the limit
     reserved: usize,
     /// the merge of the runs, once the input is done
     merge: Option<Merge>,
+}
+
+impl Default for SortSpill {
+    fn default() -> Self {
+        Self {
+            runs: Vec::new(),
+            memory: OperatorMemory::new(MemoryTag::OrderBy),
+            reserved: 0,
+            merge: None,
+        }
+    }
 }
 
 impl SortSpill {
@@ -49,9 +61,8 @@ impl SortSpill {
         chunk: &DataChunk,
         orders: &[(usize, OrderModifiers)],
     ) -> Result<()> {
-        let memory = current();
         let bytes = estimated_bytes(chunk);
-        if memory.try_reserve(MemoryTag::OrderBy, bytes) {
+        if self.memory.try_grow(bytes) {
             self.reserved += bytes;
             return Ok(());
         }
@@ -60,12 +71,12 @@ impl SortSpill {
         }
         let sorted = sort_collection(data, orders)?;
         *data = ColumnDataCollection::new(data.types().to_vec());
-        let mut run = memory.spill_file(MemoryTag::OrderBy)?;
+        let mut run = current().spill_file(MemoryTag::OrderBy)?;
         for chunk in sorted.chunks() {
             run.write(chunk)?;
         }
         self.runs.push(run);
-        memory.release(MemoryTag::OrderBy, std::mem::take(&mut self.reserved));
+        self.memory.release(std::mem::take(&mut self.reserved));
         Ok(())
     }
 
@@ -97,7 +108,7 @@ impl SortSpill {
             next: 0,
         });
         self.merge = Some(Merge::new(runs, &types, orders)?);
-        self.release(&memory);
+        self.release();
         Ok(())
     }
 
@@ -109,8 +120,9 @@ impl SortSpill {
         }
     }
 
-    fn release(&mut self, memory: &Arc<QueryMemory>) {
-        memory.release(MemoryTag::OrderBy, std::mem::take(&mut self.reserved));
+    fn release(&mut self) {
+        self.reserved = 0;
+        self.memory.finish();
     }
 }
 

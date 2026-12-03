@@ -2283,9 +2283,10 @@ impl ClientContext {
         // the instance's pool, which all queries take from, has the limit SET gave it in bytes; it follows the setting
         // where that changed otherwise (RESET, the default)
         let pool = &self.home.buffer_pool;
-        let unchanged = shown.as_deref().is_some_and(|shown| {
-            pintail_core::execution::temporary::format_bytes(pool.max_memory() as u64) == shown
-        });
+        pool.set_connection_count(self.home.connections.load(AtomicOrdering::SeqCst) as usize);
+        let unchanged = shown
+            .as_deref()
+            .is_some_and(|shown| pintail_core::execution::temporary::format_bytes(pool.max_memory() as u64) == shown);
         if !unchanged && pool.max_memory() != limit {
             pool.set_limit(limit);
         }
@@ -6006,7 +6007,9 @@ impl ClientContext {
                     && !value.is_null()
                 {
                     let bytes = settings::max_memory_bytes(&value)?;
-                    self.home.buffer_pool.set_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
+                    self.home
+                        .buffer_pool
+                        .set_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
                 }
                 // `EnableExternalAccessSetting::OnSet`: the databases attached so far stay reachable
                 if turning_off_access && !settings::external_access_enabled(&global, &self.settings) {

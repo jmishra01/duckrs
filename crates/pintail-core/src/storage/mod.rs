@@ -24,6 +24,7 @@ pub mod roaring;
 pub mod serialization;
 pub mod statistics;
 pub mod table_data;
+pub mod temporary_memory_manager;
 pub mod wal;
 pub mod writer;
 
