@@ -93,8 +93,14 @@ certificate):
   views, each table's Arrow schema when asked, filtered by catalog, patterns and types) and
   `GetTableTypes`, read from `duckdb_databases()`, `duckdb_schemas()`, `duckdb_tables()` and
   `duckdb_views()`.
-- **Not yet:** transactions, `CancelFlightInfo`, bulk ingest (`CommandStatementIngest`), keys and
-  `GetXdbcTypeInfo`.
+- **Transactions (phase 204):** `BeginTransaction` and `EndTransaction` (commit or rollback), one at a time per
+  session as its connection has. While one is open, a statement (query, update or prepare) must name it, and one
+  that names none or another is refused, not run inside it; a prepared statement runs only in the transaction it
+  was prepared in. A failed commit leaves no transaction open. `GetSqlInfo` says transactions, no savepoints.
+- **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
+  runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
+  cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
+- **Not yet:** bulk ingest (`CommandStatementIngest`), savepoints, keys and `GetXdbcTypeInfo`.
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -239,7 +245,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

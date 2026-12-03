@@ -11,6 +11,11 @@
 //! update), and the metadata ADBC and BI clients ask for: `GetSqlInfo`, `GetCatalogs` (the databases),
 //! `GetDbSchemas`, `GetTables` (with each table's schema when asked) and `GetTableTypes`. Queries take their turn
 //! under `limits.max_running_queries` as the Postgres ones do, and are counted and logged the same way.
+//!
+//! A session has at most one transaction (`BeginTransaction`, `EndTransaction`), as its one connection does. While
+//! it is open, a statement must name it: one that names none, or another, is refused rather than run inside it.
+//! `CancelFlightInfo` (and the older `CancelQuery`) interrupts the session's query if it is the one the ticket of
+//! the `FlightInfo` runs.
 
 use crate::Server;
 use crate::metrics::{QueryOutcome, Refusal};
@@ -19,19 +24,25 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::sql::EndTransaction;
 use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
+    ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionCancelQueryRequest, ActionCancelQueryResult,
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult,
-    CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables,
-    CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
+    ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
+    CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
     SqlSupportedTransaction,
 };
 use arrow_flight::sql::{
     CommandStatementQuery, CommandStatementUpdate, ProstMessageExt, SqlInfo, TicketStatementQuery,
 };
-use arrow_flight::{Action, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket};
+use arrow_flight::{
+    Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightDescriptor,
+    FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket,
+};
 use base64::Engine;
+use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use pintail::arrow::array::Array;
 use pintail::arrow::datatypes::{Field, Schema, SchemaRef};
@@ -48,6 +59,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status, Streaming};
 
+/// The Flight action that cancels the query of a `FlightInfo`.
+const CANCEL_FLIGHT_INFO: &str = "CancelFlightInfo";
+
 /// The session ids of Flight sessions, as their log lines give them: apart from the Postgres ones.
 const FIRST_SESSION: i32 = 1 << 28;
 
@@ -63,6 +77,10 @@ pub(crate) struct FlightSession {
     /// the statements the client prepared, by their handle; handles are the session's own
     prepared: Mutex<HashMap<Vec<u8>, Arc<Prepared>>>,
     next_handle: AtomicU64,
+    /// the id of the session's open transaction, if one; it changes only while the connection is held
+    transaction: Mutex<Option<Bytes>>,
+    /// the ticket of the query the session runs, while it runs: what `CancelFlightInfo` looks for
+    running: Mutex<Option<Bytes>>,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
 }
@@ -71,6 +89,8 @@ pub(crate) struct FlightSession {
 /// an update.
 struct Prepared {
     sql: String,
+    /// the transaction it was prepared in: it runs only in that one
+    transaction: Option<Bytes>,
     statement: pintail::PreparedStatement,
     parameters: Mutex<Vec<Vec<Value>>>,
 }
@@ -93,6 +113,38 @@ impl FlightSession {
             .get(handle)
             .cloned()
             .ok_or_else(|| Status::not_found("no such prepared statement in this session"))
+    }
+
+    /// Whether a statement that names transaction `id` (or none) may run now: the one it names must be the session's
+    /// open one, and one that names none may not run while a transaction is open.
+    fn check_transaction(&self, id: &Option<Bytes>) -> Result<(), Status> {
+        match (id, crate::lock(&self.transaction).as_ref()) {
+            (Some(id), Some(open)) if id == open => Ok(()),
+            (Some(_), _) => Err(Status::not_found(
+                "no such transaction in this session: it ended, or is not its",
+            )),
+            (None, Some(_)) => Err(Status::failed_precondition(
+                "the session has a transaction open: name it in the statement, or end it first",
+            )),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Interrupts the session's query if it runs a ticket of `info`.
+    fn cancel(&self, info: &FlightInfo) -> CancelStatus {
+        let running = crate::lock(&self.running);
+        let runs_it = running.as_ref().is_some_and(|ticket| {
+            info.endpoint
+                .iter()
+                .any(|endpoint| endpoint.ticket.as_ref().is_some_and(|t| t.ticket == *ticket))
+        });
+        if runs_it {
+            // under the lock the query clears `running` with, so the flag is not left set for the next statement
+            self.interrupt.interrupt();
+            CancelStatus::Cancelling
+        } else {
+            CancelStatus::NotCancellable
+        }
     }
 
     /// Interrupts the query the session runs, if one.
@@ -155,9 +207,9 @@ fn sql_info() -> Result<SqlInfoData, String> {
     info.append(SqlInfo::FlightSqlServerSubstrait, false);
     info.append(
         SqlInfo::FlightSqlServerTransaction,
-        SqlSupportedTransaction::None as i32,
+        SqlSupportedTransaction::Transaction as i32,
     );
-    info.append(SqlInfo::FlightSqlServerCancel, false);
+    info.append(SqlInfo::FlightSqlServerCancel, true);
     info.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
     info.build().map_err(|error| error.to_string())
 }
@@ -245,11 +297,14 @@ type Change = Box<dyn FnOnce(&mut Connection) -> pintail::Result<i64> + Send>;
 
 impl Flight {
     /// `DoGet` of a query: `execute` runs it on a blocking thread and its batches stream to the client while it runs.
-    /// A client that stops reading interrupts the query. `sql` is for the log line.
+    /// A client that stops reading interrupts the query. `sql` is for the log line, `ticket` what a cancel names it
+    /// by, and `transaction` the one the statement names.
     async fn stream_rows(
         &self,
         session: Arc<FlightSession>,
         sql: String,
+        ticket: Bytes,
+        transaction: Option<Bytes>,
         execute: Execute,
     ) -> Result<Response<DoGetStream>, Status> {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Item>(2);
@@ -257,6 +312,11 @@ impl Flight {
         let running = session.clone();
         // the blocking side runs until the query ends; the stream below reads what it sends
         let run = run(self.server.clone(), session, move |connection| {
+            if let Err(refused) = running.check_transaction(&transaction) {
+                let _ = sender.blocking_send(Item::End(Err(refused)));
+                return;
+            }
+            *crate::lock(&running.running) = Some(ticket);
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
             let (mut rows, mut bytes) = (0usize, 0usize);
@@ -277,7 +337,13 @@ impl Flight {
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             server.metrics.sent(rows, bytes);
             log_statement(&running.who, &command(&sql), started, rows as u64, kind);
-            let _ = sender.blocking_send(Item::End(result));
+            {
+                // a cancel that came as the query ended must not stop the next statement of a transaction
+                let mut ticket = crate::lock(&running.running);
+                *ticket = None;
+                running.interrupt.clear();
+            }
+            let _ = sender.blocking_send(Item::End(result.map_err(|error| status(&error))));
         });
         tokio::spawn(async move {
             if let Err(error) = run.await {
@@ -286,7 +352,7 @@ impl Flight {
         });
         let schema = match receiver.recv().await {
             Some(Item::Schema(schema)) => schema,
-            Some(Item::End(Err(error))) => return Err(status(&error)),
+            Some(Item::End(Err(error))) => return Err(error),
             Some(Item::End(Ok(()))) => Arc::new(Schema::empty()),
             Some(Item::Batch(_)) => return Err(Status::internal("rows came before their schema")),
             None => return Err(Status::resource_exhausted("the query did not get its turn")),
@@ -294,7 +360,7 @@ impl Flight {
         let batches = futures::stream::unfold(receiver, |mut receiver| async move {
             match receiver.recv().await? {
                 Item::Batch(batch) => Some((Ok(batch), receiver)),
-                Item::End(Err(error)) => Some((Err(FlightError::Tonic(Box::new(status(&error)))), receiver)),
+                Item::End(Err(error)) => Some((Err(FlightError::Tonic(Box::new(error))), receiver)),
                 Item::End(Ok(())) | Item::Schema(_) => None,
             }
         });
@@ -305,11 +371,19 @@ impl Flight {
         Ok(Response::new(Box::pin(stream)))
     }
 
-    /// `DoPut` of a statement that changes rows: `change` runs it on a blocking thread. `sql` is for the log line.
-    async fn update(&self, session: Arc<FlightSession>, sql: String, change: Change) -> Result<i64, Status> {
+    /// `DoPut` of a statement that changes rows: `change` runs it on a blocking thread. `sql` is for the log line, and
+    /// `transaction` the one the statement names.
+    async fn update(
+        &self,
+        session: Arc<FlightSession>,
+        sql: String,
+        transaction: Option<Bytes>,
+        change: Change,
+    ) -> Result<i64, Status> {
         let server = self.server.clone();
         let running = session.clone();
-        let result = run(self.server.clone(), session, move |connection| {
+        run(self.server.clone(), session, move |connection| {
+            running.check_transaction(&transaction)?;
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
             let result = change(connection);
@@ -317,9 +391,27 @@ impl Flight {
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             let rows = result.as_ref().map_or(0, |n| u64::try_from(*n).unwrap_or(0));
             log_statement(&running.who, &command(&sql), started, rows, kind);
-            result
+            result.map_err(|error| status(&error))
         })
-        .await?;
+        .await?
+    }
+
+    /// Runs `sql` (`BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`) for a transaction action, counted and logged as a
+    /// statement.
+    fn transaction_statement(
+        &self,
+        session: &FlightSession,
+        connection: &mut Connection,
+        sql: &str,
+    ) -> Result<(), Status> {
+        let started = Instant::now();
+        session.statements.fetch_add(1, Ordering::Relaxed);
+        let result = connection.query(sql).map(drop);
+        let kind = result.as_ref().err().map(|error| error.kind);
+        self.server
+            .metrics
+            .query(QueryOutcome::of(kind), Some(started.elapsed()));
+        log_statement(&session.who, &command(sql), started, 0, kind);
         result.map_err(|error| status(&error))
     }
 
@@ -526,7 +618,7 @@ async fn run<T: Send + 'static>(
 enum Item {
     Schema(SchemaRef),
     Batch(RecordBatch),
-    End(pintail::Result<()>),
+    End(Result<(), Status>),
 }
 
 type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -605,6 +697,8 @@ impl FlightSqlService for Flight {
             statements: AtomicU64::new(0),
             prepared: Mutex::default(),
             next_handle: AtomicU64::new(1),
+            transaction: Mutex::default(),
+            running: Mutex::default(),
             _slot: slot,
         });
         tracing::info!(
@@ -632,21 +726,22 @@ impl FlightSqlService for Flight {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let session = self.session(request.metadata())?;
-        let sql = query.query;
+        let checking = session.clone();
         let schema = run(self.server.clone(), session, {
-            let sql = sql.clone();
-            move |connection| -> pintail::Result<Schema> {
-                let statement = connection.prepare(&sql)?;
+            let query = query.clone();
+            move |connection| -> Result<Schema, Status> {
+                checking.check_transaction(&query.transaction_id)?;
+                let statement = connection.prepare(&query.query).map_err(|error| status(&error))?;
                 Ok(match statement.result_columns() {
                     Some((names, types)) => pintail::arrow_schema_of(names, types),
                     None => Schema::empty(),
                 })
             }
         })
-        .await?
-        .map_err(|error| status(&error))?;
+        .await??;
+        // the handle carries the statement and its transaction, so `DoGet` checks the transaction again
         let ticket = TicketStatementQuery {
-            statement_handle: sql.into_bytes().into(),
+            statement_handle: query.encode_to_vec().into(),
         };
         let ticket = Ticket {
             ticket: ticket.as_any().encode_to_vec().into(),
@@ -667,12 +762,15 @@ impl FlightSqlService for Flight {
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let session = self.session(request.metadata())?;
-        let sql = String::from_utf8(ticket.statement_handle.to_vec())
+        let query = CommandStatementQuery::decode(ticket.statement_handle)
             .map_err(|_| Status::invalid_argument("a ticket that is not this server's"))?;
+        let sql = query.query;
         let logged = sql.clone();
         self.stream_rows(
             session,
             logged,
+            request.into_inner().ticket,
+            query.transaction_id,
             Box::new(move |connection, on_item| connection.query_arrow_stream(&sql, on_item)),
         )
         .await
@@ -689,6 +787,7 @@ impl FlightSqlService for Flight {
         self.update(
             session,
             logged,
+            update.transaction_id,
             Box::new(move |connection| {
                 let properties = connection.statement_properties(&sql);
                 let result = connection.query(&sql)?;
@@ -705,10 +804,14 @@ impl FlightSqlService for Flight {
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         let session = self.session(request.metadata())?;
         let sql = query.query;
+        let transaction = query.transaction_id;
+        let checking = session.clone();
         let (statement, dataset, parameters) = run(self.server.clone(), session.clone(), {
             let sql = sql.clone();
-            move |connection| -> pintail::Result<_> {
-                let statement = connection.prepare(&sql)?;
+            let transaction = transaction.clone();
+            move |connection| -> Result<_, Status> {
+                checking.check_transaction(&transaction)?;
+                let statement = connection.prepare(&sql).map_err(|error| status(&error))?;
                 let dataset = match statement.result_columns() {
                     Some((names, types)) => pintail::arrow_schema_of(names, types),
                     None => Schema::empty(),
@@ -726,8 +829,7 @@ impl FlightSqlService for Flight {
                 Ok((statement, dataset, parameters))
             }
         })
-        .await?
-        .map_err(|error| status(&error))?;
+        .await??;
         let handle = session
             .next_handle
             .fetch_add(1, Ordering::Relaxed)
@@ -737,6 +839,7 @@ impl FlightSqlService for Flight {
             handle.clone(),
             Arc::new(Prepared {
                 sql,
+                transaction,
                 statement,
                 parameters: Mutex::default(),
             }),
@@ -780,6 +883,7 @@ impl FlightSqlService for Flight {
     ) -> Result<Response<FlightInfo>, Status> {
         let session = self.session(request.metadata())?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
+        session.check_transaction(&prepared.transaction)?;
         let schema = match prepared.statement.result_columns() {
             Some((names, types)) => pintail::arrow_schema_of(names, types),
             None => Schema::empty(),
@@ -801,9 +905,12 @@ impl FlightSqlService for Flight {
         }
         let values = rows.pop().unwrap_or_default();
         let logged = prepared.sql.clone();
+        let transaction = prepared.transaction.clone();
         self.stream_rows(
             session,
             logged,
+            request.into_inner().ticket,
+            transaction,
             Box::new(move |connection, on_item| connection.execute_arrow_stream(&prepared.statement, &values, on_item)),
         )
         .await
@@ -824,10 +931,12 @@ impl FlightSqlService for Flight {
             rows.push(Vec::new());
         }
         let logged = prepared.sql.clone();
+        let transaction = prepared.transaction.clone();
         // each row of parameters runs the statement once: a batch insert, say
         self.update(
             session,
             logged,
+            transaction,
             Box::new(move |connection| {
                 let properties = Some(prepared.statement.properties());
                 let mut changed = 0;
@@ -976,6 +1085,106 @@ impl FlightSqlService for Flight {
             builder.append(table_type);
         }
         Ok(one_batch(builder.build().map_err(arrow_status)?))
+    }
+
+    async fn do_action_begin_transaction(
+        &self,
+        _query: ActionBeginTransactionRequest,
+        request: Request<Action>,
+    ) -> Result<ActionBeginTransactionResult, Status> {
+        let session = self.session(request.metadata())?;
+        let flight = self.clone();
+        let opening = session.clone();
+        run(self.server.clone(), session, move |connection| {
+            let mut open = crate::lock(&opening.transaction);
+            if open.is_some() {
+                return Err(Status::failed_precondition(
+                    "the session has a transaction open: a session has one at a time",
+                ));
+            }
+            flight.transaction_statement(&opening, connection, "BEGIN TRANSACTION")?;
+            let id = Bytes::from(format!("t{}", opening.next_handle.fetch_add(1, Ordering::Relaxed)));
+            *open = Some(id.clone());
+            Ok(ActionBeginTransactionResult { transaction_id: id })
+        })
+        .await?
+    }
+
+    async fn do_action_end_transaction(
+        &self,
+        query: ActionEndTransactionRequest,
+        request: Request<Action>,
+    ) -> Result<(), Status> {
+        let session = self.session(request.metadata())?;
+        let sql = match EndTransaction::try_from(query.action) {
+            Ok(EndTransaction::Commit) => "COMMIT",
+            Ok(EndTransaction::Rollback) => "ROLLBACK",
+            _ => return Err(Status::invalid_argument("end a transaction with COMMIT or ROLLBACK")),
+        };
+        let flight = self.clone();
+        let ending = session.clone();
+        run(self.server.clone(), session, move |connection| {
+            let mut open = crate::lock(&ending.transaction);
+            if open.as_ref() != Some(&query.transaction_id) {
+                return Err(Status::not_found(
+                    "no such transaction in this session: it ended, or is not its",
+                ));
+            }
+            *open = None;
+            let result = flight.transaction_statement(&ending, connection, sql);
+            if result.is_err() && sql == "COMMIT" {
+                // a commit that failed leaves no transaction behind, as the protocol's client expects
+                let _ = connection.query("ROLLBACK");
+            }
+            result
+        })
+        .await?
+    }
+
+    async fn do_action_cancel_query(
+        &self,
+        query: ActionCancelQueryRequest,
+        request: Request<Action>,
+    ) -> Result<ActionCancelQueryResult, Status> {
+        let session = self.session(request.metadata())?;
+        let info = FlightInfo::decode(query.info)
+            .map_err(|_| Status::invalid_argument("a CancelQuery whose info is no FlightInfo"))?;
+        // `CancelResult` (which the crate does not export) numbers its answers as `CancelStatus` does
+        Ok(ActionCancelQueryResult {
+            result: session.cancel(&info) as i32,
+        })
+    }
+
+    async fn do_action_fallback(
+        &self,
+        request: Request<Action>,
+    ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+        if request.get_ref().r#type != CANCEL_FLIGHT_INFO {
+            return Err(Status::invalid_argument(format!(
+                "no such action: {:?}",
+                request.get_ref().r#type
+            )));
+        }
+        let session = self.session(request.metadata())?;
+        let cancel = CancelFlightInfoRequest::decode(request.into_inner().body)
+            .map_err(|_| Status::invalid_argument("a CancelFlightInfo that is no CancelFlightInfoRequest"))?;
+        let info = cancel
+            .info
+            .ok_or_else(|| Status::invalid_argument("a CancelFlightInfo without its FlightInfo"))?;
+        let answer = CancelFlightInfoResult {
+            status: session.cancel(&info) as i32,
+        };
+        let result = arrow_flight::Result {
+            body: answer.encode_to_vec().into(),
+        };
+        Ok(Response::new(Box::pin(futures::stream::iter([Ok(result)]))))
+    }
+
+    async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
+        Some(vec![Ok(ActionType {
+            r#type: CANCEL_FLIGHT_INFO.to_string(),
+            description: "Interrupt the query of a FlightInfo, if the session runs it".to_string(),
+        })])
     }
 
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}

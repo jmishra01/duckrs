@@ -503,3 +503,168 @@ async fn metadata_lists_the_session_database() {
     let info = client.get_table_types().await.unwrap();
     assert_eq!(strings(&fetch(&mut client, info).await, 0), ["TABLE", "VIEW"]);
 }
+
+/// The rows of `SELECT count(*) FROM t` as the client sees it, in transaction `transaction` if one.
+async fn count(client: &mut FlightSqlServiceClient<Channel>, transaction: Option<bytes::Bytes>) -> Result<i64, String> {
+    let info = client
+        .execute("SELECT count(*) FROM t".into(), transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client
+        .do_get(ticket)
+        .await
+        .map_err(|e| e.to_string())?
+        .try_collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(column::<Int64Array>(&batches[0], 0).value(0))
+}
+
+/// Transactions: what they change is seen only inside them until they commit, a rollback undoes it, a session has one
+/// at a time, and while one is open a statement must name it.
+#[tokio::test]
+async fn transactions_commit_roll_back_and_guard_their_statements() {
+    use arrow_flight::sql::EndTransaction;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE t (i INTEGER)".into(), None)
+        .await
+        .unwrap();
+
+    let first = client.begin_transaction().await.unwrap();
+    let error = client.begin_transaction().await.unwrap_err().to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(
+        client
+            .execute_update("INSERT INTO t VALUES (1), (2)".into(), Some(first.clone()))
+            .await
+            .unwrap(),
+        2
+    );
+    let error = client
+        .execute_update("INSERT INTO t VALUES (3)".into(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    let error = count(&mut client, None).await.unwrap_err();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(count(&mut client, Some(first.clone())).await.unwrap(), 2);
+    // a statement of another session's transaction is not this one's
+    let error = count(&mut other, Some(first.clone())).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+    assert_eq!(
+        count(&mut other, None).await.unwrap(),
+        0,
+        "uncommitted rows are the transaction's own"
+    );
+    client
+        .end_transaction(first.clone(), EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert_eq!(count(&mut client, None).await.unwrap(), 0);
+    let error = client
+        .end_transaction(first.clone(), EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+    let error = count(&mut client, Some(first)).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a statement prepared in a transaction runs in it, and only while it is open
+    let second = client.begin_transaction().await.unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO t VALUES (10)".into(), Some(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    client.end_transaction(second, EndTransaction::Commit).await.unwrap();
+    assert_eq!(count(&mut other, None).await.unwrap(), 2);
+    let error = insert.execute_update().await.unwrap_err().to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a commit that fails leaves the session free for the next transaction
+    client
+        .execute_update("CREATE TABLE u (k INTEGER PRIMARY KEY)".into(), None)
+        .await
+        .unwrap();
+    let third = client.begin_transaction().await.unwrap();
+    client
+        .execute_update("INSERT INTO u VALUES (1)".into(), Some(third.clone()))
+        .await
+        .unwrap();
+    other
+        .execute_update("INSERT INTO u VALUES (1)".into(), None)
+        .await
+        .unwrap();
+    let error = client
+        .end_transaction(third, EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.is_empty());
+    assert_eq!(count(&mut client, None).await.unwrap(), 2);
+    let fourth = client.begin_transaction().await.unwrap();
+    client.end_transaction(fourth, EndTransaction::Rollback).await.unwrap();
+}
+
+/// `CancelFlightInfo` interrupts the query of the FlightInfo it names while the session runs it, and nothing else.
+#[tokio::test]
+async fn cancel_flight_info_interrupts_the_running_query() {
+    use arrow_flight::{Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus};
+    use prost::Message;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let cancel = |client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo| {
+        let mut client = client.clone();
+        async move {
+            let action = Action::new("CancelFlightInfo", CancelFlightInfoRequest::new(info).encode_to_vec());
+            let mut answers = client.do_action(action).await.unwrap();
+            let answer = answers.message().await.unwrap().unwrap();
+            CancelFlightInfoResult::decode(answer.body).unwrap().status()
+        }
+    };
+    let long = client
+        .execute("SELECT count(*) FROM range(1000000000000)".into(), None)
+        .await
+        .unwrap();
+    // a query that does not run is not cancelled
+    assert_eq!(cancel(&mut client, long.clone()).await, CancelStatus::NotCancellable);
+
+    let mut reader = client.clone();
+    let ticket = long.endpoint[0].ticket.clone().unwrap();
+    let running = tokio::spawn(async move {
+        match reader.do_get(ticket).await {
+            Ok(stream) => stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    let mut status = CancelStatus::NotCancellable;
+    for _ in 0..100 {
+        status = cancel(&mut client, long.clone()).await;
+        if status == CancelStatus::Cancelling {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, CancelStatus::Cancelling);
+    let error = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the query stopped")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("Interrupted"), "{error}");
+    assert_eq!(cancel(&mut client, long).await, CancelStatus::NotCancellable);
+    // the interruption ends with its query
+    let (_, batches) = query(&mut client, "SELECT 7 AS x").await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+}
