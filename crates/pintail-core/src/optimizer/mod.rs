@@ -362,6 +362,12 @@ pub fn optimize_timed(
     // `LogicalSecureView::AnalyzeStatistics`, before the filters the optimizer pushes into a view are mistaken for
     // the view restricting its own rows
     analyze_secure_views(&mut plan);
+    // `LowerMandatoryAggregateRewrites`: before any other pass
+    plan = run(
+        "mandatory_aggregate_rewrites",
+        plan,
+        &mut aggregate_rewriter::lower_frequency_rewrites,
+    );
     if options.expression_rewriter {
         plan = run("expression_rewriter", plan, &mut |mut plan| {
             rewriter::rewrite_plan(&mut plan);

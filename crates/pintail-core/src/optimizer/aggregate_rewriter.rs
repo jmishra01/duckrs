@@ -395,6 +395,364 @@ fn sum_addition(aggregate: &BoundAggregate) -> Option<(BoundExpr, BoundExpr)> {
         .then(|| (constant.clone(), main.clone()))
 }
 
+/// `Optimizer::LowerMandatoryAggregateRewrites` of the frequency aggregates (`FrequencyAggregateRewrite`): `histogram`,
+/// `mode` and `entropy` of a value are aggregates of how often each value occurs, so a GROUP BY of the groups and the
+/// value counts the rows (`count_star()`), and an aggregate over those counts finishes them; a projection computes
+/// the results. The aggregates of a GROUP BY share these stages when they read the same value under the same filter
+/// (`TryMergeRewrite`). A GROUP BY with other aggregates beside them, which C++ splits into branches over a CTE of
+/// its input, is left as it is.
+pub(super) fn lower_frequency_rewrites(mut plan: LogicalOperator) -> LogicalOperator {
+    let mut next = max_table_index(&plan) + 1;
+    lower_frequency(&mut plan, &mut next);
+    plan
+}
+
+fn lower_frequency(op: &mut LogicalOperator, next: &mut usize) -> HashMap<ColumnBinding, ColumnBinding> {
+    let mut map = HashMap::new();
+    for child in &mut op.children {
+        map.extend(lower_frequency(child, next));
+    }
+    if !map.is_empty() {
+        visit_bindings(&mut op.kind, &mut |binding, depth| {
+            if depth == 0
+                && let Some(new) = map.get(binding)
+            {
+                *binding = *new;
+            }
+        });
+    }
+    if matches!(
+        op.kind,
+        K::Union { .. } | K::ExceptIntersect { .. } | K::MaterializedCte { .. } | K::Projection { .. }
+    ) {
+        map.clear();
+    }
+    if matches!(op.kind, K::Aggregate { .. })
+        && let Some(rewritten) = frequency_rewrite(op, next)
+    {
+        map.extend(rewritten);
+    }
+    map
+}
+
+/// Which frequency aggregate an aggregate is: its finalize, whether it skips NULLs and whether it keeps the order.
+#[derive(Clone, Copy, PartialEq)]
+enum Frequency {
+    Histogram,
+    Mode,
+    Entropy,
+}
+
+fn frequency_kind(aggregate: &BoundAggregate) -> Option<Frequency> {
+    // `ShouldRewrite`: a state that is exported is not rewritten
+    if aggregate.function.export.is_some() || aggregate.children.len() != 1 {
+        return None;
+    }
+    match aggregate.function.name.as_str() {
+        "histogram" => Some(Frequency::Histogram),
+        "mode" => Some(Frequency::Mode),
+        "entropy" => Some(Frequency::Entropy),
+        _ => None,
+    }
+}
+
+/// `MultiStageAggregateRewriter::TryRewrite` with one rewrite set (`CreateRewriteBranch`): the GROUP BY as its two
+/// stages and a projection, and where the columns of the GROUP BY went.
+fn frequency_rewrite(op: &mut LogicalOperator, next: &mut usize) -> Option<HashMap<ColumnBinding, ColumnBinding>> {
+    let K::Aggregate {
+        group_index,
+        aggregate_index,
+        groups,
+        aggregates,
+        grouping_sets,
+        grouping_functions,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if aggregates.is_empty() || !grouping_functions.is_empty() || grouping_sets.len() > 1 || op.children.len() != 1 {
+        return None;
+    }
+    if grouping_sets.len() == 1 && grouping_sets[0].len() != groups.len() {
+        return None;
+    }
+    let kinds: Vec<Frequency> = aggregates.iter().map(frequency_kind).collect::<Option<_>>()?;
+    // one set: the same value, filter and DISTINCT
+    let first = &aggregates[0];
+    let value = first.children[0].clone();
+    if aggregates.iter().any(|a| {
+        !equals(&a.children[0], &value)
+            || a.distinct != first.distinct
+            || match (&a.filter, &first.filter) {
+                (None, None) => false,
+                (Some(a), Some(b)) => !equals(a, b),
+                _ => true,
+            }
+    }) {
+        return None;
+    }
+    let group_count = groups.len();
+    // stage 1: the groups and the value (and the filter), with how many rows and the smallest sort key of the order
+    let mut frequency_groups: Vec<BoundExpr> = groups.clone();
+    frequency_groups.push(value.clone());
+    let filter_column = first.filter.as_ref().map(|filter| {
+        frequency_groups.push(filter.clone());
+        frequency_groups.len() - 1
+    });
+    let mut frequency_aggregates: Vec<BoundAggregate> = Vec::new();
+    let count_column = if first.distinct {
+        None
+    } else {
+        let count_star = BuiltinFunctions::get().aggregate("count_star")?;
+        frequency_aggregates.push(bind_aggregate_function(count_star, Vec::new(), None, false).ok()?);
+        Some(0)
+    };
+    let stage1_groups = *next;
+    let stage1_aggregates = *next + 1;
+    let stage2_groups = *next + 2;
+    let stage2_aggregates = *next + 3;
+    let projection_index = *next + 4;
+    // the order of each mode that keeps it: the smallest sort key of the order among a value's rows
+    let mut order_keys: Vec<Option<BoundExpr>> = Vec::with_capacity(aggregates.len());
+    for (aggregate, kind) in aggregates.iter().zip(&kinds) {
+        if *kind != Frequency::Mode || aggregate.order_by.is_empty() {
+            order_keys.push(None);
+            continue;
+        }
+        let key = ordered_sort_key(&aggregate.order_by)?;
+        let min = bind_aggregate("min", key)?;
+        let at = match frequency_aggregates.iter().position(|a| same_aggregate(a, &min)) {
+            Some(at) => at,
+            None => {
+                frequency_aggregates.push(min);
+                frequency_aggregates.len() - 1
+            }
+        };
+        let ty = frequency_aggregates[at].return_type.clone();
+        order_keys.push(Some(BoundExpr::column_ref(
+            ColumnBinding::new(stage1_aggregates, at),
+            ty,
+            "",
+        )));
+    }
+    // stage 2: the groups, with the finalize of each aggregate over the values and their frequencies
+    let value_ref = BoundExpr::column_ref(
+        ColumnBinding::new(stage1_groups, group_count),
+        value.return_type.clone(),
+        "",
+    );
+    let frequency = match count_column {
+        Some(at) => BoundExpr::column_ref(ColumnBinding::new(stage1_aggregates, at), LogicalType::BIGINT, ""),
+        None => BoundExpr::constant(Value::bigint(1)),
+    };
+    // all three skip NULLs
+    let not_null = BoundExpr::new(
+        BoundExprKind::Operator {
+            op: BoundOperator::IsNotNull,
+            children: vec![value_ref.clone()],
+        },
+        LogicalType::BOOLEAN,
+    );
+    let filter = match filter_column {
+        Some(at) => BoundExpr::new(
+            BoundExprKind::Conjunction {
+                and: true,
+                children: vec![
+                    BoundExpr::column_ref(ColumnBinding::new(stage1_groups, at), LogicalType::BOOLEAN, ""),
+                    not_null,
+                ],
+            },
+            LogicalType::BOOLEAN,
+        ),
+        None => not_null,
+    };
+    let mut final_aggregates: Vec<BoundAggregate> = Vec::new();
+    let mut results = Vec::with_capacity(aggregates.len());
+    for ((aggregate, kind), order_key) in aggregates.iter().zip(&kinds).zip(order_keys) {
+        let mut add = |bound: BoundAggregate| -> BoundExpr {
+            let at = match final_aggregates.iter().position(|a| same_aggregate(a, &bound)) {
+                Some(at) => at,
+                None => {
+                    final_aggregates.push(bound);
+                    final_aggregates.len() - 1
+                }
+            };
+            BoundExpr::column_ref(
+                ColumnBinding::new(stage2_aggregates, at),
+                final_aggregates[at].return_type.clone(),
+                "",
+            )
+        };
+        let result = match kind {
+            // `FinalizeHistogramRewrite`
+            Frequency::Histogram => {
+                let entry = crate::function::nested::bind_nested_function(
+                    "row",
+                    vec![String::new(), String::new()],
+                    vec![
+                        value_ref.clone(),
+                        frequency.clone().cast_to(&LogicalType::UBIGINT, false),
+                    ],
+                )
+                .ok()?;
+                let list = bind_with_filter("list", vec![entry], &filter)?;
+                let list = add(list);
+                let sorted = bind_scalar("list_sort", vec![list])?;
+                bind_scalar("map_from_entries", vec![sorted])?
+            }
+            // `FinalizeModeRewrite`: the most frequent value, the first of its order among equally frequent ones
+            Frequency::Mode => match order_key {
+                Some(order_key) => {
+                    let key = crate::function::extras::bind_function(
+                        "create_sort_key",
+                        &[],
+                        vec![
+                            frequency.clone(),
+                            BoundExpr::constant(Value::varchar("DESC NULLS LAST")),
+                            order_key,
+                            BoundExpr::constant(Value::varchar("ASC NULLS LAST")),
+                        ],
+                    )
+                    .ok()?;
+                    add(bind_with_filter("arg_min", vec![value_ref.clone(), key], &filter)?)
+                }
+                None => add(bind_with_filter(
+                    "arg_max",
+                    vec![value_ref.clone(), frequency.clone()],
+                    &filter,
+                )?),
+            },
+            // `FinalizeEntropyRewrite`: log2(n) - sum(f * log2(f)) / n, 0 without rows
+            Frequency::Entropy => {
+                let total = add(bind_with_filter("sum", vec![frequency.clone()], &filter)?);
+                let log_frequency = bind_scalar("log2", vec![frequency.clone()])?;
+                let weighted = bind_scalar("*", vec![frequency.clone(), log_frequency])?;
+                let weighted = add(bind_with_filter("sum", vec![weighted], &filter)?);
+                let log_total = bind_scalar("log2", vec![total.clone()])?;
+                let normalized = bind_scalar("/", vec![weighted, total])?;
+                let entropy = bind_scalar("-", vec![log_total, normalized])?;
+                BoundExpr::new(
+                    BoundExprKind::Operator {
+                        op: BoundOperator::Coalesce,
+                        children: vec![entropy, BoundExpr::constant(Value::double(0.0))],
+                    },
+                    LogicalType::DOUBLE,
+                )
+            }
+        };
+        if result.return_type != aggregate.return_type {
+            return None;
+        }
+        results.push(result);
+    }
+    // the operators: stage 1 over the input, stage 2 over stage 1, the projection over stage 2
+    let original_groups = groups.clone();
+    let (old_groups, old_aggregates) = (*group_index, *aggregate_index);
+    let aggregate_count = aggregates.len();
+    let input = op.children.pop()?;
+    let stage1 = LogicalOperator::new(
+        K::Aggregate {
+            group_index: stage1_groups,
+            aggregate_index: stage1_aggregates,
+            groupings_index: *next + 5,
+            groups: frequency_groups,
+            aggregates: frequency_aggregates,
+            grouping_sets: Vec::new(),
+            grouping_functions: Vec::new(),
+            perfect_hash: None,
+            domain_cap: None,
+        },
+        vec![input],
+    );
+    let stage2_group_refs: Vec<BoundExpr> = original_groups
+        .iter()
+        .enumerate()
+        .map(|(at, g)| BoundExpr::column_ref(ColumnBinding::new(stage1_groups, at), g.return_type.clone(), ""))
+        .collect();
+    let stage2 = LogicalOperator::new(
+        K::Aggregate {
+            group_index: stage2_groups,
+            aggregate_index: stage2_aggregates,
+            groupings_index: *next + 6,
+            groups: stage2_group_refs,
+            aggregates: final_aggregates,
+            grouping_sets: Vec::new(),
+            grouping_functions: Vec::new(),
+            perfect_hash: None,
+            domain_cap: None,
+        },
+        vec![stage1],
+    );
+    *next += 7;
+    let mut map = HashMap::new();
+    let mut expressions = Vec::with_capacity(group_count + aggregate_count);
+    for (at, group) in original_groups.iter().enumerate() {
+        map.insert(
+            ColumnBinding::new(old_groups, at),
+            ColumnBinding::new(projection_index, at),
+        );
+        expressions.push(BoundExpr::column_ref(
+            ColumnBinding::new(stage2_groups, at),
+            group.return_type.clone(),
+            "",
+        ));
+    }
+    for (at, result) in results.into_iter().enumerate() {
+        map.insert(
+            ColumnBinding::new(old_aggregates, at),
+            ColumnBinding::new(projection_index, group_count + at),
+        );
+        expressions.push(result);
+    }
+    *op = LogicalOperator::new(
+        K::Projection {
+            table_index: projection_index,
+            expressions,
+        },
+        vec![stage2],
+    );
+    Some(map)
+}
+
+/// `create_sort_key` of an aggregate's ORDER BY.
+fn ordered_sort_key(order_by: &[(BoundExpr, pintail_common::sort_key::OrderModifiers)]) -> Option<BoundExpr> {
+    let mut keys = Vec::with_capacity(order_by.len() * 2);
+    for (expr, modifiers) in order_by {
+        let order = match modifiers.order {
+            OrderType::Ascending => "ASC",
+            OrderType::Descending => "DESC",
+        };
+        let nulls = match modifiers.nulls {
+            NullOrder::NullsFirst => "NULLS FIRST",
+            NullOrder::NullsLast => "NULLS LAST",
+        };
+        keys.push(expr.clone());
+        keys.push(BoundExpr::constant(Value::varchar(format!("{order} {nulls}"))));
+    }
+    crate::function::extras::bind_function("create_sort_key", &[], keys).ok()
+}
+
+/// An aggregate of the rows `filter` keeps, its arguments apart.
+fn bind_with_filter(name: &str, children: Vec<BoundExpr>, filter: &BoundExpr) -> Option<BoundAggregate> {
+    let set = BuiltinFunctions::get().aggregate(name)?;
+    crate::function::binder::bind_aggregate_function_unpacked(set, children, Some(filter.clone()), false).ok()
+}
+
+/// Whether two aggregates compute the same (`FindExpression`).
+fn same_aggregate(a: &BoundAggregate, b: &BoundAggregate) -> bool {
+    a.function.name == b.function.name
+        && a.distinct == b.distinct
+        && a.return_type == b.return_type
+        && a.children.len() == b.children.len()
+        && a.children.iter().zip(&b.children).all(|(x, y)| equals(x, y))
+        && match (&a.filter, &b.filter) {
+            (None, None) => true,
+            (Some(x), Some(y)) => equals(x, y),
+            _ => false,
+        }
+}
+
 /// `RewriteAggregateCallbacks`: each aggregate replaced by its function's direct rewrite, where it has one.
 fn rewrite_aggregate_callbacks(op: &mut LogicalOperator) {
     for child in &mut op.children {
@@ -470,7 +828,9 @@ fn rewrite_ordered_first(aggregate: &BoundAggregate) -> Option<BoundAggregate> {
     let mut children = aggregate.children.clone();
     children.push(key);
     let set = BuiltinFunctions::get().aggregate(name)?;
-    let rewritten = bind_aggregate_function(set, children, aggregate.filter.clone(), false).ok()?;
+    let rewritten =
+        crate::function::binder::bind_aggregate_function_unpacked(set, children, aggregate.filter.clone(), false)
+            .ok()?;
     (rewritten.return_type == aggregate.return_type).then_some(rewritten)
 }
 

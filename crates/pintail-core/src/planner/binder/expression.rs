@@ -8,7 +8,7 @@
 use super::{Binder, ColumnMode, CorrelatedColumn, binder_error};
 use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry};
 use crate::execution::expression_executor::{evaluate_scalar, try_evaluate_scalar};
-use crate::function::binder::{bind_aggregate_function, bind_scalar_function, expression_return_type};
+use crate::function::binder::{bind_scalar_function, expression_return_type};
 use crate::function::combine_types::{force_max_logical_type, normalize_type, try_max_logical_type};
 use crate::function::generic::{bind_generic_function, bind_unnest, is_generic_function, is_unnest};
 use crate::function::holistic::negate_fractions;
@@ -3895,7 +3895,8 @@ impl Binder<'_> {
         } else {
             children
         };
-        let mut aggregate = bind_aggregate_function(set, children, filter, function.distinct)?;
+        let mut aggregate =
+            crate::function::binder::bind_aggregate_function_unpacked(set, children, filter, function.distinct)?;
         // `MultiStageAggregateRewriter`: a DISTINCT aggregate (other than count, whose argument is
         // collated already) tells its rows apart by their collated values, and aggregates the values
         if aggregate.distinct
