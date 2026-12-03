@@ -409,15 +409,18 @@ pub fn bitpacking_rows(segment: &[u8], count: usize, width: usize, rows: &[u32],
     const CONSTANT: u32 = 2;
     const CONSTANT_DELTA: u32 = 3;
     const FOR: u32 = 5;
-    let mut decoded: Option<Vec<u8>> = None;
+    // a group whose values depend on those before them (DELTA_FOR, CONSTANT_DELTA's kin): that group decoded, once
+    let mut decoded: Option<(usize, Vec<u8>)> = None;
     let mut take_decoded = |row: usize, out: &mut Vec<u8>| -> Result<()> {
-        if decoded.is_none() {
-            let mut all = Vec::with_capacity(count * width);
-            scan_bitpacking(segment, count, width, &mut all)?;
-            decoded = Some(all);
+        let group = row / METADATA_GROUP_SIZE;
+        if decoded.as_ref().is_none_or(|(at, _)| *at != group) {
+            let mut values = Vec::with_capacity(METADATA_GROUP_SIZE * width);
+            scan_bitpacking_groups(segment, count, width, group..group + 1, &mut values)?;
+            decoded = Some((group, values));
         }
-        let all = decoded.as_ref().expect("just decoded");
-        out.extend_from_slice(bytes(all, row * width, width, "a bitpacked value")?);
+        let (_, values) = decoded.as_ref().expect("just decoded");
+        let at = (row % METADATA_GROUP_SIZE) * width;
+        out.extend_from_slice(bytes(values, at, width, "a bitpacked value")?);
         Ok(())
     };
     let group_count = count.div_ceil(METADATA_GROUP_SIZE);
@@ -523,6 +526,68 @@ fn push_le(out: &mut Vec<u8>, value: u64, width: usize) {
 /// `BitpackingScanPartial`. A segment is groups of 2048 values, each with its own mode, and a table
 /// at the end of where they are, last group first.
 pub fn scan_bitpacking(segment: &[u8], count: usize, width: usize, out: &mut impl ByteSink) -> Result<()> {
+    scan_bitpacking_groups(segment, count, width, 0..count.div_ceil(METADATA_GROUP_SIZE), out)
+}
+
+/// [`scan_bitpacking`] of rows `rows` of the segment only (`BitpackingScanPartial` after `BitpackingSkip`): the groups
+/// of [`METADATA_GROUP_SIZE`] rows they are in are decoded into `scratch`, and the rows copied to `out`.
+pub fn scan_bitpacking_rows(
+    segment: &[u8],
+    count: usize,
+    width: usize,
+    rows: std::ops::Range<usize>,
+    scratch: &mut Vec<u8>,
+    decoded: &mut std::ops::Range<usize>,
+    out: &mut [u8],
+) -> Result<()> {
+    const GROUP: usize = METADATA_GROUP_SIZE;
+    if rows.end > count || out.len() < rows.len() * width {
+        return Err(corrupt("rows past the rows of a bitpacked segment"));
+    }
+    let (mut row, mut written) = (rows.start, 0);
+    while row < rows.end {
+        let group = row / GROUP;
+        let group_end = ((group + 1) * GROUP).min(count);
+        let cached = decoded.start <= group && group < decoded.end;
+        if !cached && row == group * GROUP && group_end <= rows.end {
+            // groups all of whose rows are wanted are decoded where they go
+            let mut last = group + 1;
+            while last * GROUP < rows.end && ((last + 1) * GROUP).min(count) <= rows.end {
+                last += 1;
+            }
+            let end = (last * GROUP).min(count);
+            let target = &mut out[written..written + (end - row) * width];
+            scan_bitpacking_groups(segment, count, width, group..last, &mut SliceSink::new(target))?;
+            written += (end - row) * width;
+            row = end;
+            continue;
+        }
+        // a group of which only some rows are wanted: decoded once, as the rows after these go on in it
+        if !cached {
+            scratch.clear();
+            scan_bitpacking_groups(segment, count, width, group..group + 1, scratch)?;
+            *decoded = group..group + 1;
+        }
+        let to = group_end.min(rows.end);
+        let skip = (row - group * GROUP) * width;
+        let values = scratch
+            .get(skip..skip + (to - row) * width)
+            .ok_or_else(|| corrupted("Corrupted bitpacking segment: a group has fewer values than its rows"))?;
+        out[written..written + values.len()].copy_from_slice(values);
+        written += values.len();
+        row = to;
+    }
+    Ok(())
+}
+
+/// The groups `groups` of a bitpacked segment of `count` rows.
+fn scan_bitpacking_groups(
+    segment: &[u8],
+    count: usize,
+    width: usize,
+    groups: std::ops::Range<usize>,
+    out: &mut impl ByteSink,
+) -> Result<()> {
     const HEADER_SIZE: usize = 8;
     const CONSTANT: u32 = 2;
     const CONSTANT_DELTA: u32 = 3;
@@ -558,7 +623,7 @@ pub fn scan_bitpacking(segment: &[u8], count: usize, width: usize, out: &mut imp
         Ok(u128::from_le_bytes(value))
     };
 
-    for index in 0..group_count {
+    for index in groups {
         let (offset, mode) = group(index)?;
         let end = if index + 1 < group_count {
             group(index + 1)?.0
@@ -1622,6 +1687,11 @@ pub fn scan_dict_fsst(segment: &[u8], count: usize, out: &mut StringRows, nulls:
 
 /// The header, symbol table, lengths and indices of a DICT_FSST segment, checked as C++ checks them.
 fn parse_dict_fsst(segment: &[u8], count: usize) -> Result<DictFsst<'_>> {
+    parse_dict_fsst_as(segment, count, true)
+}
+
+/// [`parse_dict_fsst`], with the indices of the rows unpacked only if `unpack_indices`.
+fn parse_dict_fsst_as(segment: &[u8], count: usize, unpack_indices: bool) -> Result<DictFsst<'_>> {
     const HEADER_SIZE: usize = 16;
     const DICTIONARY: u8 = 0;
     const DICT_FSST: u8 = 1;
@@ -1654,6 +1724,7 @@ fn parse_dict_fsst(segment: &[u8], count: usize) -> Result<DictFsst<'_>> {
         ));
     }
     let mut position = HEADER_SIZE;
+    let dictionary_at = position;
     let dictionary = bytes(segment, position, dict_size, what)?;
     position = align(position + dict_size, 8);
     let table = bytes(segment, position, table_size, what)?;
@@ -1662,7 +1733,8 @@ fn parse_dict_fsst(segment: &[u8], count: usize) -> Result<DictFsst<'_>> {
     let lengths = unpack_u32(packed, dict_count, lengths_width, what)?;
     position = align(position + packed.len(), 8);
     let packed = bytes(segment, position, packed_size(count, indices_width), what)?;
-    let indices = (mode != FSST_ONLY)
+    let packed_indices = (mode != FSST_ONLY).then(|| (position..position + packed.len(), indices_width));
+    let indices = (mode != FSST_ONLY && unpack_indices)
         .then(|| unpack_u32(packed, count, indices_width, what))
         .transpose()?;
 
@@ -1688,6 +1760,8 @@ fn parse_dict_fsst(segment: &[u8], count: usize) -> Result<DictFsst<'_>> {
         ends,
         decoder,
         indices,
+        dictionary_at,
+        packed_indices,
     })
 }
 
@@ -1698,6 +1772,9 @@ struct DictFsst<'a> {
     ends: Vec<usize>,
     decoder: Option<FsstDecoder>,
     indices: Option<Vec<u32>>,
+    /// where in the segment the dictionary starts, and the packed indices with their width (none for FSST_ONLY)
+    dictionary_at: usize,
+    packed_indices: Option<(std::ops::Range<usize>, usize)>,
 }
 
 impl DictFsst<'_> {
@@ -1805,6 +1882,176 @@ pub fn decode_dict_fsst_rows_onto(
         selection.push(position[index]);
     }
     Ok(())
+}
+
+/// A DICT_FSST segment read a vector at a time (`DictFSSTCompressionStorage::StringScanPartial`): its block stays
+/// pinned, its dictionary lengths and symbol table are read once, and for each range of rows only their indices are
+/// unpacked and only the entries they use are decoded.
+pub struct DictFsstSegment {
+    block: std::sync::Arc<Vec<u8>>,
+    /// the rows of the segment
+    count: usize,
+    dictionary: std::ops::Range<usize>,
+    ends: Vec<usize>,
+    decoder: Option<FsstDecoder>,
+    packed_indices: Option<(std::ops::Range<usize>, usize)>,
+    /// by entry, where it went in the entries of the current range, valid where `stamp` is `epoch`
+    position: Vec<u32>,
+    stamp: Vec<u32>,
+    epoch: u32,
+    indices: Vec<u32>,
+}
+
+impl std::fmt::Debug for DictFsstSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DictFsstSegment")
+            .field("count", &self.count)
+            .field("entries", &self.ends.len())
+            .finish()
+    }
+}
+
+impl DictFsstSegment {
+    pub fn open(block: std::sync::Arc<Vec<u8>>, offset: usize, count: usize) -> Result<Self> {
+        let segment = block
+            .get(offset..)
+            .ok_or_else(|| corrupted("Corrupted fixed-size segment: block offset exceeds the block size"))?;
+        let parsed = parse_dict_fsst_as(segment, count, false)?;
+        let dictionary = offset + parsed.dictionary_at..offset + parsed.dictionary_at + parsed.dictionary.len();
+        let packed_indices = parsed
+            .packed_indices
+            .map(|(range, width)| (offset + range.start..offset + range.end, width));
+        let entries = parsed.ends.len();
+        Ok(Self {
+            dictionary,
+            ends: parsed.ends,
+            decoder: parsed.decoder,
+            packed_indices,
+            block,
+            count,
+            position: vec![0; entries],
+            stamp: vec![0; entries],
+            epoch: 0,
+            indices: Vec::new(),
+        })
+    }
+
+    /// The rows of the segment.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The strings of rows `rows` onto a dictionary, as [`decode_dict_fsst_rows_onto`]: each entry the rows use goes
+    /// into `entries` once, and each row's place in `entries` into `selection`; entry 0 (a NULL's) is `entries`' 0.
+    ///
+    /// With `keep`, only those rows (ascending offsets in `rows`) go onto `selection`, and only their entries are
+    /// decoded.
+    pub fn rows_onto(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        keep: Option<&[u32]>,
+        entries: &mut StringRows,
+        selection: &mut Vec<u32>,
+    ) -> Result<()> {
+        self.unpack_indices(rows.clone())?;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        let indices = std::mem::take(&mut self.indices);
+        let result = match keep {
+            Some(keep) => {
+                selection.reserve(keep.len());
+                keep.iter().try_for_each(|&i| {
+                    let index = *indices
+                        .get(i as usize)
+                        .ok_or_else(|| corrupt("a row past the rows of a column"))?;
+                    let position = self.position_of(index as usize, entries)?;
+                    selection.push(position);
+                    Ok(())
+                })
+            }
+            None => {
+                selection.reserve(indices.len());
+                indices.iter().try_for_each(|&index| {
+                    let position = self.position_of(index as usize, entries)?;
+                    selection.push(position);
+                    Ok(())
+                })
+            }
+        };
+        self.indices = indices;
+        result
+    }
+
+    /// Where entry `index` is in `entries`, decoded there the first time in this range.
+    fn position_of(&mut self, index: usize, entries: &mut StringRows) -> Result<u32> {
+        if index == 0 {
+            return Ok(0);
+        }
+        if self.stamp[index] != self.epoch {
+            self.stamp[index] = self.epoch;
+            self.position[index] = entries.len() as u32;
+            self.entry(index, entries)?;
+        }
+        Ok(self.position[index])
+    }
+
+    /// The entries of the dictionary of rows `rows` (`BitpackingPrimitives::UnPackBuffer` of the selection buffer).
+    pub fn indices(&mut self, rows: std::ops::Range<usize>) -> Result<&[u32]> {
+        self.unpack_indices(rows)?;
+        Ok(&self.indices)
+    }
+
+    fn unpack_indices(&mut self, rows: std::ops::Range<usize>) -> Result<()> {
+        if rows.end > self.count {
+            return Err(corrupt("a row past the rows of a column"));
+        }
+        self.indices.clear();
+        match &self.packed_indices {
+            Some((packed, width)) => {
+                let first_group = rows.start / ALGORITHM_GROUP_SIZE;
+                let skip = rows.start - first_group * ALGORITHM_GROUP_SIZE;
+                let data = &self.block[packed.start + first_group * (ALGORITHM_GROUP_SIZE * width / 8)..packed.end];
+                let unpacked = unpack_u32(data, skip + rows.len(), *width, "a DICT_FSST segment")?;
+                self.indices.extend_from_slice(&unpacked[skip..]);
+            }
+            None => self.indices.extend((rows.start as u32 + 1)..(rows.end as u32 + 1)),
+        }
+        if self.indices.iter().any(|&index| index as usize >= self.ends.len()) {
+            return Err(corrupted(
+                "Corrupted DICT_FSST segment: dictionary index is out of range",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every entry of the dictionary, the NULL's (0) first (`DictFSSTCompressionStorage::StringInitScan` decoding the
+    /// dictionary): what the rows of a range point into when most of them are read.
+    pub fn all_entries(&self) -> Result<StringRows> {
+        let mut entries = StringRows::with_capacity(self.ends.len());
+        entries.push_empty(1);
+        for index in 1..self.ends.len() {
+            self.entry(index, &mut entries)?;
+        }
+        Ok(entries)
+    }
+
+    fn entry(&self, index: usize, out: &mut StringRows) -> Result<()> {
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        let dictionary = &self.block[self.dictionary.clone()];
+        let entry = dictionary
+            .get(start..self.ends[index])
+            .ok_or_else(|| corrupted("Corrupted DICT_FSST segment: string lengths exceed the dictionary size"))?;
+        match &self.decoder {
+            Some(decoder) => out.push_with(|out| decoder.decompress_into(entry, out)),
+            None => {
+                out.push(entry);
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]

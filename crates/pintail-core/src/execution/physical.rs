@@ -14,7 +14,7 @@ use super::expression_executor::{execute, select};
 use super::upsert::upsert;
 use super::zone_map::groups_to_scan;
 use crate::catalog::{
-    ColumnDefinition, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry, TableCatalogEntry,
+    ColumnDefinition, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry, TableCatalogEntry,
     TableConstraint, TableCursor, TableSource,
 };
 use crate::execution::external_sort::SortSpill;
@@ -732,16 +732,43 @@ impl PhysicalTableScan {
                 Err(unread) => Err(Vector::new(unread.logical_type().clone(), 1)),
             })
             .collect();
+        // a vector of each column at a time where the source can (`ColumnData::Scan`), else the group at once
+        let mut vectors = if state.read.is_empty() {
+            None
+        } else {
+            state.source.group_vectors(index, &state.read)?
+        };
         let mut group = ColumnDataCollection::new(state.types.clone());
-        group.append_shared(&state.source.read_group(index, &state.read)?);
-        let fields = self.group_fields(&*state.source, index, &state.fields, group.len())?;
+        if vectors.is_none() {
+            group.append_shared(&state.source.read_group(index, &state.read)?);
+        }
+        let group_rows = match &vectors {
+            Some(vectors) => vectors.rows(),
+            None => group.len(),
+        };
+        let fields = self.group_fields(&*state.source, index, &state.fields, group_rows)?;
         // without a filter, fields or extracts, a chunk is only the columns of the projection, made as they go out
         let projected = self
             .projection
             .as_ref()
             .filter(|_| self.filter.is_none() && fields.is_empty() && self.extracts.iter().all(Option::is_none));
         let mut rows_read = 0;
-        for (local, chunk) in group.chunks().enumerate() {
+        let mut chunks = group.chunks();
+        let mut next_vector;
+        for local in 0.. {
+            let chunk = match &mut vectors {
+                Some(vectors) => match vectors.next_chunk()? {
+                    Some(chunk) => {
+                        next_vector = chunk;
+                        &next_vector
+                    }
+                    None => break,
+                },
+                None => match chunks.next() {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
             let first_row = group_start + local * STANDARD_VECTOR_SIZE;
             let count = chunk.len().min(state.rows.saturating_sub(first_row));
             if count == 0 {
@@ -826,6 +853,26 @@ impl PhysicalTableScan {
     }
 }
 
+/// See [`PhysicalTableScan::filter_plan`].
+struct FilterPlan<'a> {
+    /// the conjuncts, those of the same columns that follow each other merged
+    merged: Vec<FilterConjunct<'a>>,
+    unread: Vec<Vector>,
+}
+
+/// A conjunct of a [`FilterPlan`].
+struct FilterConjunct<'a> {
+    expr: std::borrow::Cow<'a, BoundExpr>,
+    /// the positions it reads
+    positions: Vec<usize>,
+    /// of a column of integers compared with constants, the range of values it keeps
+    range: Option<(i64, i64)>,
+}
+
+/// The rows of a row group a filtered scan reads and filters at once: a few vectors, so that a thread holds a part of
+/// the group rather than all of it, and the filters' work per pass is spread over enough rows.
+const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
+
 /// The positions in `column_ids` that an expression reads.
 fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
     let mut positions = Vec::new();
@@ -854,6 +901,90 @@ impl PhysicalTableScan {
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        let plan = self.filter_plan();
+        let first_column = self
+            .column_ids
+            .iter()
+            .copied()
+            .find(|&column| !matches!(column, COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER));
+        // `RowGroup::Scan` with the filters: a vector at a time, each column read by a reader that keeps its place,
+        // where the source has them for the group (no deleted rows) and no VARIANT fields are read per group
+        let mut readers: Vec<Option<Box<dyn ColumnVectors>>> = (0..self.column_ids.len()).map(|_| None).collect();
+        let windowed = match first_column {
+            Some(column) if self.variant_fields().is_empty() => {
+                let position = self.column_ids.iter().position(|&c| c == column).expect("found above");
+                readers[position] = source.column_vectors(group, column)?;
+                readers[position].is_some()
+            }
+            _ => false,
+        };
+        if !windowed {
+            let whole_part = part.len() >= group_rows;
+            let mut fetch = |position: usize, selection: &[u32]| -> Result<Vector> {
+                match self.column_ids[position] {
+                    COLUMN_IDENTIFIER_ROW_ID => {
+                        let mut ids = ids.vector(first_row, group_rows)?;
+                        ids.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
+                        Ok(ids)
+                    }
+                    COLUMN_IDENTIFIER_ROW_NUMBER => {
+                        let mut numbers = Vector::sequence(LogicalType::BIGINT, first_row as i64 + 1, 1)?;
+                        numbers.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
+                        Ok(numbers)
+                    }
+                    // a part of the group reads only its rows, which the threads of the other parts don't
+                    column if !whole_part => source.fetch_rows_of_part(group, column, selection),
+                    column => source.fetch_rows(group, column, selection),
+                }
+            };
+            return self.filter_part(source, group, first_row, group_rows, part, ids, &plan, &mut fetch, emit);
+        }
+        for start in part.clone().step_by(FILTER_WINDOW) {
+            let window = start..(start + FILTER_WINDOW).min(part.end);
+            let mut fetch = |position: usize, selection: &[u32]| -> Result<Vector> {
+                let relative =
+                    || SelectionVector::from_vec(selection.iter().map(|&row| row - window.start as u32).collect());
+                match self.column_ids[position] {
+                    COLUMN_IDENTIFIER_ROW_ID => {
+                        let mut ids = ids.vector(first_row + window.start, window.len())?;
+                        ids.slice(&relative(), selection.len());
+                        Ok(ids)
+                    }
+                    COLUMN_IDENTIFIER_ROW_NUMBER => {
+                        let first = (first_row + window.start) as i64 + 1;
+                        let mut numbers = Vector::sequence(LogicalType::BIGINT, first, 1)?;
+                        numbers.slice(&relative(), selection.len());
+                        Ok(numbers)
+                    }
+                    column => {
+                        if readers[position].is_none() {
+                            readers[position] = source.column_vectors(group, column)?;
+                        }
+                        match &mut readers[position] {
+                            Some(reader) => reader.select(window.clone(), selection),
+                            None => source.fetch_rows_of_part(group, column, selection),
+                        }
+                    }
+                }
+            };
+            self.filter_part(
+                source,
+                group,
+                first_row,
+                group_rows,
+                window.clone(),
+                ids,
+                &plan,
+                &mut fetch,
+                emit,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The conjuncts of the filter in the order a filtered scan evaluates them, with what they read, and the vectors
+    /// that stand for columns no filter has read yet: made once for a row group, for each part of it the scan filters.
+    fn filter_plan(&self) -> FilterPlan<'_> {
         let filter = self.filter.as_ref().expect("a filtered scan has a filter");
         let mut conjuncts: Vec<(&BoundExpr, Vec<usize>)> = match &filter.kind {
             BoundExprKind::Conjunction { and: true, children } => {
@@ -915,23 +1046,43 @@ impl PhysicalTableScan {
                 column => self.table.columns[column].ty.clone(),
             }
         };
-        let fetch = |position: usize, selection: &[u32]| -> Result<Vector> {
-            match self.column_ids[position] {
-                COLUMN_IDENTIFIER_ROW_ID => {
-                    let mut ids = ids.vector(first_row, group_rows)?;
-                    ids.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
-                    Ok(ids)
+        // comparisons of a column of integers with constants: the values it has are a range, which a loop over
+        // them keeps (C++'s `ConstantFilter` in the scan)
+        let merged = merged
+            .into_iter()
+            .map(|(conjunct, positions)| {
+                let range = match positions.as_slice() {
+                    [position] => constant_range(&conjunct, *position),
+                    _ => None,
+                };
+                FilterConjunct {
+                    expr: conjunct,
+                    positions,
+                    range,
                 }
-                COLUMN_IDENTIFIER_ROW_NUMBER => {
-                    let mut numbers = Vector::sequence(LogicalType::BIGINT, first_row as i64 + 1, 1)?;
-                    numbers.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
-                    Ok(numbers)
-                }
-                // a part of the group reads only its rows, which the threads of the other parts don't
-                column if part.len() < group_rows => source.fetch_rows_of_part(group, column, selection),
-                column => source.fetch_rows(group, column, selection),
-            }
-        };
+            })
+            .collect();
+        // what stands in a chunk for a column no filter has read yet
+        let unread: Vec<Vector> = (0..self.column_ids.len())
+            .map(|position| Vector::constant_null(type_of(position)))
+            .collect();
+        FilterPlan { merged, unread }
+    }
+
+    /// The filter of the scan over rows `part` of a group, reading the columns' rows with `fetch`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of a scan of one row group")]
+    fn filter_part(
+        &self,
+        source: &dyn TableSource,
+        group: usize,
+        first_row: usize,
+        group_rows: usize,
+        part: std::ops::Range<usize>,
+        ids: &RowIds,
+        plan: &FilterPlan<'_>,
+        fetch: &mut dyn FnMut(usize, &[u32]) -> Result<Vector>,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
         // the vectors whose row ids the filters rule out are not read
         let mut rows: Vec<u32> = Vec::with_capacity(part.len());
         for start in part.clone().step_by(STANDARD_VECTOR_SIZE) {
@@ -947,22 +1098,19 @@ impl PhysicalTableScan {
         }
         let mut selection: Arc<Vec<u32>> = Arc::new(rows);
         let mut fetched: Vec<Option<Vector>> = vec![None; self.column_ids.len()];
-        // what stands in a chunk for a column no filter has read yet
-        let unread: Vec<Vector> = (0..self.column_ids.len())
-            .map(|position| Vector::constant_null(type_of(position)))
-            .collect();
-        for (conjunct, positions) in &merged {
+        let unread = &plan.unread;
+        for FilterConjunct {
+            expr: conjunct,
+            positions,
+            range,
+        } in &plan.merged
+        {
+            let range = *range;
             for &position in positions {
                 if fetched[position].is_none() {
                     fetched[position] = Some(fetch(position, &selection)?);
                 }
             }
-            // comparisons of a column of integers with constants: the values it has are a range, which a loop over
-            // them keeps (C++'s `ConstantFilter` in the scan)
-            let range = match positions.as_slice() {
-                [position] => constant_range(conjunct, *position),
-                _ => None,
-            };
             if let (Some(range), [position]) = (range, positions.as_slice()) {
                 let vector = fetched[*position].as_ref().expect("fetched above");
                 if let Some(kept) = select_range(vector, selection.len(), range) {

@@ -193,6 +193,24 @@ impl TableSource for LayeredTable {
             .map_or_else(|| self.base.group_rows(group), <[u32]>::len)
     }
 
+    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+        if self.alive_rows(group).is_some() {
+            return Ok(None);
+        }
+        let wanted: Option<Vec<usize>> = columns.iter().map(|column| self.in_base(*column, group)).collect();
+        match wanted {
+            Some(wanted) => self.base.group_vectors(group, &wanted),
+            None => Ok(None),
+        }
+    }
+
+    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+        match (self.alive_rows(group), self.in_base(column, group)) {
+            (None, Some(base)) => self.base.column_vectors(group, base),
+            _ => Ok(None),
+        }
+    }
+
     fn read_group(&self, group: usize, columns: &[usize]) -> Result<DataChunk> {
         let wanted: Vec<usize> = columns
             .iter()
