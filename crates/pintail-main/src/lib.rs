@@ -2181,6 +2181,13 @@ impl ClientContext {
         settings::lookup_setting(name, &self.home.settings.read(), &self.settings)
     }
 
+    /// Lets this connection, and no other, read and write the file `path` while `enable_external_access` is off,
+    /// even with `lock_configuration` on: for the embedding program's own work, such as attaching a file to copy a
+    /// database into. SQL cannot reach it.
+    pub fn allow_path(&mut self, path: &str) {
+        settings::allow_session_path(path, &self.home.settings.read(), &mut self.settings);
+    }
+
     /// `DBConfig::AddExtensionOption` of the database: an option SET, RESET, `current_setting` and
     /// `duckdb_settings()` know from now on, on every connection.
     pub fn add_extension_option(&self, option: settings::ExtensionOption) -> Result<()> {
