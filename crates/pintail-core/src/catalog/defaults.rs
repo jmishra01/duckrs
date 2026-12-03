@@ -6,8 +6,8 @@
 //! (`pg_typeof`, `current_user`, ...). C++ makes them when they are first looked up; here they
 //! are found when nothing else has the name.
 
-use super::MacroCatalogEntry;
 use super::defaults_table::{MACROS, TABLE_MACROS, VIEWS};
+use super::{MacroCatalogEntry, SchemaCatalogEntry, ViewCatalogEntry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -69,6 +69,57 @@ pub fn default_macro(schema: Option<&str>, name: &str, table_macro: bool) -> Opt
     None
 }
 
+/// The schemas of the system catalog (`DuckCatalog::Initialize` of the system catalog and
+/// `DuckCatalog::CreateSchema` of `pg_catalog` and `information_schema`), by name. They hold no
+/// entries of their own: their views are `default_view_entries`, their macros `default_macro`.
+pub fn system_schemas() -> &'static [Arc<SchemaCatalogEntry>] {
+    static SCHEMAS: OnceLock<Vec<Arc<SchemaCatalogEntry>>> = OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        ["information_schema", "main", "pg_catalog"]
+            .iter()
+            .map(|name| {
+                Arc::new(SchemaCatalogEntry::at_path_in(
+                    vec![name.to_string()],
+                    Arc::new(std::sync::atomic::AtomicUsize::new(super::ROW_GROUP_ROWS)),
+                    super::AheadSlot::default(),
+                    "system",
+                ))
+            })
+            .collect()
+    })
+}
+
+/// The views of the system catalog as `CatalogSet::Scan` lists them once `CreateDefaultEntries`
+/// has made them all: by schema, then by name. Each is made from its query, as
+/// `DefaultViewGenerator::CreateDefaultEntry` does.
+pub fn default_view_entries() -> &'static [Arc<ViewCatalogEntry>] {
+    static VIEW_ENTRIES: OnceLock<Vec<Arc<ViewCatalogEntry>>> = OnceLock::new();
+    VIEW_ENTRIES.get_or_init(|| {
+        let mut views: Vec<Arc<ViewCatalogEntry>> = VIEWS
+            .iter()
+            .filter_map(|(schema, name, sql)| {
+                let statements = pintail_parser::parse_ast(sql).ok()?;
+                let [pintail_parser::ast::Statement::Select(query)] = statements.as_slice() else {
+                    return None;
+                };
+                Some(Arc::new(ViewCatalogEntry {
+                    schema: schema.to_string(),
+                    name: name.to_string(),
+                    query: query.clone(),
+                    aliases: Vec::new(),
+                    dependencies: Vec::new(),
+                    comment: None,
+                    column_comments: Vec::new(),
+                    secure: false,
+                }))
+            })
+            .collect();
+        // `CatalogEntryMap` orders by `StringUtil::CILessThan`, which compares upper case
+        views.sort_by_cached_key(|v| (v.schema.to_uppercase(), v.name.to_uppercase()));
+        views
+    })
+}
+
 /// The system macros, in order: (schema, name, whether a table macro).
 pub fn default_macro_names() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
     let scalar = MACROS.iter().map(|(schema, name, _)| (*schema, *name, false));
@@ -112,6 +163,8 @@ mod tests {
         assert!(default_view(Some("information_schema"), "COLUMNS").is_some());
         assert!(default_view(None, "pg_namespace").is_some());
         assert!(default_view(None, "columns").is_none());
+        // every view parses, so `duckdb_views()` lists them all
+        assert_eq!(default_view_entries().len(), VIEWS.len());
         // every macro and table macro parses
         for (schema, name, _) in MACROS {
             assert!(default_macro(Some(schema), name, false).is_some(), "{schema}.{name}");
