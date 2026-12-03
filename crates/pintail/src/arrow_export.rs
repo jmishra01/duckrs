@@ -20,9 +20,9 @@ use arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::record_batch::RecordBatch;
-use pintail_common::types::{NativeType, PhysicalType};
+use pintail_common::types::{ListEntry, NativeType, PhysicalType};
 use pintail_common::value::ValueData;
-use pintail_common::vector::Vector;
+use pintail_common::vector::{SelectionVector, Vector, VectorType};
 use pintail_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
@@ -327,27 +327,154 @@ pub fn record_batches(result: &QueryResult, batch_rows: usize) -> Result<Vec<Rec
 
 /// The rows of `chunk`, whose columns are of `types`, as a record batch of `schema`
 /// (`ArrowConverter::ToArrowArray`). It flattens the chunk. Columns of the types C++ appends from
-/// fixed-size data (numbers, dates and times, decimals, intervals) and strings and blobs are
-/// copied from the typed vectors; the nested and text-only types go through their values.
+/// fixed-size data (numbers, dates and times, decimals, intervals), strings and blobs, and the nested
+/// types built of them are copied from the typed vectors; only the text-only types go through their
+/// values.
 pub fn chunk_batch(chunk: &mut DataChunk, schema: &SchemaRef, types: &[LogicalType]) -> Result<RecordBatch> {
     chunk.flatten();
     let rows = chunk.len();
     let mut columns = Vec::with_capacity(types.len());
     for (index, ty) in types.iter().enumerate() {
-        let column = chunk.column(index);
-        let array = match typed_array(column, ty, rows) {
-            Some(array) => array,
-            None => {
-                let values: Vec<Value> = (0..rows).map(|row| column.get_value(row)).collect();
-                let values: Vec<&Value> = values.iter().collect();
-                arrow_array(ty, &values)?
-            }
-        };
-        columns.push(array);
+        columns.push(column_array(chunk.column(index), ty, rows)?);
     }
     let options = arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows));
     RecordBatch::try_new_with_options(schema.clone(), columns, &options)
         .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))
+}
+
+/// The first `rows` rows of `column` (of any vector type) as an array of [`arrow_type`]`(ty)`: from the typed
+/// data where [`typed_array`] or [`nested_array`] covers the type, else from the values.
+fn column_array(column: &Vector, ty: &LogicalType, rows: usize) -> Result<ArrayRef> {
+    let flat;
+    let column = if column.vector_type() == VectorType::Flat {
+        column
+    } else {
+        flat = {
+            let mut copy = column.clone();
+            copy.flatten(rows);
+            copy
+        };
+        &flat
+    };
+    if let Some(array) = nested_array(column, ty, rows)? {
+        return Ok(array);
+    }
+    if let Some(array) = typed_array(column, ty, rows) {
+        return Ok(array);
+    }
+    let values: Vec<Value> = (0..rows).map(|row| column.get_value(row)).collect();
+    arrow_array(ty, &values.iter().collect::<Vec<_>>())
+}
+
+/// The child rows of the valid rows of a list (or fixed-size array), in row order, and the offsets of each row
+/// into them: a NULL row has none, as Arrow's (and [`arrow_array`]'s) lists hold no items for one.
+fn list_rows(column: &Vector, rows: usize, entry: impl Fn(usize) -> (usize, usize)) -> (Vec<u32>, Vec<i32>) {
+    let mut selection = Vec::new();
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0i32);
+    for row in 0..rows {
+        if column.is_valid(row) {
+            let (offset, length) = entry(row);
+            selection.extend((offset..offset + length).map(|child| child as u32));
+        }
+        offsets.push(selection.len() as i32);
+    }
+    (selection, offsets)
+}
+
+/// The rows `selection` of `child` as an array of `ty`; the child itself when they are its first rows in order,
+/// as the lists a query builds have them.
+fn child_array(child: &Vector, ty: &LogicalType, selection: Vec<u32>) -> Result<ArrayRef> {
+    let count = selection.len();
+    if selection.iter().enumerate().all(|(i, &row)| row as usize == i) {
+        return column_array(child, ty, count);
+    }
+    let mut picked = child.clone();
+    picked.slice(&SelectionVector::from_vec(selection), count);
+    column_array(&picked, ty, count)
+}
+
+/// `array` with the rows where `parent` is NULL set NULL as well, as [`struct_array`] gives the children of a
+/// NULL struct.
+fn masked(array: ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
+    let Some(parent) = parent else {
+        return Ok(array);
+    };
+    let nulls = NullBuffer::union(array.nulls(), Some(parent));
+    let data = array
+        .to_data()
+        .into_builder()
+        .nulls(nulls)
+        .build()
+        .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))?;
+    Ok(arrow::array::make_array(data))
+}
+
+/// [`arrow_array`] of the nested types (LIST, ARRAY, STRUCT, MAP), read from the typed child vectors of a flat
+/// `column` (`ArrowListData`, `ArrowStructData`, `ArrowMapData`); `None` for the other types.
+fn nested_array(column: &Vector, ty: &LogicalType, rows: usize) -> Result<Option<ArrayRef>> {
+    use LogicalTypeId::*;
+    let nulls = validity(column, rows);
+    Ok(Some(match ty.id() {
+        List | Map => {
+            let entries = column.data::<ListEntry>();
+            let (selection, offsets) = list_rows(column, rows, |row| {
+                let entry = entries[row];
+                (entry.offset as usize, entry.length as usize)
+            });
+            let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
+            let offsets = OffsetBuffer::new(offsets.into());
+            match arrow_type(ty) {
+                DataType::List(field) => {
+                    let child = child_array(column.list_child(), &child_type, selection)?;
+                    Arc::new(ListArray::new(field, offsets, child, nulls))
+                }
+                DataType::Map(field, sorted) => {
+                    let DataType::Struct(fields) = field.data_type().clone() else {
+                        unreachable!("map entries")
+                    };
+                    let child = child_array(column.list_child(), &child_type, selection)?;
+                    let columns = child
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .map(|entries| entries.columns().to_vec());
+                    let columns =
+                        columns.ok_or_else(|| Error::new(ErrorKind::Conversion, "map entries are not a struct"))?;
+                    let entries = StructArray::try_new(fields, columns, None)
+                        .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))?;
+                    Arc::new(
+                        MapArray::try_new(field, offsets, entries, nulls, sorted)
+                            .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))?,
+                    )
+                }
+                _ => unreachable!("a list or a map"),
+            }
+        }
+        Array => {
+            let size = ty.array_size().unwrap_or(0) as usize;
+            let (selection, offsets) = list_rows(column, rows, |row| (row * size, size));
+            let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
+            let child = child_array(column.array_child(), &child_type, selection)?;
+            let DataType::List(field) = arrow_type(ty) else {
+                unreachable!("a list")
+            };
+            Arc::new(ListArray::new(field, OffsetBuffer::new(offsets.into()), child, nulls))
+        }
+        Struct => {
+            let fields = struct_fields(ty);
+            if fields.is_empty() {
+                return Ok(Some(Arc::new(StructArray::new_empty_fields(rows, nulls))));
+            }
+            let columns = column
+                .struct_children()
+                .iter()
+                .zip(ty.struct_children())
+                .map(|(child, (_, child_type))| masked(column_array(child, child_type, rows)?, nulls.as_ref()))
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(StructArray::new(fields, columns, nulls))
+        }
+        _ => return Ok(None),
+    }))
 }
 
 /// The validity of the first `rows` rows of `column`; none when every one is valid.
@@ -493,7 +620,14 @@ mod tests {
         INTERVAL (i) DAY + INTERVAL (i % 13) MONTH + INTERVAL (i) MICROSECOND AS iv, \
         CASE WHEN i % 3 = 0 THEN NULL ELSE 'row ' || i || repeat('x', (i % 20)::INTEGER) END AS s, \
         ('\\x' || lpad(to_hex(i % 256), 2, '0'))::BLOB AS bl, \
-        [i, i + 1] AS l, {'a': i, 'b': 'x' || i} AS st, gen_random_uuid() IS NOT NULL AS u \
+        [i, i + 1] AS l, {'a': i, 'b': 'x' || i} AS st, gen_random_uuid() IS NOT NULL AS u, \
+        CASE WHEN i % 4 = 0 THEN NULL ELSE [CASE WHEN i % 3 = 0 THEN NULL ELSE i END, i * 2] END AS ln, \
+        CASE WHEN i % 6 = 0 THEN [] ELSE ['a' || i, NULL] END AS ls, \
+        [{'x': i, 'y': [i, NULL]}, NULL] AS lst, [[i], NULL, []] AS ll, \
+        CASE WHEN i % 5 = 0 THEN NULL ELSE {'a': CASE WHEN i % 2 = 0 THEN NULL ELSE i END, 'b': [i]} END AS sn, \
+        CASE WHEN i % 9 = 0 THEN NULL ELSE MAP([i, i + 1], ['v' || i, NULL]) END AS m, \
+        CASE WHEN i % 7 = 0 THEN NULL ELSE [i, NULL, i + 2]::INTEGER[3] END AS a3, \
+        [gen_random_uuid(), NULL] AS lu \
         FROM range(5000) t(i)";
 
     #[test]
@@ -517,6 +651,38 @@ mod tests {
             assert!(
                 typed.column(1).logical_nulls().is_none(),
                 "a column without NULLs has no null buffer"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_columns_of_rows_out_of_order_match_the_values() {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        let result = connection.query(EVERY_TYPE).unwrap();
+        let schema = Arc::new(arrow_schema(&result));
+        let mut chunk = result.collection.chunks().next().unwrap().clone();
+        let rows = chunk.len();
+        // every third row, backwards: the children of the lists are gathered, not read in place
+        let picked: Vec<u32> = (0..rows as u32).rev().step_by(3).collect();
+        let expected: Vec<ArrayRef> = result
+            .types
+            .iter()
+            .enumerate()
+            .map(|(column, ty)| {
+                let values: Vec<Value> = picked.iter().map(|&row| result.value(column, row as usize)).collect();
+                arrow_array(ty, &values.iter().collect::<Vec<_>>()).unwrap()
+            })
+            .collect();
+        let count = picked.len();
+        chunk.slice(&SelectionVector::from_vec(picked), count);
+        let batch = chunk_batch(&mut chunk, &schema, &result.types).unwrap();
+        for (index, field) in schema.fields().iter().enumerate() {
+            assert_eq!(
+                batch.column(index).as_ref(),
+                expected[index].as_ref(),
+                "{}",
+                field.name()
             );
         }
     }
