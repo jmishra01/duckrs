@@ -10,11 +10,13 @@ use super::physical::{
     OperatorResult, OperatorState, PhysicalEmptyResult, PhysicalOperator, SourceState, check_buffered,
     check_buffered_rows, group_keys,
 };
+use super::temporary::Buffered;
 use crate::execution::LocalSinkState;
 use crate::planner::expression::BoundExpr;
 use crate::planner::logical::JoinCondition;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{RowKeySet, create_row_keys};
 use pintail_common::types::LogicalType;
 use pintail_common::value::{Value, ValueData};
@@ -551,6 +553,8 @@ pub struct PhysicalDelimJoin {
     /// the left rows threads gathered, by the morsel they came from
     left_batches: Mutex<Vec<(usize, ColumnDataCollection)>>,
     pub delim: Arc<Mutex<ColumnDataCollection>>,
+    /// what the left rows take of the memory limit
+    buffered: Buffered,
 }
 
 /// Where the source is: the left chunk `join` is at, and the state of `join` in that chunk.
@@ -586,6 +590,7 @@ impl PhysicalDelimJoin {
             left,
             left_batches: Mutex::default(),
             delim,
+            buffered: Buffered::new(MemoryTag::ColumnData),
         }
     }
 }
@@ -616,6 +621,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         if input == 1 {
             return self.join.sink(chunk);
         }
+        self.buffered.add_chunk(chunk);
         let mut left = self.left.lock();
         left.append(chunk);
         check_buffered(&left)
@@ -645,6 +651,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         if batches.last().is_none_or(|(last, _)| *last != batch) {
             batches.push((batch, ColumnDataCollection::new(self.children[0].types().to_vec())));
         }
+        self.buffered.add_chunk(chunk);
         batches.last_mut().expect("just pushed").1.append(chunk);
         Ok(())
     }
