@@ -13,12 +13,12 @@ use pgwire::api::{ClientInfo, ClientPortalStore, Type};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pintail::{
-    Connection, DataChunk, LogicalType, PreparedStatement, QueryResult, StatementReturnType, StatementType,
-    StreamItem, Value,
+    Connection, DataChunk, LogicalType, PreparedStatement, QueryResult, StatementReturnType, StatementType, StreamItem,
+    Value,
 };
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// How many messages a query may get ahead of the client by, besides the chunks its stream buffers.
 const MESSAGE_BUFFER: usize = 4;
@@ -27,6 +27,8 @@ pub struct Session {
     server: Arc<Server>,
     open: tokio::sync::Mutex<Option<Arc<Open>>>,
     parser: OnceLock<Arc<Parser>>,
+    /// the session's place among `limits.max_connections`, given back when the client goes
+    connection_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 /// A session once its first statement came: the database is open and the connection made.
@@ -48,7 +50,13 @@ impl Session {
             server,
             open: tokio::sync::Mutex::default(),
             parser: OnceLock::new(),
+            connection_permit: Mutex::default(),
         }
+    }
+
+    /// Keeps `permit` while the session lasts.
+    pub fn hold_connection(&self, permit: OwnedSemaphorePermit) {
+        *lock(&self.connection_permit) = Some(permit);
     }
 
     /// The session's connection, made on its first statement: the startup handler checked the user may open the
@@ -91,9 +99,19 @@ enum Message {
 
 /// A statement's result, gathered.
 enum Outcome {
-    Rows { names: Vec<String>, types: Vec<LogicalType>, chunks: Vec<DataChunk> },
-    Changed { command: String, rows: usize },
-    Done { command: String, transaction: Option<bool> },
+    Rows {
+        names: Vec<String>,
+        types: Vec<LogicalType>,
+        chunks: Vec<DataChunk>,
+    },
+    Changed {
+        command: String,
+        rows: usize,
+    },
+    Done {
+        command: String,
+        transaction: Option<bool>,
+    },
     Failed(pintail::Error),
 }
 
@@ -105,16 +123,22 @@ fn command(sql: &str) -> String {
         .map(str::to_ascii_uppercase);
     let first = words.next().unwrap_or_default();
     match first.as_str() {
-        "CREATE" | "DROP" | "ALTER" => match words.find(|w| !matches!(w.as_str(), "OR" | "REPLACE" | "TEMP" | "TEMPORARY")) {
-            Some(second) => format!("{first} {second}"),
-            None => first,
-        },
+        "CREATE" | "DROP" | "ALTER" => {
+            match words.find(|w| !matches!(w.as_str(), "OR" | "REPLACE" | "TEMP" | "TEMPORARY")) {
+                Some(second) => format!("{first} {second}"),
+                None => first,
+            }
+        }
         _ => first,
     }
 }
 
 /// The outcome of a statement that ran to its end.
-fn outcome(sql: &str, properties: Option<pintail::StatementProperties>, result: pintail::Result<QueryResult>) -> Outcome {
+fn outcome(
+    sql: &str,
+    properties: Option<pintail::StatementProperties>,
+    result: pintail::Result<QueryResult>,
+) -> Outcome {
     let result = match result {
         Ok(result) => result,
         Err(error) => return Outcome::Failed(error),
@@ -163,7 +187,11 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
         }
         Outcome::Changed { command, rows } => {
             // `CREATE TABLE ... AS` reports the rows it wrote as Postgres does, as a SELECT
-            let command = if command.starts_with("CREATE") { "SELECT".to_string() } else { command };
+            let command = if command.starts_with("CREATE") {
+                "SELECT".to_string()
+            } else {
+                command
+            };
             let tag = Tag::new(&command).with_rows(rows);
             Response::Execution(if command == "INSERT" { tag.with_oid(0) } else { tag })
         }
@@ -175,7 +203,11 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
             command,
             transaction: Some(false),
         } => {
-            let tag = if matches!(command.as_str(), "ROLLBACK" | "ABORT") { "ROLLBACK" } else { "COMMIT" };
+            let tag = if matches!(command.as_str(), "ROLLBACK" | "ABORT") {
+                "ROLLBACK"
+            } else {
+                "COMMIT"
+            };
             Response::TransactionEnd(Tag::new(tag))
         }
         Outcome::Done { command, .. } => Response::Execution(Tag::new(&command)),
@@ -183,18 +215,22 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
     })
 }
 
-/// Runs `job` on a blocking thread with the session's connection, and gives back the messages it sends.
-fn run_blocking(
+/// Runs `job` on a blocking thread with the session's connection, once `limits.max_running_queries` lets it, and
+/// gives back the messages it sends. The job keeps its turn until it ends, so a query whose rows stream keeps it
+/// until the client has them all.
+async fn run_blocking(
     open: &Arc<Open>,
     job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) + Send + 'static,
-) -> mpsc::Receiver<Message> {
+) -> PgWireResult<mpsc::Receiver<Message>> {
+    let permit = open.server.query_permit().await?;
     let (sender, receiver) = mpsc::channel(MESSAGE_BUFFER);
     let connection = open.connection.clone();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut connection = lock(&connection);
         job(&mut connection, &sender);
     });
-    receiver
+    Ok(receiver)
 }
 
 /// Streams the result of `run` to `sender`, then its end.
@@ -204,9 +240,9 @@ fn stream_to(
     run: impl FnOnce(&mut Connection, &mut dyn FnMut(StreamItem) -> pintail::Result<()>) -> pintail::Result<()>,
 ) {
     let result = run(connection, &mut |item| {
-        sender.blocking_send(Message::Item(item)).map_err(|_| {
-            pintail::Error::new(pintail::ErrorKind::Interrupt, "the client stopped reading the result")
-        })
+        sender
+            .blocking_send(Message::Item(item))
+            .map_err(|_| pintail::Error::new(pintail::ErrorKind::Interrupt, "the client stopped reading the result"))
     });
     let _ = sender.blocking_send(Message::End(result));
 }
@@ -226,7 +262,10 @@ async fn responses(mut receiver: mpsc::Receiver<Message>, format: &Format) -> Pg
             }
             Message::Item(StreamItem::Columns { names, types }) => {
                 let schema = Arc::new(encode::fields(&names, &types, format));
-                responses.push(Response::Query(QueryResponse::new(schema.clone(), rows(receiver, schema))));
+                responses.push(Response::Query(QueryResponse::new(
+                    schema.clone(),
+                    rows(receiver, schema),
+                )));
                 break;
             }
             Message::Item(StreamItem::Chunk(_)) => unreachable!("a stream gives its columns first"),
@@ -290,7 +329,9 @@ impl SimpleQueryHandler for Session {
                 let returns_rows = properties.is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
                 // the last query streams its rows; the statements before it run to their end first
                 if index == last && returns_rows {
-                    stream_to(connection, sender, |connection, on_item| connection.query_stream(text, on_item));
+                    stream_to(connection, sender, |connection, on_item| {
+                        connection.query_stream(text, on_item)
+                    });
                     return;
                 }
                 let outcome = outcome(text, properties, connection.query(text));
@@ -299,7 +340,8 @@ impl SimpleQueryHandler for Session {
                     return;
                 }
             }
-        });
+        })
+        .await?;
         responses(receiver, &encode::text_format()).await
     }
 }
@@ -317,7 +359,9 @@ pub struct Statement {
 
 /// Prepares the statements of `Parse` messages on the session's connection.
 pub struct Parser {
-    session: Arc<Session>,
+    /// weak, as the session holds its parser: a cycle would keep the session, its connection and its place among
+    /// `limits.max_connections` after the client went
+    session: Weak<Session>,
 }
 
 #[async_trait::async_trait]
@@ -328,7 +372,11 @@ impl QueryParser for Parser {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let open = self.session.open(client).await?;
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| encode::query_error("08006", "the session has ended"))?;
+        let open = session.open(client).await?;
         let connection = open.connection.clone();
         let sql = sql.to_string();
         let statement = tokio::task::spawn_blocking(move || {
@@ -419,11 +467,16 @@ impl ExtendedQueryHandler for Session {
                     });
                     return;
                 }
-                Some(prepared) => outcome(&statement.sql, statement.properties, connection.execute(prepared, &values)),
+                Some(prepared) => outcome(
+                    &statement.sql,
+                    statement.properties,
+                    connection.execute(prepared, &values),
+                ),
                 None => outcome(&statement.sql, statement.properties, connection.query(&statement.sql)),
             };
             let _ = sender.blocking_send(Message::Outcome(outcome));
-        });
+        })
+        .await?;
         let mut responses = responses(receiver, &format).await?;
         Ok(responses.pop().unwrap_or(Response::EmptyQuery))
     }
@@ -433,7 +486,7 @@ impl ExtendedQueryHandler for Session {
 pub fn with_parser(session: Session) -> Arc<Session> {
     let session = Arc::new(session);
     let parser = Arc::new(Parser {
-        session: session.clone(),
+        session: Arc::downgrade(&session),
     });
     let _ = session.parser.set(parser);
     session

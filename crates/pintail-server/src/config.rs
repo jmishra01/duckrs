@@ -22,6 +22,15 @@ pub struct Config {
     /// client must not reach the server's files.
     #[serde(default)]
     pub external_access: bool,
+    /// The certificate and key clients get TLS with. A server without one must say `plaintext = true`.
+    #[serde(default)]
+    pub tls: Option<Tls>,
+    /// Whether clients may connect without TLS: for local use, where the network is the machine. Off by default.
+    #[serde(default)]
+    pub plaintext: bool,
+    /// What one client, and all of them, may use of the server.
+    #[serde(default)]
+    pub limits: Limits,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -29,6 +38,46 @@ pub struct Config {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 5433))
+}
+
+/// The server's TLS certificate chain and private key, as PEM files.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// The limits of the `[limits]` section.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    /// Client sessions at once; a client past them is refused (`53300`).
+    pub max_connections: usize,
+    /// Queries running at once over all sessions; one past them waits for a running one to end.
+    pub max_running_queries: usize,
+    /// How long a query waits for its turn, in milliseconds, before it fails (`53000`).
+    pub queue_timeout_ms: u64,
+    /// How long a statement may run, in milliseconds (`max_execution_time`); 0 is no limit.
+    pub statement_timeout_ms: u64,
+    /// The memory the queries of one database may hold before they spill (`memory_limit`, as `"4GB"`); by default
+    /// what PintailDB takes, most of the machine's.
+    pub memory_limit: Option<String>,
+    /// The threads one query of a database runs on (`threads`); by default all the machine has.
+    pub threads: Option<usize>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 100,
+            max_running_queries: std::thread::available_parallelism().map_or(4, usize::from),
+            queue_timeout_ms: 30_000,
+            statement_timeout_ms: 0,
+            memory_limit: None,
+            threads: None,
+        }
+    }
 }
 
 /// A user, with the SCRAM-SHA-256 salted password `pintail-server hash-password` prints. The server never sees the
@@ -47,7 +96,9 @@ pub struct User {
 
 impl User {
     pub fn may_open(&self, database: &str) -> bool {
-        self.databases.iter().any(|allowed| allowed == "*" || allowed == database)
+        self.databases
+            .iter()
+            .any(|allowed| allowed == "*" || allowed == database)
     }
 }
 
@@ -59,8 +110,23 @@ impl Config {
         Ok(config)
     }
 
-    /// Checks what parsing can't: that user names are unique and their keys are hex.
+    /// Checks what parsing can't: that clients get TLS unless plain connections are asked for, that the limits allow
+    /// a query, and that user names are unique and their keys are hex.
     pub fn check(&self) -> Result<(), String> {
+        if self.tls.is_none() && !self.plaintext {
+            return Err("no [tls] certificate: give one, or set plaintext = true for connections without TLS".into());
+        }
+        if self.limits.max_connections == 0 || self.limits.max_running_queries == 0 {
+            return Err("limits.max_connections and limits.max_running_queries must be at least 1".into());
+        }
+        if self.limits.threads == Some(0) {
+            return Err("limits.threads must be at least 1".into());
+        }
+        if let Some(limit) = &self.limits.memory_limit
+            && (limit.is_empty() || !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' '))
+        {
+            return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {
                 return Err(format!("user {:?} is listed twice", user.name));
@@ -83,7 +149,9 @@ impl Config {
 pub fn valid_database_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && !name.starts_with('-')
 }
 
@@ -126,6 +194,7 @@ mod tests {
     fn config_parses_and_rejects_duplicates() {
         let text = r#"
             listen = "0.0.0.0:6000"
+            plaintext = true
             [[users]]
             name = "alice"
             salt = "00ff"
@@ -138,8 +207,38 @@ mod tests {
         assert!(config.user("alice").unwrap().may_open("sales"));
         assert!(!config.user("alice").unwrap().may_open("hr"));
         assert!(!config.external_access);
-        let twice = format!("{text}\n[[users]]\nname = \"alice\"\nsalt = \"00\"\nsalted_password = \"00\"\ndatabases = []");
+        assert_eq!(config.limits.max_connections, 100);
+        assert_eq!(config.limits.statement_timeout_ms, 0);
+        let twice =
+            format!("{text}\n[[users]]\nname = \"alice\"\nsalt = \"00\"\nsalted_password = \"00\"\ndatabases = []");
         let config: Config = toml::from_str(&twice).unwrap();
         assert!(config.check().is_err());
+    }
+
+    #[test]
+    fn a_server_needs_tls_unless_plaintext_is_asked_for() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.check().unwrap_err().contains("plaintext"));
+        let config: Config = toml::from_str("[tls]\ncert = \"a.crt\"\nkey = \"a.key\"").unwrap();
+        config.check().unwrap();
+        assert!(!config.plaintext);
+    }
+
+    #[test]
+    fn limits_parse_and_are_checked() {
+        let text =
+            "plaintext = true\n[limits]\nmax_running_queries = 2\nstatement_timeout_ms = 500\nmemory_limit = \"1GB\"";
+        let config: Config = toml::from_str(text).unwrap();
+        config.check().unwrap();
+        assert_eq!(config.limits.max_running_queries, 2);
+        assert_eq!(config.limits.queue_timeout_ms, 30_000);
+        for bad in [
+            "max_running_queries = 0",
+            "threads = 0",
+            "memory_limit = \"1GB'; SET x = 1\"",
+        ] {
+            let config: Config = toml::from_str(&format!("plaintext = true\n[limits]\n{bad}")).unwrap();
+            assert!(config.check().is_err(), "{bad}");
+        }
     }
 }

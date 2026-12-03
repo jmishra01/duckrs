@@ -6,7 +6,11 @@ use std::io::BufRead;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "pintail-server", version, about = "PintailDB over the Postgres wire protocol")]
+#[command(
+    name = "pintail-server",
+    version,
+    about = "PintailDB over the Postgres wire protocol"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -47,13 +51,22 @@ fn serve(path: &std::path::Path) -> Result<(), String> {
     if config.users.is_empty() {
         return Err(format!("{}: no [[users]], so nobody could log in", path.display()));
     }
+    let tls = config.tls.is_some();
+    // the certificate is read before the port is taken
+    let server = Server::new(config.clone())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(config.listen)
             .await
             .map_err(|error| format!("listening on {}: {error}", config.listen))?;
-        eprintln!("pintail-server: listening on {}", config.listen);
-        let server = Server::new(config);
+        let security = if !tls {
+            "without TLS"
+        } else if config.plaintext {
+            "with TLS, or without it"
+        } else {
+            "with TLS"
+        };
+        eprintln!("pintail-server: listening on {}, {security}", config.listen);
         tokio::select! {
             served = server.serve(listener) => served.map_err(|error| error.to_string()),
             _ = tokio::signal::ctrl_c() => {
@@ -75,7 +88,11 @@ fn hash_password(name: &str, databases: Vec<String>) -> Result<(), String> {
         return Err("no password on standard input".to_string());
     }
     let (salt, salted) = pintail_server::hash_password(password);
-    let databases = if databases.is_empty() { vec!["*".to_string()] } else { databases };
+    let databases = if databases.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        databases
+    };
     let quoted: Vec<String> = databases.iter().map(|d| format!("{d:?}")).collect();
     println!("[[users]]");
     println!("name = {name:?}");

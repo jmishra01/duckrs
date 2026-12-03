@@ -34,6 +34,7 @@ pub mod join_order;
 mod late_materialization;
 mod materialized_aggregate_reuse;
 pub mod monotone_preimage;
+mod multi_stage_aggregate;
 pub mod or_range_merge;
 mod outer_join_simplification;
 mod partial_aggregate_pushdown;
@@ -101,6 +102,8 @@ pub struct OptimizerOptions {
     pub outer_join_simplification: bool,
     pub filter_pullup: bool,
     pub grouping_sets: bool,
+    /// `DISTINCT_AGGREGATE_REWRITE`
+    pub distinct_aggregate_rewrite: bool,
     pub sampling_pushdown: bool,
     pub partial_aggregate_pushdown: bool,
     pub aggregate_reuse: bool,
@@ -179,6 +182,7 @@ impl Default for OptimizerOptions {
             outer_join_simplification: true,
             filter_pullup: true,
             grouping_sets: true,
+            distinct_aggregate_rewrite: true,
             sampling_pushdown: true,
             partial_aggregate_pushdown: true,
             aggregate_reuse: true,
@@ -243,6 +247,7 @@ impl OptimizerOptions {
             outer_join_simplification: false,
             filter_pullup: false,
             grouping_sets: false,
+            distinct_aggregate_rewrite: false,
             sampling_pushdown: false,
             partial_aggregate_pushdown: false,
             aggregate_reuse: false,
@@ -306,6 +311,7 @@ impl OptimizerOptions {
             outer_join_simplification: !off("outer_join_simplification"),
             filter_pullup: !off("filter_pullup"),
             grouping_sets: !off("grouping_sets"),
+            distinct_aggregate_rewrite: !off("distinct_aggregate_rewrite"),
             sampling_pushdown: !off("sampling_pushdown"),
             partial_aggregate_pushdown: !off("partial_aggregate_pushdown"),
             aggregate_reuse: !off("aggregate_reuse"),
@@ -366,7 +372,7 @@ pub fn optimize_timed(
     plan = run(
         "mandatory_aggregate_rewrites",
         plan,
-        &mut aggregate_rewriter::lower_frequency_rewrites,
+        &mut multi_stage_aggregate::lower_mandatory_rewrites,
     );
     if options.expression_rewriter {
         plan = run("expression_rewriter", plan, &mut |mut plan| {
@@ -437,6 +443,13 @@ pub fn optimize_timed(
     }
     if options.grouping_sets {
         plan = run("grouping_sets", plan, &mut grouping_sets::optimize);
+    }
+    if options.distinct_aggregate_rewrite {
+        plan = run(
+            "distinct_aggregate_rewrite",
+            plan,
+            &mut multi_stage_aggregate::rewrite_distinct_aggregates,
+        );
     }
     if options.disjunctive_join_rewriter {
         plan = run("disjunctive_join_rewriter", plan, &mut disjunctive_join::rewrite);
