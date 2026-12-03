@@ -16,6 +16,7 @@ use super::physical::{PhysicalOperator, SourceState, scan_collection};
 use crate::function::aggregates::{AggregateFunction, value_keys};
 use crate::planner::expression::BoundExpr;
 use parking_lot::Mutex;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::sort_key::{OrderModifiers, create_sort_keys};
 use pintail_common::types::LogicalType;
@@ -797,7 +798,7 @@ impl MemoReservation {
                 ),
             ));
         };
-        if !memory.try_reserve(bytes) {
+        if !memory.try_reserve(MemoryTag::Window, bytes) {
             return Err(Error::new(
                 ErrorKind::OutOfMemory,
                 format!(
@@ -813,7 +814,7 @@ impl MemoReservation {
 
 impl Drop for MemoReservation {
     fn drop(&mut self) {
-        self.memory.release(self.bytes);
+        self.memory.release(MemoryTag::Window, self.bytes);
     }
 }
 

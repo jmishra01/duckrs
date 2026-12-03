@@ -3701,30 +3701,31 @@ impl Binder<'_> {
                 .bind_storage_info(call, table_ref)
                 .map(|op| table_function_rows(op, &name));
         }
-        // `DuckDBMemoryFunction`: a row per `MemoryTag`. pintail does not account memory by tag (as
-        // `pragma_database_size` reports no memory usage), so every tag shows no bytes.
+        // `DuckDBMemoryFunction`: a row per `MemoryTag` of the instance's buffer pool (`GetMemoryUsageInfo`)
         if name == "duckdb_memory" && call.args.is_empty() && call.name.qualification.iter().all(String::is_empty) {
-            const MEMORY_TAGS: [&str; 16] = [
-                "BASE_TABLE",
-                "HASH_TABLE",
-                "PARQUET_READER",
-                "CSV_READER",
-                "ORDER_BY",
-                "ART_INDEX",
-                "COLUMN_DATA",
-                "METADATA",
-                "OVERFLOW_STRINGS",
-                "IN_MEMORY_TABLE",
-                "ALLOCATOR",
-                "EXTENSION",
-                "TRANSACTION",
-                "EXTERNAL_FILE_CACHE",
-                "WINDOW",
-                "OBJECT_CACHE",
-            ];
-            let rows = MEMORY_TAGS
-                .iter()
-                .map(|tag| vec![Value::varchar(*tag), Value::bigint(0), Value::bigint(0)])
+            use pintail_common::memory_tag::{MemoryInformation, MemoryTag};
+            let entries = match self.session.as_ref().and_then(|session| session.memory.as_ref()) {
+                Some(memory) => memory.memory_usage_info(),
+                None => MemoryTag::ALL
+                    .iter()
+                    .map(|&tag| MemoryInformation {
+                        tag,
+                        size: 0,
+                        evicted_data: 0,
+                    })
+                    .collect(),
+            };
+            // `ClampReportedMemory`
+            let clamp = |bytes: u64| i64::try_from(bytes).unwrap_or(0);
+            let rows = entries
+                .into_iter()
+                .map(|entry| {
+                    vec![
+                        Value::varchar(entry.tag.name()),
+                        Value::bigint(clamp(entry.size)),
+                        Value::bigint(clamp(entry.evicted_data)),
+                    ]
+                })
                 .collect();
             let names = ["tag", "memory_usage_bytes", "temporary_storage_bytes"]
                 .map(str::to_string)

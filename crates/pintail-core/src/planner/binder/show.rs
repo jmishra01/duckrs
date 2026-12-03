@@ -2686,6 +2686,13 @@ impl Binder<'_> {
             // `PragmaPlatformFunction`
             "pragma_platform" => (vec![("platform", varchar.clone())], vec![vec![text(&platform())]]),
             "pragma_database_size" => {
+                // `BufferManager::GetUsedMemory` and `GetMaxMemory` of the instance, on each row
+                let memory = self.session.as_ref().and_then(|session| session.memory.clone());
+                let memory_usage = text(&human_readable_bytes(memory.as_ref().map_or(0, |m| m.used_memory())));
+                let memory_limit = match memory.as_ref().map(|m| m.max_memory()) {
+                    Some(max) if max != u64::MAX && max != usize::MAX as u64 => text(&human_readable_bytes(max)),
+                    _ => text("Unlimited"),
+                };
                 let mut rows = Vec::new();
                 for database in self.catalog.databases() {
                     let bytes = database.total_blocks * database.block_size;
@@ -2697,9 +2704,8 @@ impl Binder<'_> {
                         Value::bigint((database.total_blocks - database.free_blocks) as i64),
                         Value::bigint(database.free_blocks as i64),
                         text(&human_readable_bytes(database.wal_size)),
-                        // nothing here accounts for memory yet
-                        text(&human_readable_bytes(0)),
-                        text("Unlimited"),
+                        memory_usage.clone(),
+                        memory_limit.clone(),
                     ]);
                 }
                 (
