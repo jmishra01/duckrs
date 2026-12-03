@@ -87,7 +87,9 @@ certificate):
   sessions at once and interrupts running ones.
 - **Prepared statements (phase 202):** `CreatePreparedStatement` gives a handle of the session and
   the result and parameter schemas; `DoPut` binds Arrow values (one row for a query, a row per run
-  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it.
+  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it. Since phase 210 the values are read
+  as ingest reads Arrow (`pintail::arrow_chunks`), so every type ingest takes binds, nested ones too, and a NULL
+  keeps its type.
 - **Metadata (phase 202):** `GetSqlInfo` (server name and version, read-only, no transactions or
   cancel), `GetCatalogs` (the session's databases), `GetDbSchemas`, `GetTables` (tables and
   views, each table's Arrow schema when asked, filtered by catalog, patterns and types) and
@@ -256,7 +258,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

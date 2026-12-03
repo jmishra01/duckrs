@@ -8,10 +8,11 @@
 //!
 //! It serves queries (`CommandStatementQuery`, its rows streamed by `DoGet` while the query runs), updates
 //! (`CommandStatementUpdate`), prepared statements with parameters (a row of values for a query, a row per run for an
-//! update), and the metadata ADBC and BI clients ask for: `GetSqlInfo`, `GetCatalogs` (the databases),
-//! `GetDbSchemas`, `GetTables` (with each table's schema when asked), `GetTableTypes`, the keys (`GetPrimaryKeys`,
-//! `GetImportedKeys`, `GetExportedKeys`, `GetCrossReference`) and `GetXdbcTypeInfo`. Queries take their turn
-//! under `limits.max_running_queries` as the Postgres ones do, and are counted and logged the same way.
+//! update; read as ingest reads Arrow, nested types too), and the metadata ADBC and BI clients ask for: `GetSqlInfo`,
+//! `GetCatalogs` (the databases), `GetDbSchemas`, `GetTables` (with each table's schema when asked), `GetTableTypes`,
+//! the keys (`GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys`, `GetCrossReference`) and `GetXdbcTypeInfo`.
+//! Queries take their turn under `limits.max_running_queries` as the Postgres ones do, and are counted and logged the
+//! same way.
 //!
 //! A session has at most one transaction (`BeginTransaction`, `EndTransaction`), as its one connection does. While
 //! it is open, a statement must name it: one that names none, or another, is refused rather than run inside it.
@@ -54,7 +55,6 @@ use arrow_flight::{
 use base64::Engine;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
-use pintail::arrow::array::Array;
 use pintail::arrow::datatypes::{Field, Schema, SchemaRef};
 use pintail::arrow::record_batch::RecordBatch;
 use pintail::{ArrowStreamItem, Connection, ErrorKind, InterruptHandle, LogicalType, StatementReturnType, Value};
@@ -694,75 +694,15 @@ async fn parameter_rows(stream: PeekableFlightDataStream, count: usize) -> Resul
                 batch.num_columns()
             )));
         }
-        for row in 0..batch.num_rows() {
-            rows.push(
-                batch
-                    .columns()
-                    .iter()
-                    .map(|column| parameter(column.as_ref(), row))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+        // read as ingest reads Arrow, every type it reads; a row's values are constants the binder takes
+        let chunks = pintail::arrow_chunks(&batch).map_err(|error| status(&error))?;
+        for chunk in &chunks {
+            for row in 0..chunk.len() {
+                rows.push((0..count).map(|column| chunk.column(column).get_value(row)).collect());
+            }
         }
     }
     Ok(rows)
-}
-
-/// The value at `row` of an Arrow parameter column.
-fn parameter(array: &dyn Array, row: usize) -> Result<Value, Status> {
-    use pintail::arrow::array::AsArray;
-    use pintail::arrow::datatypes::{self as types, DataType, TimeUnit};
-    if array.is_null(row) {
-        return Ok(Value::null(LogicalType::SQLNULL));
-    }
-    let micros = |value: i64, unit: &TimeUnit| match unit {
-        TimeUnit::Second => value.saturating_mul(1_000_000),
-        TimeUnit::Millisecond => value.saturating_mul(1000),
-        TimeUnit::Microsecond => value,
-        TimeUnit::Nanosecond => value.div_euclid(1000),
-    };
-    Ok(match array.data_type() {
-        DataType::Boolean => Value::boolean(array.as_boolean().value(row)),
-        DataType::Int8 => Value::tinyint(array.as_primitive::<types::Int8Type>().value(row)),
-        DataType::Int16 => Value::smallint(array.as_primitive::<types::Int16Type>().value(row)),
-        DataType::Int32 => Value::integer(array.as_primitive::<types::Int32Type>().value(row)),
-        DataType::Int64 => Value::bigint(array.as_primitive::<types::Int64Type>().value(row)),
-        DataType::UInt8 => Value::utinyint(array.as_primitive::<types::UInt8Type>().value(row)),
-        DataType::UInt16 => Value::usmallint(array.as_primitive::<types::UInt16Type>().value(row)),
-        DataType::UInt32 => Value::uinteger(array.as_primitive::<types::UInt32Type>().value(row)),
-        DataType::UInt64 => Value::ubigint(array.as_primitive::<types::UInt64Type>().value(row)),
-        DataType::Float32 => Value::float(array.as_primitive::<types::Float32Type>().value(row)),
-        DataType::Float64 => Value::double(array.as_primitive::<types::Float64Type>().value(row)),
-        DataType::Utf8 => Value::varchar(array.as_string::<i32>().value(row)),
-        DataType::LargeUtf8 => Value::varchar(array.as_string::<i64>().value(row)),
-        DataType::Utf8View => Value::varchar(array.as_string_view().value(row)),
-        DataType::Binary => Value::blob(array.as_binary::<i32>().value(row)),
-        DataType::LargeBinary => Value::blob(array.as_binary::<i64>().value(row)),
-        DataType::BinaryView => Value::blob(array.as_binary_view().value(row)),
-        DataType::Date32 => Value::date(pintail::Date(array.as_primitive::<types::Date32Type>().value(row))),
-        DataType::Timestamp(unit, zone) => {
-            let value = match unit {
-                TimeUnit::Second => array.as_primitive::<types::TimestampSecondType>().value(row),
-                TimeUnit::Millisecond => array.as_primitive::<types::TimestampMillisecondType>().value(row),
-                TimeUnit::Microsecond => array.as_primitive::<types::TimestampMicrosecondType>().value(row),
-                TimeUnit::Nanosecond => array.as_primitive::<types::TimestampNanosecondType>().value(row),
-            };
-            let timestamp = pintail::Timestamp(micros(value, unit));
-            if zone.is_some() {
-                Value::timestamp_tz(timestamp)
-            } else {
-                Value::timestamp(timestamp)
-            }
-        }
-        DataType::Decimal128(width, scale) => {
-            let unscaled = array.as_primitive::<types::Decimal128Type>().value(row);
-            Value::decimal(unscaled, *width, u8::try_from(*scale).unwrap_or(0)).map_err(|error| status(&error))?
-        }
-        other => {
-            return Err(Status::invalid_argument(format!(
-                "a parameter of Arrow type {other} is not supported"
-            )));
-        }
-    })
 }
 
 /// Runs `work` on the session's connection on a blocking thread, once its turn under `max_running_queries` came.

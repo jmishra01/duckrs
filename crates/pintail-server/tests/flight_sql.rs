@@ -1077,3 +1077,85 @@ async fn metadata_gives_keys_and_types() {
     assert_eq!(varchar.num_rows(), 1);
     assert_eq!(column::<StringArray>(&varchar, 0).value(0), "VARCHAR");
 }
+
+/// Parameters are read as ingest reads Arrow: times, intervals, dates in milliseconds, lists, structs and typed
+/// NULLs bind as well as numbers and text.
+#[tokio::test]
+async fn prepared_statements_bind_every_arrow_type_ingest_reads() {
+    use pintail::arrow::array::{
+        ArrayRef, Date64Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StructArray, Time64MicrosecondArray,
+    };
+    use pintail::arrow::datatypes::{Field, Int32Type, IntervalMonthDayNano, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE q (t TIME, iv INTERVAL, d DATE, l INTEGER[], s STRUCT(a INTEGER, b VARCHAR))".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO q VALUES ($1, $2, $3, $4, $5)".into(), None)
+        .await
+        .unwrap();
+    let point = StructArray::from(vec![
+        (
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![Some("x"), Some("y")])) as ArrayRef,
+        ),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Time64MicrosecondArray::from(vec![Some(3_600_000_001), None])),
+        Arc::new(IntervalMonthDayNanoArray::from(vec![
+            IntervalMonthDayNano::new(1, 2, 3_000),
+            IntervalMonthDayNano::new(0, 0, 0),
+        ])),
+        Arc::new(Date64Array::from(vec![86_400_000 * 3, 0])),
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![]),
+        ])),
+        Arc::new(point),
+    ];
+    let fields: Vec<Field> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| Field::new((i + 1).to_string(), column.data_type().clone(), true))
+        .collect();
+    let values = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    insert.set_parameters(values).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 2);
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT string_agg(coalesce(t::VARCHAR, '-') || ' ' || iv::VARCHAR || ' ' || d::VARCHAR || ' ' || l::VARCHAR || ' ' \
+             || s::VARCHAR, '; ' \
+             ORDER BY d) FROM q"
+        )
+        .await
+        .unwrap(),
+        "- 00:00:00 1970-01-01 [] {'a': NULL, 'b': y}; 01:00:00.000001 1 month 2 days 00:00:00.000003 1970-01-04 [1, 2] \
+         {'a': 1, 'b': x}"
+    );
+
+    // a list parameter of a query
+    let mut select = client
+        .prepare("SELECT count(*) FROM q WHERE l = $1".into(), None)
+        .await
+        .unwrap();
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+    let bound = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("1", list.data_type().clone(), true)])),
+        vec![Arc::new(list)],
+    )
+    .unwrap();
+    select.set_parameters(bound).unwrap();
+    let info = select.execute().await.unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(column::<Int64Array>(&batch, 0).value(0), 1);
+}
