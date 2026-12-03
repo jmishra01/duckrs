@@ -25,7 +25,7 @@ use pintail_common::{Result, STANDARD_VECTOR_SIZE};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::block_manager::corrupt;
+use super::block_manager::{corrupt, corrupted};
 
 /// `ColumnScanState` of a persistent column of a row group.
 pub(super) struct ColumnReader {
@@ -252,7 +252,7 @@ impl ColumnReader {
                             let bytes = block
                                 .get(*offset + local * width..*offset + (local + n) * width)
                                 .ok_or_else(|| {
-                                    corrupt(
+                                    corrupted(
                                         "Corrupted fixed-size segment: array count extends past the end of the segment",
                                     )
                                 })?;
@@ -443,7 +443,7 @@ impl ColumnReader {
                     for &row in &local {
                         let at = row as usize * width;
                         data.extend_from_slice(values.get(at..at + width).ok_or_else(|| {
-                            corrupt("Corrupted fixed-size segment: array count extends past the end of the segment")
+                            corrupted("Corrupted fixed-size segment: array count extends past the end of the segment")
                         })?);
                     }
                 }
