@@ -111,7 +111,7 @@ fn iso_week(days: i32) -> (i32, i32) {
     (year, (thursday - first_of_year(year)) / 7 + 1)
 }
 
-pub(super) enum Part {
+pub(crate) enum Part {
     Integer(i64),
     Double(f64),
 }
@@ -733,7 +733,10 @@ fn date_value(days: i32) -> Value {
 }
 
 fn last_day(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if icu_zone(args.columns()[0].logical_type()).is_some() {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_unary(&zone, "last_day", args, result) {
+            return done;
+        }
         return last_day(&super::icu::functions::as_naive(args, true)?, result);
     }
     strict_rows(args, result, |row| {
@@ -755,7 +758,7 @@ fn last_day(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-const MONTH_NAMES: [&str; 12] = [
+pub(crate) const MONTH_NAMES: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -769,7 +772,7 @@ const MONTH_NAMES: [&str; 12] = [
     "November",
     "December",
 ];
-const DAY_NAMES: [&str; 7] = [
+pub(crate) const DAY_NAMES: [&str; 7] = [
     "Sunday",
     "Monday",
     "Tuesday",
@@ -780,7 +783,10 @@ const DAY_NAMES: [&str; 7] = [
 ];
 
 fn monthname(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if icu_zone(args.columns()[0].logical_type()).is_some() {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_unary(&zone, "monthname", args, result) {
+            return done;
+        }
         return monthname(&super::icu::functions::as_naive(args, true)?, result);
     }
     strict_rows(args, result, |row| {
@@ -792,7 +798,10 @@ fn monthname(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn dayname(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if icu_zone(args.columns()[0].logical_type()).is_some() {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_unary(&zone, "dayname", args, result) {
+            return done;
+        }
         return dayname(&super::icu::functions::as_naive(args, true)?, result);
     }
     strict_rows(args, result, |row| {
@@ -927,7 +936,10 @@ fn truncate_interval(part: DatePart, interval: Interval) -> Result<Interval> {
 
 /// `DateDiff`: how many boundaries of `part` lie between two moments.
 fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if icu_zone(args.columns()[1].logical_type()).is_some() {
+    if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_difference(&zone, true, args, result) {
+            return done;
+        }
         // a constant part of elapsed time is taken between the instants, the rest between the local times
         let parts = &args.columns()[0];
         let constant = (parts.vector_type() == pintail_common::vector::VectorType::Constant
@@ -1004,7 +1016,10 @@ fn diff_micros(part: DatePart, start: i64, end: i64, kind: &str) -> Result<i64> 
 
 /// `DateSub`: how many whole `part`s lie between two moments.
 fn date_sub(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if icu_zone(args.columns()[1].logical_type()).is_some() {
+    if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_difference(&zone, false, args, result) {
+            return done;
+        }
         // a constant part of elapsed time is taken between the instants, the rest between the local times
         let parts = &args.columns()[0];
         let constant = (parts.vector_type() == pintail_common::vector::VectorType::Constant
@@ -1085,7 +1100,10 @@ fn whole_months(start: i64, end: i64) -> i64 {
 
 /// `Interval::GetAge`.
 fn age(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if args.columns().iter().any(|c| icu_zone(c.logical_type()).is_some()) {
+    if let Some(zone) = args.columns().iter().find_map(|c| icu_zone(c.logical_type())) {
+        if let Some(done) = super::icu::functions::calendar_age(&zone, args, now_micros(), result) {
+            return done;
+        }
         return age(&super::icu::functions::as_naive(args, true)?, result);
     }
     strict_rows(args, result, |row| age_of(&row[0], &row[1]))
@@ -1095,6 +1113,9 @@ fn age(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// `ExecuteUnary` with `CurrentMidnight`), the age in local time from midnight in the session's zone.
 pub(super) fn age_from_today(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        if let Some(done) = super::icu::functions::calendar_age(&zone, args, now_micros(), result) {
+            return done;
+        }
         let local = zone
             .local(now_micros())
             .ok_or_else(|| out_of_range("ICU date overflows timestamp range"))?;

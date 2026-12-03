@@ -384,6 +384,20 @@ pub fn timestamp_ns_to_string(nanos: i64, tz: bool) -> String {
 /// its offset.
 fn zoned_to_string(micros: i64, extra_nanos: i64) -> String {
     let zone = crate::timezone::current();
+    // `ICUStrftime::CastOperation` in another calendar: its fields, with the extended year
+    if let Some([year, month, day, hour, minute, second, micros, offset]) = zone
+        .as_deref()
+        .and_then(|zone| crate::timezone::calendar_fields(zone, micros))
+    {
+        let mut s = String::with_capacity(32);
+        write_ymd(&mut s, year, month, day);
+        s.push(' ');
+        let time =
+            ((i64::from(hour) * 60 + i64::from(minute)) * 60 + i64::from(second)) * MICROS_PER_SEC + i64::from(micros);
+        write_time(&mut s, Time(time), extra_nanos);
+        write_utc_offset(&mut s, offset);
+        return s;
+    }
     let offset = zone.as_deref().map_or(0, |zone| zone.offset_at(micros));
     // the local time of an instant at the edge of the range can be outside it, as ICU's calendar fields are not
     let local = i128::from(micros) + i128::from(offset) * i128::from(MICROS_PER_SEC);

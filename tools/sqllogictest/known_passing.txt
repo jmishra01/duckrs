@@ -2856,6 +2856,8 @@ test/sql/function/timestamp/test_extract_ms.test
 test/sql/function/timestamp/test_icu_age.test
 test/sql/function/timestamp/test_icu_dateadd.test
 test/sql/function/timestamp/test_icu_dateadd_ns.test
+test/sql/function/timestamp/test_icu_datediff.test
+test/sql/function/timestamp/test_icu_datepart.test
 test/sql/function/timestamp/test_icu_datepart_ns.test
 test/sql/function/timestamp/test_icu_datetrunc.test
 test/sql/function/timestamp/test_icu_strftime.test
@@ -3586,6 +3588,7 @@ test/sql/optimizer/test_common_subplan_overlapping_columns.test
 test/sql/optimizer/test_common_subplan_projection_columns.test
 test/sql/optimizer/test_common_subplan_projection_maps.test
 test/sql/optimizer/test_common_subplan_repeatability.test
+test/sql/optimizer/test_common_subplan_repeatability_icu.test
 test/sql/optimizer/test_common_subplan_repeatability_json.test
 test/sql/optimizer/test_common_subplan_repeatability_readers.test
 test/sql/optimizer/test_common_subplan_repeatability_system.test
@@ -4903,7 +4906,20 @@ test/sql/table_function/test_repeat_function.test
 test/sql/table_function/test_repeat_row_function.test
 test/sql/table_function/test_table_function.test
 test/sql/timezone/disable_timestamptz_casts.test
+test/sql/timezone/icu_calendar_operations.test
+test/sql/timezone/test_icu_calendar.test
+test/sql/timezone/test_icu_calendar_chinese.test
+test/sql/timezone/test_icu_calendar_coptic.test
+test/sql/timezone/test_icu_calendar_hebrew.test
+test/sql/timezone/test_icu_calendar_islamic.test
+test/sql/timezone/test_icu_calendar_islamic_observed.test
+test/sql/timezone/test_icu_calendar_japanese.test
+test/sql/timezone/test_icu_calendar_persian.test
+test/sql/timezone/test_icu_calendar_range_error.test
+test/sql/timezone/test_icu_calendar_systems.test
 test/sql/timezone/test_icu_casts.test
+test/sql/timezone/test_icu_datetime_overflow.test
+test/sql/timezone/test_icu_datetime_sweep.test
 test/sql/timezone/test_icu_offset_seconds_roundtrip.test
 test/sql/timezone/test_icu_parse_time_zone_per_row.test
 test/sql/timezone/test_icu_timezone.test

@@ -20,13 +20,36 @@ mod data;
 mod rules;
 
 /// A time zone of the session: its name, as `TimeZone` gives it, and its rules.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Zone {
     pub name: String,
     rules: ZoneRules,
     /// `disable_timestamptz_casts` of the session whose zone this is: casts between TIMESTAMPTZ and the types
     /// without a zone fail
     pub disable_timestamptz_casts: bool,
+    /// `Calendar` of the session, as [`find_calendar`] names it: "gregorian", or one of the other systems of ICU,
+    /// which the functions of TIMESTAMPTZ then compute in
+    pub calendar: &'static str,
+}
+
+/// The fields of an instant in a zone's calendar other than the Gregorian one: year (extended), month, day, hour,
+/// minute, second, microseconds and the offset in seconds (`ICUHelpers::GetComponents`). The calendars live in
+/// pintail-core, which registers them here so that formatting a TIMESTAMPTZ can use them.
+pub type CalendarFields = fn(&Zone, i64) -> Option<[i32; 8]>;
+
+static CALENDAR_FIELDS: OnceLock<CalendarFields> = OnceLock::new();
+
+/// Registers [`CalendarFields`]; the first registration stays.
+pub fn register_calendar_fields(fields: CalendarFields) {
+    let _ = CALENDAR_FIELDS.set(fields);
+}
+
+/// The fields of an instant in the zone's calendar, `None` for the Gregorian calendar or when none is registered.
+pub fn calendar_fields(zone: &Zone, micros: i64) -> Option<[i32; 8]> {
+    if zone.calendar == "gregorian" {
+        return None;
+    }
+    CALENDAR_FIELDS.get().and_then(|fields| fields(zone, micros))
 }
 
 thread_local! {
@@ -143,6 +166,7 @@ pub fn find_zone(name: &str) -> Result<Arc<Zone>> {
             name,
             rules,
             disable_timestamptz_casts: false,
+            calendar: "gregorian",
         }));
     }
     if let Some(found) = available().iter().find(|n| n.eq_ignore_ascii_case(&name))
@@ -152,6 +176,7 @@ pub fn find_zone(name: &str) -> Result<Arc<Zone>> {
             name: found.clone(),
             rules,
             disable_timestamptz_casts: false,
+            calendar: "gregorian",
         }));
     }
     let scores = available()
@@ -257,6 +282,19 @@ impl Zone {
             LocalOption::Latter,
         );
         (raw + dst) / MILLIS_PER_SECOND as i32
+    }
+
+    /// `TimeZone::GetOffset` as the calendars call it: the standard and the daylight saving offset, in
+    /// milliseconds, at an instant in milliseconds.
+    pub fn offsets_millis(&self, millis: i64) -> (i32, i32) {
+        self.rules.offset(millis)
+    }
+
+    /// `TimeZone::GetOffsetFromLocal(.., FORMER, LATTER)` as `FieldCalendar::ComputeZoneOffset` calls it: the
+    /// standard and the daylight saving offset, in milliseconds, of a local time in milliseconds.
+    pub fn local_offsets_millis(&self, local_millis: i64) -> (i32, i32) {
+        self.rules
+            .offset_from_local(local_millis, LocalOption::Former, LocalOption::Latter)
     }
 
     /// The instant of a local time, both in microseconds.

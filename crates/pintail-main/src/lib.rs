@@ -2305,9 +2305,13 @@ impl ClientContext {
     fn icu_zone(&self) -> Option<Arc<pintail_core::function::icu::Zone>> {
         let name = self.setting("TimeZone")?.try_to_string().ok()?;
         let mut zone = pintail_core::function::icu::find_zone(&name).ok()?;
+        pintail_core::function::icu::calendared::register();
         let disabled = self.setting_text("disable_timestamptz_casts") == "true";
+        let calendar =
+            pintail_core::function::icu::find_calendar(&self.setting_text("Calendar")).unwrap_or("gregorian");
         if let Some(zone) = Arc::get_mut(&mut zone) {
             zone.disable_timestamptz_casts = disabled;
+            zone.calendar = calendar;
         }
         Some(zone)
     }
