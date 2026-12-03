@@ -31,12 +31,20 @@ pub struct Config {
     /// What one client, and all of them, may use of the server.
     #[serde(default)]
     pub limits: Limits,
+    /// How long a stopping server waits for its sessions to end on their own, in milliseconds, before it interrupts
+    /// their queries and closes them. Under the 10 s a container gets to stop by default.
+    #[serde(default = "default_shutdown_grace_ms")]
+    pub shutdown_grace_ms: u64,
     /// The HTTP listener of health checks and metrics; none without the section.
     #[serde(default)]
     pub http: Option<Http>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
+}
+
+fn default_shutdown_grace_ms() -> u64 {
+    5_000
 }
 
 fn default_listen() -> SocketAddr {
@@ -241,6 +249,19 @@ mod tests {
         let config: Config = toml::from_str("[tls]\ncert = \"a.crt\"\nkey = \"a.key\"").unwrap();
         config.check().unwrap();
         assert!(!config.plaintext);
+    }
+
+    #[test]
+    fn the_example_configurations_parse() {
+        for example in [
+            include_str!("../pintail-server.example.toml"),
+            include_str!("../docker/pintail-server.toml"),
+        ] {
+            let config: Config = toml::from_str(example).unwrap();
+            // the placeholders of `[[users]]` are no hex; everything else passes
+            assert!(config.check().unwrap_err().contains("is not hex"));
+            assert!(config.tls.is_some() && config.http.is_some());
+        }
     }
 
     #[test]

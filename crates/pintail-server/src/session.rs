@@ -38,6 +38,34 @@ struct Open {
     server: Arc<Server>,
     connection: Arc<Mutex<Connection>>,
     key: (i32, Vec<u8>),
+    /// the rows of the query whose result is still streaming, held by its portal: a portal that `Execute` with
+    /// `max_rows` left suspended keeps its query running, and the connection with it
+    stream: Mutex<Weak<StreamSlot>>,
+}
+
+/// Where the rows of a streaming result come from; closed by a later statement of the session.
+struct StreamSlot {
+    receiver: tokio::sync::Mutex<Option<mpsc::Receiver<Message>>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl StreamSlot {
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Open {
+    /// Closes the result of a query that still streams, so a new statement can have the connection: as in DuckDB,
+    /// a connection's new query ends its open result. Its query stops at its next row (sending it fails), and its
+    /// portal answers a later `Execute` with an error.
+    async fn close_stream(&self) {
+        let slot = std::mem::take(&mut *lock(&self.stream)).upgrade();
+        if let Some(slot) = slot {
+            slot.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+            slot.receiver.lock().await.take();
+        }
+    }
 }
 
 impl Drop for Open {
@@ -83,6 +111,7 @@ impl Session {
             server: self.server.clone(),
             connection: Arc::new(Mutex::new(connection)),
             key,
+            stream: Mutex::default(),
         });
         *open = Some(made.clone());
         Ok(made)
@@ -233,6 +262,7 @@ async fn run_blocking(
     open: &Arc<Open>,
     job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) -> Option<ErrorKind> + Send + 'static,
 ) -> PgWireResult<mpsc::Receiver<Message>> {
+    open.close_stream().await;
     let permit = open.server.query_permit().await?;
     let (sender, receiver) = mpsc::channel(MESSAGE_BUFFER);
     let connection = open.connection.clone();
@@ -274,7 +304,7 @@ fn failure(outcome: &Outcome) -> Option<ErrorKind> {
 /// The responses of the messages `receiver` gives: those of the statements that ran to their end, then the
 /// streaming one, whose rows go to the client as the query gives them.
 async fn responses(
-    server: Arc<Server>,
+    open: &Arc<Open>,
     mut receiver: mpsc::Receiver<Message>,
     format: &Format,
 ) -> PgWireResult<Vec<Response>> {
@@ -283,7 +313,7 @@ async fn responses(
         match message {
             Message::Outcome(outcome) => {
                 let failed = matches!(outcome, Outcome::Failed(_));
-                responses.push(response(&server, outcome, format)?);
+                responses.push(response(&open.server, outcome, format)?);
                 if failed {
                     break;
                 }
@@ -292,7 +322,7 @@ async fn responses(
                 let schema = Arc::new(encode::fields(&names, &types, format));
                 responses.push(Response::Query(QueryResponse::new(
                     schema.clone(),
-                    rows(server, receiver, schema),
+                    rows(open, receiver, schema),
                 )));
                 break;
             }
@@ -309,29 +339,59 @@ async fn responses(
 
 /// The rows of a streaming result, as the query gives them; its error, if it fails, ends them.
 fn rows(
-    server: Arc<Server>,
+    open: &Arc<Open>,
     receiver: mpsc::Receiver<Message>,
     schema: Arc<Vec<FieldInfo>>,
-) -> impl futures::Stream<Item = PgWireResult<DataRow>> + Send {
-    stream::unfold(Some(receiver), move |receiver| {
+) -> impl futures::Stream<Item = PgWireResult<DataRow>> + Send + use<> {
+    let slot = Arc::new(StreamSlot {
+        receiver: tokio::sync::Mutex::new(Some(receiver)),
+        closed: std::sync::atomic::AtomicBool::new(false),
+    });
+    // the session can close it; the portal owns it, so a portal that goes ends its query
+    *lock(&open.stream) = Arc::downgrade(&slot);
+    let server = open.server.clone();
+    let closed_error = || {
+        encode::query_error(
+            "34000",
+            "this portal's result was closed: a later statement of the session ended its query",
+        )
+    };
+    let watched = slot.clone();
+    let rows = stream::unfold(Some(slot), move |slot| {
         let schema = schema.clone();
         let server = server.clone();
         async move {
-            let mut receiver = receiver?;
-            match receiver.recv().await {
+            let slot = slot?;
+            let message = match slot.receiver.lock().await.as_mut() {
+                Some(receiver) => receiver.recv().await,
+                None => return Some((vec![Err(closed_error())], None)),
+            };
+            match message {
                 Some(Message::Item(StreamItem::Chunk(mut chunk))) => {
                     let rows = match encoded(&server, &mut chunk, &schema) {
                         Ok(rows) => rows.into_iter().map(Ok).collect(),
                         Err(error) => vec![Err(error)],
                     };
-                    Some((rows, Some(receiver)))
+                    Some((rows, Some(slot)))
                 }
                 Some(Message::End(Err(error))) => Some((vec![Err(encode::error(&error))], None)),
                 _ => None,
             }
         }
     })
-    .flat_map(stream::iter)
+    .flat_map(stream::iter);
+    // the rows of a chunk already read don't outlive a close: the next one is the error, and the last
+    rows.scan(false, move |ended, row| {
+        let item = if *ended {
+            None
+        } else if watched.is_closed() {
+            *ended = true;
+            Some(Err(closed_error()))
+        } else {
+            Some(row)
+        };
+        futures::future::ready(item)
+    })
 }
 
 #[async_trait::async_trait]
@@ -378,7 +438,7 @@ impl SimpleQueryHandler for Session {
             None
         })
         .await?;
-        responses(open.server.clone(), receiver, &encode::text_format()).await
+        responses(&open, receiver, &encode::text_format()).await
     }
 }
 
@@ -413,6 +473,7 @@ impl QueryParser for Parser {
             .upgrade()
             .ok_or_else(|| encode::query_error("08006", "the session has ended"))?;
         let open = session.open(client).await?;
+        open.close_stream().await;
         let connection = open.connection.clone();
         let sql = sql.to_string();
         let statement = tokio::task::spawn_blocking(move || {
@@ -514,7 +575,9 @@ impl ExtendedQueryHandler for Session {
             failed
         })
         .await?;
-        let mut responses = responses(open.server.clone(), receiver, &format).await?;
+        // with `max_rows`, pgwire keeps the rows in the portal and sends them a part at a time; the query streams on
+        // behind them, waiting while the portal is suspended
+        let mut responses = responses(&open, receiver, &format).await?;
         Ok(responses.pop().unwrap_or(Response::EmptyQuery))
     }
 }

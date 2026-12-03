@@ -508,7 +508,8 @@ impl Pass {
                 return false;
             }
         }
-        let stats = relation_stats(&join.children[aggregate_side]);
+        let estimated = with_scan_filters(join);
+        let stats = relation_stats(&estimated.children[aggregate_side]);
         let key_stats = stats.column(&aggregate_key);
         if key_stats.total.source != CountSource::Hll {
             return false;
@@ -518,7 +519,7 @@ impl Pass {
         if cardinality == 0.0
             || key_count == 0.0
             || cardinality < MIN_AGGREGATE_TO_DIMENSION_RATIO * key_count
-            || (estimated_cardinality(join) as f64) < MIN_JOIN_RETENTION * cardinality
+            || (estimated_cardinality(&estimated) as f64) < MIN_JOIN_RETENTION * cardinality
         {
             return false;
         }
@@ -751,6 +752,43 @@ fn lower_binding(op: &LogicalOperator, original: ColumnBinding) -> ColumnBinding
 }
 
 /// `GetPushdownOperators`: an aggregate with groups and aggregates over a join on equalities.
+/// A copy of `op` as C++ has it here, for its statistics: `PushdownGet` has already put the filters on one
+/// column of a scan into it as table filters, which pintail does later, and the statistics of the scanned
+/// column estimate those (a NOT LIKE of a column without NULLs keeps most rows, not the default
+/// selectivity's).
+fn with_scan_filters(op: &LogicalOperator) -> LogicalOperator {
+    if let K::Filter { expressions } = &op.kind
+        && let [get] = op.children.as_slice()
+        && let K::Get {
+            table_index,
+            zone_filters,
+            optional_filters,
+            sample,
+            index_rows,
+            ..
+        } = &get.kind
+        && zone_filters.is_empty()
+        && optional_filters.is_empty()
+        && sample.is_none()
+        && index_rows.is_none()
+    {
+        let (into, above): (Vec<BoundExpr>, Vec<BoundExpr>) = expressions
+            .iter()
+            .cloned()
+            .partition(|filter| super::eager_aggregate::table_filter(filter, *table_index));
+        let mut scan = get.clone();
+        if let K::Get { filters, .. } = &mut scan.kind {
+            filters.extend(into);
+        }
+        return if above.is_empty() {
+            scan
+        } else {
+            LogicalOperator::new(K::Filter { expressions: above }, vec![scan])
+        };
+    }
+    LogicalOperator::new(op.kind.clone(), op.children.iter().map(with_scan_filters).collect())
+}
+
 fn pushdown_operators(op: &LogicalOperator) -> bool {
     let K::Aggregate {
         groups,

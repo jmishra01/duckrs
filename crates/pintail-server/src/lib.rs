@@ -10,6 +10,7 @@ pub mod config;
 mod encode;
 pub mod http;
 pub mod metrics;
+mod pgtypes;
 mod session;
 mod tls;
 
@@ -35,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 /// What every session of a server shares: its configuration, its open databases, the interrupt handles that
@@ -54,7 +56,27 @@ pub struct Server {
     started: Instant,
     /// whether `serve` takes clients
     serving: AtomicBool,
+    /// set when [`Server::shutdown`] starts: `serve` stops taking clients
+    stopping: tokio::sync::watch::Sender<bool>,
+    /// the tasks of the client connections, which shutdown ends
+    clients: Mutex<JoinSet<()>>,
 }
+
+/// What [`Server::shutdown`] did.
+#[derive(Debug, Default)]
+pub struct Shutdown {
+    /// sessions still open when the grace period ended, whose connections were closed
+    pub sessions_closed: usize,
+    /// whether every interrupted query had ended before the databases were checkpointed
+    pub queries_ended: bool,
+    /// the databases checkpointed and closed
+    pub databases: Vec<String>,
+    /// the databases whose checkpoint failed, with the error
+    pub errors: Vec<(String, String)>,
+}
+
+/// How long shutdown waits for interrupted queries to stop before it checkpoints anyway.
+const QUERY_STOP_WAIT: Duration = Duration::from_secs(10);
 
 impl Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -86,6 +108,8 @@ impl Server {
             metrics: Metrics::default(),
             started: Instant::now(),
             serving: AtomicBool::new(false),
+            stopping: tokio::sync::watch::Sender::new(false),
+            clients: Mutex::default(),
             config,
         }))
     }
@@ -103,14 +127,25 @@ impl Server {
                 self.0.store(false, Ordering::Relaxed);
             }
         }
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow() {
+            return Ok(());
+        }
         self.serving.store(true, Ordering::Relaxed);
         let _serving = Serving(&self.serving);
         loop {
-            let (socket, _) = listener.accept().await?;
+            // shutdown ends the loop, and the listener with it: new clients are refused
+            let (socket, _) = tokio::select! {
+                accepted = listener.accept() => accepted?,
+                _ = stopping.wait_for(|stopping| *stopping) => return Ok(()),
+            };
             self.metrics.connection();
             let handlers = Handlers::new(self.clone());
             let tls = self.tls.as_ref().map(|(acceptor, _)| acceptor.clone());
-            tokio::spawn(async move {
+            let mut clients = lock(&self.clients);
+            // forget the tasks of clients that have gone
+            while clients.try_join_next().is_some() {}
+            clients.spawn(async move {
                 // a client that goes away is no error of the server
                 let _ = pgwire::tokio::process_socket(socket, tls, handlers).await;
             });
@@ -195,6 +230,9 @@ impl Server {
 
     /// Whether the server takes clients: `/readyz` of the HTTP listener. `Err` says why not.
     pub fn readiness(&self) -> Result<(), String> {
+        if *self.stopping.borrow() {
+            return Err("shutting down".into());
+        }
         if !self.serving.load(Ordering::Relaxed) {
             return Err("not listening for clients".into());
         }
@@ -217,6 +255,71 @@ impl Server {
             databases: lock(&self.databases).len(),
             uptime: self.started.elapsed(),
         })
+    }
+
+    /// The client sessions open now.
+    pub fn session_count(&self) -> usize {
+        self.config.limits.max_connections - self.connections.available_permits()
+    }
+
+    /// Stops the server: [`Server::serve`] takes no more clients and `/readyz` says so. The sessions get `grace` to
+    /// end on their own; then the queries still running are interrupted and the connections left are closed. Last,
+    /// each database file is checkpointed, so it holds every committed change without its WAL, and closed.
+    pub async fn shutdown(&self, grace: Duration) -> Shutdown {
+        self.stopping.send_replace(true);
+        let deadline = Instant::now() + grace;
+        while self.session_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut report = Shutdown {
+            sessions_closed: self.session_count(),
+            ..Shutdown::default()
+        };
+        for interrupt in lock(&self.sessions).values() {
+            interrupt.interrupt();
+        }
+        // ending a connection's task drops its session; a query on a blocking thread stops at its next interrupt check
+        let mut clients = std::mem::take(&mut *lock(&self.clients));
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
+        let all = u32::try_from(self.config.limits.max_running_queries).unwrap_or(u32::MAX);
+        report.queries_ended = matches!(
+            tokio::time::timeout(QUERY_STOP_WAIT, self.queries.acquire_many(all)).await,
+            Ok(Ok(_))
+        );
+        let databases: Vec<(String, Arc<Database>)> = lock(&self.databases).drain().collect();
+        let in_files = self.config.data_dir.is_some();
+        let checkpointed = tokio::task::spawn_blocking(move || {
+            let mut names = Vec::new();
+            let mut errors = Vec::new();
+            for (name, database) in databases {
+                // a database in memory has nothing to write
+                let checkpoint = if in_files {
+                    database
+                        .connect()
+                        .and_then(|mut connection| connection.query("CHECKPOINT"))
+                        .map(drop)
+                } else {
+                    Ok(())
+                };
+                match checkpoint {
+                    Ok(_) => names.push(name),
+                    Err(error) => errors.push((name, error.to_string())),
+                }
+                // the last reference: the database closes here
+                drop(database);
+            }
+            (names, errors)
+        })
+        .await;
+        match checkpointed {
+            Ok((names, errors)) => {
+                report.databases = names;
+                report.errors = errors;
+            }
+            Err(error) => report.errors.push(("*".into(), error.to_string())),
+        }
+        report
     }
 
     fn register_session(&self, key: (i32, Vec<u8>), interrupt: InterruptHandle) {

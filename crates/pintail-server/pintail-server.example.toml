@@ -13,6 +13,10 @@ external_access = false
 # without TLS, queries and their results cross the network readable. Off by default.
 plaintext = false
 
+# On SIGTERM or Ctrl-C the server stops taking clients and gives open sessions this long to end, in milliseconds;
+# then it interrupts their queries, closes them, and checkpoints every database. A second signal stops at once.
+shutdown_grace_ms = 5000
+
 # TLS: the certificate chain and private key, as PEM files. Clients must use TLS (sslmode=require or stricter).
 [tls]
 cert = "/etc/pintail/server.crt"

@@ -4191,7 +4191,11 @@ impl ClientContext {
             transaction.modified = Some(database);
         }
         if let Err(error) = &result {
-            if let Some(transaction) = &mut self.transaction {
+            // a streaming SELECT whose reader closed its result wrote nothing: the transaction goes on
+            // (`CleanupInternal(..., invalidate_transaction = false)` of a closed stream)
+            if let Some(transaction) = &mut self.transaction
+                && !pintail_core::execution::result_stream::is_reader_stopped(error)
+            {
                 transaction.apply_invalidation_policy(error.kind);
             }
         } else if self.transaction.is_none() {

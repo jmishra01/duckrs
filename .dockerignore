@@ -1,0 +1,10 @@
+# What `docker build` needs is the sources: not builds, results or local databases.
+target
+sqllogictest-results
+**/*.duckdb
+**/*.db
+**/*.wal
+.git
+.idea
+.vscode
+Dockerfile
