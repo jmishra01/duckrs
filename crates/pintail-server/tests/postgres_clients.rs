@@ -27,6 +27,7 @@ fn test_config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        flight: None,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),

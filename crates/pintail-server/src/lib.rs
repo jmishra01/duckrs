@@ -10,6 +10,7 @@ pub mod backup;
 mod compat;
 pub mod config;
 mod encode;
+pub mod flight;
 pub mod http;
 pub mod metrics;
 mod pgtypes;
@@ -64,6 +65,8 @@ pub struct Server {
     clients: Mutex<JoinSet<()>>,
     /// the connection writing a backup, which shutdown interrupts
     backup_interrupt: Mutex<Option<InterruptHandle>>,
+    /// the Flight SQL sessions by their bearer token
+    flight_sessions: Mutex<HashMap<String, Arc<flight::FlightSession>>>,
 }
 
 /// What [`Server::shutdown`] did.
@@ -121,6 +124,7 @@ impl Server {
             stopping: tokio::sync::watch::Sender::new(false),
             clients: Mutex::default(),
             backup_interrupt: Mutex::default(),
+            flight_sessions: Mutex::default(),
             config,
         }))
     }
@@ -318,6 +322,9 @@ impl Server {
     /// each database file is checkpointed, so it holds every committed change without its WAL, and closed.
     pub async fn shutdown(&self, grace: Duration) -> Shutdown {
         self.stopping.send_replace(true);
+        // Flight sessions are logins, not connections: those not running a query (which holds another reference) end
+        // now, the others are interrupted with the Postgres sessions below
+        lock(&self.flight_sessions).retain(|_, session| Arc::strong_count(session) > 1);
         let deadline = Instant::now() + grace;
         while self.session_count() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -328,6 +335,9 @@ impl Server {
         };
         for interrupt in lock(&self.sessions).values() {
             interrupt.interrupt();
+        }
+        for session in std::mem::take(&mut *lock(&self.flight_sessions)).into_values() {
+            session.interrupt();
         }
         if let Some(interrupt) = lock(&self.backup_interrupt).as_ref() {
             interrupt.interrupt();
