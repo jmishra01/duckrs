@@ -613,9 +613,6 @@ impl BindContext {
                 }
                 self.bind_qualified_column(Some(schema), table, column)
             }
-            [catalog, schema, table, column] if catalog.eq_ignore_ascii_case(crate::catalog::DEFAULT_CATALOG) => {
-                self.bind_qualified_column(Some(schema), table, column)
-            }
             // `catalog.schema.table.column[.field]` of a table that has no such column
             [catalog, schema, table, column, rest @ ..]
                 if !rest.is_empty()
