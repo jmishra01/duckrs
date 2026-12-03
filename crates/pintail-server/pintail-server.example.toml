@@ -9,6 +9,24 @@ data_dir = "/var/lib/pintail"
 # Whether SQL may read and write the server's files and URLs (read_csv, COPY ... TO, ATTACH). Off by default.
 external_access = false
 
+# Whether clients may also connect without TLS, and whether the server may run without [tls]. For local use only:
+# without TLS, queries and their results cross the network readable. Off by default.
+plaintext = false
+
+# TLS: the certificate chain and private key, as PEM files. Clients must use TLS (sslmode=require or stricter).
+[tls]
+cert = "/etc/pintail/server.crt"
+key = "/etc/pintail/server.key"
+
+# What the clients may use of the server. Each line shows the default.
+[limits]
+# max_connections = 100           # client sessions at once; one more is refused (SQLSTATE 53300)
+# max_running_queries = <cores>   # queries running at once over all sessions; more wait their turn
+# queue_timeout_ms = 30000        # how long a query waits for its turn before it fails (53000)
+# statement_timeout_ms = 0        # how long one statement may run (57014); 0 is no limit
+# memory_limit = "4GB"            # per database: what its queries hold before they spill; default most of the RAM
+# threads = 8                     # per database: the threads one query runs on; default all cores
+
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales
 [[users]]

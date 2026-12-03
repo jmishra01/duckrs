@@ -77,7 +77,11 @@ pub fn fields(names: &[String], types: &[LogicalType], format: &Format) -> Vec<F
 /// The rows of `chunk` as `DataRow` messages of `schema`.
 pub fn rows(chunk: &mut DataChunk, schema: &Arc<Vec<FieldInfo>>) -> PgWireResult<Vec<DataRow>> {
     chunk.flatten();
-    let kinds: Vec<Kind> = chunk.columns().iter().map(|column| kind(column.logical_type())).collect();
+    let kinds: Vec<Kind> = chunk
+        .columns()
+        .iter()
+        .map(|column| kind(column.logical_type()))
+        .collect();
     let mut encoder = DataRowEncoder::new(schema.clone());
     let mut rows = Vec::with_capacity(chunk.len());
     for row in 0..chunk.len() {
@@ -197,6 +201,16 @@ pub fn error_info(error: &pintail::Error) -> ErrorInfo {
 pub fn server_error(code: &str, message: impl Into<String>) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "FATAL".to_string(),
+        code.to_string(),
+        message.into(),
+    )))
+}
+
+/// An error of one query that the server, not PintailDB, raises, such as waiting too long for its turn; the session
+/// goes on.
+pub fn query_error(code: &str, message: impl Into<String>) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
         code.to_string(),
         message.into(),
     )))

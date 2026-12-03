@@ -9,30 +9,52 @@
 pub mod config;
 mod encode;
 mod session;
+mod tls;
 
 pub use config::Config;
 
+use futures::Sink;
+use pgwire::api::ClientInfo;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
 use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler};
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::{ErrorHandler, PgWireServerHandlers};
-use pgwire::error::PgWireResult;
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::cancel::CancelRequest;
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pintail::{Database, InterruptHandle};
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::TlsAcceptor;
 
-/// What every session of a server shares: its configuration, its open databases, and the interrupt handles that
-/// cancel requests reach.
-#[derive(Debug)]
+/// What every session of a server shares: its configuration, its open databases, the interrupt handles that
+/// cancel requests reach, and the limits on sessions and running queries.
 pub struct Server {
     config: Config,
+    /// the TLS of `config.tls`, and its certificates as PEM for SCRAM channel binding
+    tls: Option<(TlsAcceptor, Vec<u8>)>,
     databases: Mutex<HashMap<String, Arc<Database>>>,
     /// the running sessions by their `BackendKeyData` (process id and secret key)
     sessions: Mutex<HashMap<(i32, Vec<u8>), InterruptHandle>>,
+    /// a permit per client session (`limits.max_connections`)
+    connections: Arc<Semaphore>,
+    /// a permit per running query (`limits.max_running_queries`)
+    queries: Arc<Semaphore>,
+}
+
+impl Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("config", &self.config)
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The settings a client may still change once the configuration is locked: those of its own session that
@@ -44,12 +66,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Server {
-    pub fn new(config: Config) -> Arc<Self> {
-        Arc::new(Self {
-            config,
+    /// A server of `config`; fails when its TLS certificate or key can't be read.
+    pub fn new(config: Config) -> Result<Arc<Self>, String> {
+        let tls = config.tls.as_ref().map(tls::acceptor).transpose()?;
+        Ok(Arc::new(Self {
+            tls,
             databases: Mutex::default(),
             sessions: Mutex::default(),
-        })
+            connections: Arc::new(Semaphore::new(config.limits.max_connections)),
+            queries: Arc::new(Semaphore::new(config.limits.max_running_queries)),
+            config,
+        }))
     }
 
     pub fn config(&self) -> &Config {
@@ -61,9 +88,10 @@ impl Server {
         loop {
             let (socket, _) = listener.accept().await?;
             let handlers = Handlers::new(self.clone());
+            let tls = self.tls.as_ref().map(|(acceptor, _)| acceptor.clone());
             tokio::spawn(async move {
                 // a client that goes away is no error of the server
-                let _ = pgwire::tokio::process_socket(socket, None, handlers).await;
+                let _ = pgwire::tokio::process_socket(socket, tls, handlers).await;
             });
         }
     }
@@ -79,21 +107,58 @@ impl Server {
             Some(dir) => Database::open(dir.join(format!("{name}.db")), false)?,
             None => Database::open_in_memory()?,
         };
+        // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
+        // `enable_external_access` doesn't read as false.
+        let mut settings = Vec::new();
+        let limits = &self.config.limits;
+        if limits.statement_timeout_ms > 0 {
+            settings.push(format!(
+                "SET GLOBAL max_execution_time = {}",
+                limits.statement_timeout_ms
+            ));
+        }
+        if let Some(memory) = &limits.memory_limit {
+            // `Config::check` let only letters, digits, dots and spaces into it
+            settings.push(format!("SET GLOBAL memory_limit = '{memory}'"));
+        }
+        if let Some(threads) = limits.threads {
+            settings.push(format!("SET GLOBAL threads = {threads}"));
+        }
         if !self.config.external_access {
-            // no file or URL of the server's, and no SET that would allow one. Set by SQL, which gives the settings
-            // their types: `Database::set_startup_setting` stores text, which `enable_external_access` doesn't read
-            // as false.
-            database
-                .connect()?
-                .query(&format!(
-                    "SET GLOBAL enable_external_access = false; SET GLOBAL allowed_configs = [{}]; \
-                     SET GLOBAL lock_configuration = true",
-                    SESSION_SETTINGS.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", ")
-                ))?;
+            // no file or URL of the server's, and no SET that would allow one or lift a limit
+            settings.push("SET GLOBAL enable_external_access = false".into());
+            settings.push(format!(
+                "SET GLOBAL allowed_configs = [{}]",
+                SESSION_SETTINGS
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            settings.push("SET GLOBAL lock_configuration = true".into());
+        }
+        if !settings.is_empty() {
+            database.connect()?.query(&settings.join("; "))?;
         }
         let database = Arc::new(database);
         databases.insert(name.to_string(), database.clone());
         Ok(database)
+    }
+
+    /// Waits for a query's turn, at most `limits.queue_timeout_ms`; the permit lets it run until it is dropped.
+    async fn query_permit(&self) -> PgWireResult<OwnedSemaphorePermit> {
+        let wait = Duration::from_millis(self.config.limits.queue_timeout_ms);
+        match tokio::time::timeout(wait, self.queries.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(encode::query_error(
+                "53000",
+                format!(
+                    "too many queries are running: waited {} ms for one to end (limits.max_running_queries = {})",
+                    wait.as_millis(),
+                    self.config.limits.max_running_queries
+                ),
+            )),
+        }
     }
 
     fn register_session(&self, key: (i32, Vec<u8>), interrupt: InterruptHandle) {
@@ -180,7 +245,16 @@ impl PgWireServerHandlers for Handlers {
         parameters.scram_iterations = config::SCRAM_ITERATIONS;
         let mut scram = ScramAuth::new(Arc::new(Users(self.server.clone())));
         scram.set_iterations(config::SCRAM_ITERATIONS);
-        Arc::new(SASLAuthStartupHandler::new(Arc::new(parameters)).with_scram(scram))
+        if let Some((_, certificates)) = &self.server.tls {
+            // SCRAM-SHA-256-PLUS: the password exchange is bound to this TLS session. The certificate was read
+            // once already, so this can't fail on it; without binding, plain SCRAM still works.
+            let _ = scram.configure_certificate(certificates);
+        }
+        Arc::new(Startup {
+            server: self.server.clone(),
+            session: self.session.clone(),
+            sasl: SASLAuthStartupHandler::new(Arc::new(parameters)).with_scram(scram),
+        })
     }
 
     fn cancel_handler(&self) -> Arc<impl CancelHandler> {
@@ -189,6 +263,41 @@ impl PgWireServerHandlers for Handlers {
 
     fn error_handler(&self) -> Arc<impl ErrorHandler> {
         Arc::new(pgwire::api::NoopHandler)
+    }
+}
+
+/// Login: refuses a client without TLS unless `plaintext` allows one, and one past `limits.max_connections`, then
+/// SCRAM.
+struct Startup {
+    server: Arc<Server>,
+    session: Arc<session::Session>,
+    sasl: SASLAuthStartupHandler<DefaultServerParameterProvider>,
+}
+
+#[async_trait::async_trait]
+impl StartupHandler for Startup {
+    async fn on_startup<C>(&self, client: &mut C, message: PgWireFrontendMessage) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if let PgWireFrontendMessage::Startup(_) = &message {
+            if !client.is_secure() && !self.server.config.plaintext {
+                return Err(encode::server_error(
+                    "28000",
+                    "this server takes only connections with TLS (sslmode=require)",
+                ));
+            }
+            let permit = self
+                .server
+                .connections
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| encode::server_error("53300", "sorry, too many clients already"))?;
+            self.session.hold_connection(permit);
+        }
+        self.sasl.on_startup(client, message).await
     }
 }
 

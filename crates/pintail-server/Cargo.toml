@@ -19,10 +19,15 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 ring.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
 clap.workspace = true
 
 [dev-dependencies]
 tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pki-types = "1.10"
 
 [lints]
 workspace = true
