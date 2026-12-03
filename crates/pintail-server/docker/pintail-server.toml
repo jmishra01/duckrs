@@ -23,6 +23,13 @@ memory_limit = "1GB"
 [http]
 listen = "0.0.0.0:9187"
 
+# Backups of each changed database every interval_minutes, to /var/backups/pintail/<name>/<name>-<UTC time>.db; mount
+# a volume there (another disk than the data's, ideally). Uncomment to take them.
+# [backup]
+# dir = "/var/backups/pintail"
+# interval_minutes = 60
+# keep = 24
+
 # One entry per user. Make one with:
 #   echo 'the password' | docker run --rm -i pintail-server hash-password alice --database sales
 [[users]]
