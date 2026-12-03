@@ -11,6 +11,7 @@ mod compat;
 pub mod config;
 mod encode;
 pub mod flight;
+mod flight_catalog;
 pub mod http;
 pub mod metrics;
 mod pgtypes;

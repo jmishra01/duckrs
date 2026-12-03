@@ -900,3 +900,124 @@ async fn ingest_creates_appends_and_replaces_tables() {
         .unwrap_err();
     assert!(error.contains("can not be read yet"), "{error}");
 }
+
+/// The one batch a metadata FlightInfo's ticket gives.
+async fn metadata_batch(client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo) -> RecordBatch {
+    let schema = Arc::new(info.clone().try_decode_schema().unwrap());
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    // an answer of no rows comes as no batches
+    pintail::arrow::compute::concat_batches(&schema, &batches).unwrap()
+}
+
+/// The text of the rows of `batch`, a row per line, its columns separated by `|`.
+fn lines(batch: &RecordBatch) -> Vec<String> {
+    use pintail::arrow::util::display::array_value_to_string;
+    (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| array_value_to_string(column, row).unwrap())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// Keys and types: primary keys, the foreign keys of a table, those that reference it and those between two, and
+/// the types JDBC and ODBC drivers map.
+#[tokio::test]
+async fn metadata_gives_keys_and_types() {
+    use arrow_flight::sql::{
+        CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
+        CommandGetXdbcTypeInfo, XdbcDataType,
+    };
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER UNIQUE)",
+        "CREATE TABLE b (k INTEGER, j INTEGER, PRIMARY KEY (k, j))",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, ak INTEGER REFERENCES a(id), ax INTEGER REFERENCES a(x), \
+         bk INTEGER, bj INTEGER, FOREIGN KEY (bk, bj) REFERENCES b(k, j))",
+    ] {
+        client.execute_update(sql.into(), None).await.unwrap();
+    }
+    let primary = |table: &str| CommandGetPrimaryKeys {
+        catalog: None,
+        db_schema: None,
+        table: table.into(),
+    };
+    let info = client.get_primary_keys(primary("b")).await.unwrap();
+    assert_eq!(
+        info.clone().try_decode_schema().unwrap().field(5).name(),
+        "key_sequence"
+    );
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        ["memory|main|b|k|b_k_j_pkey|1", "memory|main|b|j|b_k_j_pkey|2"]
+    );
+    let info = client.get_primary_keys(primary("missing")).await.unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 0);
+
+    let info = client
+        .get_imported_keys(CommandGetImportedKeys {
+            catalog: Some("memory".into()),
+            db_schema: Some("main".into()),
+            table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        [
+            "memory|main|a|id|memory|main|c|ak|1|c_ak_id_fkey|a_id_pkey|3|3",
+            "memory|main|a|x|memory|main|c|ax|1|c_ax_x_fkey|a_x_key|3|3",
+            "memory|main|b|k|memory|main|c|bk|1|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+            "memory|main|b|j|memory|main|c|bj|2|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+        ]
+    );
+    let info = client
+        .get_exported_keys(CommandGetExportedKeys {
+            catalog: None,
+            db_schema: None,
+            table: "a".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 2);
+    let info = client
+        .get_cross_reference(CommandGetCrossReference {
+            pk_catalog: None,
+            pk_db_schema: None,
+            pk_table: "b".into(),
+            fk_catalog: None,
+            fk_db_schema: Some("main".into()),
+            fk_table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(batch.schema().field(12).name(), "delete_rule");
+
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo { data_type: None })
+        .await
+        .unwrap();
+    let types = metadata_batch(&mut client, info).await;
+    let names = column::<StringArray>(&types, 0);
+    assert!(names.iter().any(|name| name == Some("DECIMAL")));
+    assert!(names.iter().any(|name| name == Some("TIMESTAMP WITH TIME ZONE")));
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo {
+            data_type: Some(XdbcDataType::XdbcVarchar as i32),
+        })
+        .await
+        .unwrap();
+    let varchar = metadata_batch(&mut client, info).await;
+    assert_eq!(varchar.num_rows(), 1);
+    assert_eq!(column::<StringArray>(&varchar, 0).value(0), "VARCHAR");
+}
