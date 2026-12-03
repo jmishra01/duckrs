@@ -3,15 +3,17 @@
 #
 #   docker build -t pintail-server .
 #
-# and see crates/pintail-server/docker/README.md for running it.
+# (add --build-arg JOBS=2 to compile on fewer cores) and see crates/pintail-server/docker/README.md for running it.
 
 FROM rust:1.95-slim-trixie AS build
+# the compile jobs: all cores when empty
+ARG JOBS=
 WORKDIR /src
 COPY . .
 # the caches keep the crates downloaded and the build between image builds
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p pintail-server \
+    cargo build --release --locked -p pintail-server ${JOBS:+-j $JOBS} \
  && cp target/release/pintail-server /usr/local/bin/pintail-server
 
 FROM debian:13-slim
