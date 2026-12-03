@@ -38,13 +38,14 @@ use super::physical::{
     LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered, check_buffered_rows,
     parallel_expression,
 };
-use super::temporary::{PartitionedSpill, SpillFile, current, estimated_bytes};
+use super::temporary::{OperatorMemory, PartitionedSpill, SpillFile, estimated_bytes};
 use crate::optimizer::range_joins::{range_order, reorder_conditions};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintail_common::value::{Value, ValueData};
@@ -309,6 +310,8 @@ impl SecondIndex {
 struct JoinSpill {
     build: PartitionedSpill,
     probe: PartitionedSpill,
+    /// what the build side may hold of the limit, among the operators that run at once
+    memory: OperatorMemory,
     /// the build rows of each spilled partition, once the build side is done
     build_files: Mutex<Vec<Option<SpillFile>>>,
 }
@@ -997,8 +1000,9 @@ impl PhysicalJoin {
             && can_serialize(children[0].types())
             && can_serialize(children[1].types()))
         .then(|| JoinSpill {
-            build: PartitionedSpill::new(PARTITIONS),
-            probe: PartitionedSpill::new(PARTITIONS),
+            build: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
+            probe: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
+            memory: OperatorMemory::new(MemoryTag::HashTable),
             build_files: Mutex::default(),
         });
         Self {
@@ -1239,7 +1243,7 @@ impl PhysicalJoin {
         let chunk = kept.as_ref().unwrap_or(chunk);
         let bytes = estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
         Self::append_rows(build, chunk, keys);
-        if current().try_reserve(bytes) {
+        if spill.memory.try_grow(bytes) {
             build.reserved += bytes;
         } else if build.count >= MIN_SPILL_ROWS {
             self.spill_partitions(build, spill)?;
@@ -1275,7 +1279,7 @@ impl PhysicalJoin {
         let Some(spill) = &self.spill else {
             return check_buffered_rows(self.children[1].types(), build.count);
         };
-        if current().try_reserve(bytes) {
+        if spill.memory.try_grow(bytes) {
             build.reserved += bytes;
         } else if build.count >= MIN_SPILL_ROWS {
             self.spill_partitions(build, spill)?;
@@ -1363,7 +1367,7 @@ impl PhysicalJoin {
             }
         }
         let keep = (build.reserved as u128 * live.len() as u128 / old_count.max(1) as u128) as usize;
-        current().release(build.reserved - keep);
+        spill.memory.release(build.reserved - keep);
         build.reserved = keep;
         Ok(())
     }

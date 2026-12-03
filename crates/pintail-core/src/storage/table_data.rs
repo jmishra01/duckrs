@@ -389,7 +389,7 @@ fn scan_strings(
         COMPRESSION_FSST => scan_fsst(data, count, out),
         COMPRESSION_DICT_FSST => scan_dict_fsst(data, count, out, nulls),
         COMPRESSION_ZSTD => {
-            let memory = (buffer.used_memory(), buffer.memory_limit());
+            let memory = (buffer.pool().used_memory(), buffer.pool().max_memory());
             scan_zstd(data, count, pointer.offset != 0, &pin, memory, out)
         }
         other => Err(not_ported(other)),

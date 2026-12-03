@@ -5,17 +5,22 @@
 //! Memory and temporary files of a query. C++ tracks every block through the buffer manager and
 //! evicts what is not pinned, so any operator spills. Here the data of operators is not in blocks:
 //! an operator that can spill asks [`QueryMemory`] for the bytes it is about to hold, and when it
-//! gets a no, it writes some of what it holds to a [`SpillFile`] and goes on. The bytes are an
-//! estimate ([`estimated_bytes`]), and tables, the query result and operators that do not spill are
-//! not counted, so `memory_limit` bounds what spilling operators hold, not the process.
+//! gets a no, it writes some of what it holds to a [`SpillFile`] and goes on. What it asks for comes
+//! from the instance's [`BufferPool`], which the cached blocks of the files take from too, and which
+//! all queries of all connections share, so `memory_limit` bounds them together. The bytes are an
+//! estimate ([`estimated_bytes`]), and the query result and operators that do not spill are not
+//! counted yet.
 //!
 //! The files go to `temp_directory`, which is made when the first one is and removed when the
 //! query is done, if it was made for it. A file is removed once nothing reads it.
 
+use crate::storage::buffer_pool::BufferPool;
 use crate::storage::log_writer::serialize_chunk;
+use crate::storage::temporary_memory_manager::TemporaryMemoryState;
 use crate::storage::wal::deserialize_chunk;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
+use pintail_common::memory_tag::{MEMORY_TAG_COUNT, MemoryTag};
 use pintail_common::types::{LogicalType, PhysicalType, StringT};
 use pintail_common::vector::DataChunk;
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -26,18 +31,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::storage::temporary_memory_manager::MAXIMUM_MEMORY_LIMIT_RATIO;
+
+/// The number of the next spill file of this process. Queries that run at once share the directory, so the
+/// number goes on across them, or one would write over another's file.
+static NEXT_SPILL_FILE: AtomicUsize = AtomicUsize::new(0);
+
 /// What a query's spilling operators may hold, and where they spill to (`TemporaryMemoryManager`).
 #[derive(Debug)]
 pub struct QueryMemory {
-    limit: usize,
-    used: AtomicUsize,
+    /// the instance's, which every query takes from
+    pool: Arc<BufferPool>,
+    /// what this query holds of the pool, by tag, given back when it is done
+    held: [AtomicUsize; MEMORY_TAG_COUNT],
     /// `temp_directory`; `None` when it is empty, and nothing can be spilled
     directory: Option<PathBuf>,
     /// whether this query made the directory
     made_directory: Mutex<bool>,
     max_temp_size: Option<u64>,
     temp_size: AtomicU64,
-    next_file: AtomicUsize,
     /// how many threads the query may run a pipeline on, for what it runs on the side (a subquery)
     threads: AtomicUsize,
     /// `MetaTransaction::start_timestamp` of the query's transaction, `i64::MIN` until it is known
@@ -47,15 +59,15 @@ pub struct QueryMemory {
 }
 
 impl QueryMemory {
-    pub fn new(limit: usize, directory: Option<PathBuf>, max_temp_size: Option<u64>) -> Arc<Self> {
+    pub fn new(pool: Arc<BufferPool>, directory: Option<PathBuf>, max_temp_size: Option<u64>) -> Arc<Self> {
+        pool.set_temporary_directory(directory.clone());
         Arc::new(Self {
-            limit,
-            used: AtomicUsize::new(0),
+            pool,
+            held: std::array::from_fn(|_| AtomicUsize::new(0)),
             directory,
             made_directory: Mutex::new(false),
             max_temp_size,
             temp_size: AtomicU64::new(0),
-            next_file: AtomicUsize::new(0),
             threads: AtomicUsize::new(1),
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
@@ -87,33 +99,49 @@ impl QueryMemory {
         self.threads.load(Ordering::Relaxed)
     }
 
-    /// The limit of the settings' defaults: 80% of the machine's memory, and `.tmp`.
+    /// The limit of the settings' defaults, 80% of the machine's memory, in a pool of its own, and `.tmp`:
+    /// for what runs outside of a query.
     pub fn with_defaults() -> Arc<Self> {
-        Self::new(default_memory_limit(), Some(PathBuf::from(".tmp")), None)
+        Self::new(
+            BufferPool::new(default_memory_limit()),
+            Some(PathBuf::from(".tmp")),
+            None,
+        )
     }
 
+    /// `memory_limit`
     pub fn limit(&self) -> usize {
-        self.limit
+        self.pool.max_memory()
     }
 
-    /// Takes `bytes` of the limit, if they are left.
-    pub fn try_reserve(&self, bytes: usize) -> bool {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&total| total <= self.limit)
-            })
-            .is_ok()
+    /// The instance's pool.
+    pub fn pool(&self) -> &Arc<BufferPool> {
+        &self.pool
+    }
+
+    /// Takes `bytes` of `tag` from the pool, if operators together stay within their part of the limit
+    /// (`MAXIMUM_MEMORY_LIMIT_RATIO`) once the cached blocks that nobody holds are evicted.
+    pub fn try_reserve(&self, tag: MemoryTag, bytes: usize) -> bool {
+        let limit = (self.pool.max_memory() as f64 * MAXIMUM_MEMORY_LIMIT_RATIO) as usize;
+        if !self.pool.try_reserve_within(tag, bytes, limit) {
+            return false;
+        }
+        self.held[tag.index()].fetch_add(bytes, Ordering::Relaxed);
+        true
     }
 
     /// Gives back what [`Self::try_reserve`] took.
-    pub fn release(&self, bytes: usize) {
-        let _ = self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            Some(used.saturating_sub(bytes))
+    pub fn release(&self, tag: MemoryTag, bytes: usize) {
+        let mut released = 0;
+        let _ = self.held[tag.index()].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            released = bytes.min(held);
+            Some(held - released)
         });
+        self.pool.release(tag, released);
     }
 
-    /// A new file to spill to.
-    pub fn spill_file(self: &Arc<Self>) -> Result<SpillFile> {
+    /// A new file to spill data of `tag` to.
+    pub fn spill_file(self: &Arc<Self>, tag: MemoryTag) -> Result<SpillFile> {
         // without a temporary directory nothing is offloaded, and the memory asked for is refused
         // (`BlockHandle::CanUnload`, then `EvictBlocksOrThrow` with `InMemoryWarning`)
         let Some(directory) = &self.directory else {
@@ -123,8 +151,8 @@ impl QueryMemory {
                     "could not spill data to disk ({}/{} used)\nDatabase is launched in in-memory mode and no \
                      temporary directory is specified.\nUnused blocks cannot be offloaded to disk.\n\nLaunch the \
                      database with a persistent storage back-end\nOr set SET temp_directory='/path/to/tmp.tmp'",
-                    format_bytes(self.used.load(Ordering::Relaxed) as u64),
-                    format_bytes(self.limit as u64)
+                    format_bytes(self.pool.used_memory() as u64),
+                    format_bytes(self.limit() as u64)
                 ),
             ));
         };
@@ -147,15 +175,21 @@ impl QueryMemory {
             "{}{}_{}.tmp",
             pintail_common::SPILL_FILE_PREFIX,
             std::process::id(),
-            self.next_file.fetch_add(1, Ordering::Relaxed)
+            NEXT_SPILL_FILE.fetch_add(1, Ordering::Relaxed)
         );
         let path = directory.join(name);
-        let file = File::create(&path).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("Failed to create the temporary file \"{}\": {e}", path.display()),
-            )
-        })?;
+        // another query that made the directory may have removed it, empty, since: once more, with it made again
+        let file = File::create(&path)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => std::fs::create_dir_all(directory).and_then(|()| File::create(&path)),
+                _ => Err(e),
+            })
+            .map_err(|e| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!("Failed to create the temporary file \"{}\": {e}", path.display()),
+                )
+            })?;
         let encryption = if self.encrypt_files.load(Ordering::Relaxed) {
             Some(crate::storage::encryption::temp_key()?)
         } else {
@@ -163,6 +197,7 @@ impl QueryMemory {
         };
         Ok(SpillFile {
             memory: Arc::clone(self),
+            tag,
             path,
             writer: Some(BufWriter::new(file)),
             chunks: 0,
@@ -190,8 +225,90 @@ impl QueryMemory {
     }
 }
 
+/// The memory of one operator that can spill (a hash join's build, an aggregate's groups, a sort's rows), shared
+/// by the threads that sink into it. Its [`TemporaryMemoryState`] gets the operator its part of the limit among all
+/// operators that run at once, of all queries; the operator keeps rows in memory while it stays within that part
+/// and the pool has room for them, and spills otherwise.
+#[derive(Debug)]
+pub struct OperatorMemory {
+    tag: MemoryTag,
+    inner: Mutex<OperatorMemoryInner>,
+}
+
+#[derive(Debug, Default)]
+struct OperatorMemoryInner {
+    /// registered when the operator first holds something
+    state: Option<TemporaryMemoryState>,
+    /// what it holds in memory now
+    held: usize,
+    /// what it was given in all, also what went to files since: what it would hold if nothing spilled
+    seen: usize,
+}
+
+impl OperatorMemory {
+    pub fn new(tag: MemoryTag) -> Self {
+        Self {
+            tag,
+            inner: Mutex::default(),
+        }
+    }
+
+    /// The operator is about to hold `bytes` more: true if it may, and they are taken from the pool; false if it
+    /// should spill instead (over its reservation, or no room in the pool).
+    pub fn try_grow(&self, bytes: usize) -> bool {
+        let memory = current();
+        let pool = memory.pool();
+        let context = pool.temporary_memory_context(memory.threads());
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let state = inner
+            .state
+            .get_or_insert_with(|| pool.temporary_memory().register(&context));
+        inner.seen = inner.seen.saturating_add(bytes);
+        let wanted = inner.held.saturating_add(bytes);
+        // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
+        if wanted > state.reservation() {
+            state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
+            if wanted > state.reservation() {
+                return false;
+            }
+        }
+        if !memory.try_reserve(self.tag, bytes) {
+            return false;
+        }
+        inner.held = wanted;
+        true
+    }
+
+    /// The operator let go of `bytes` (they went to a file, or it is done with them).
+    pub fn release(&self, bytes: usize) {
+        let mut inner = self.inner.lock();
+        let released = bytes.min(inner.held);
+        inner.held -= released;
+        current().release(self.tag, released);
+    }
+
+    /// The operator is done: what it holds goes back, and its part of the limit goes to the others.
+    pub fn finish(&self) {
+        let mut inner = self.inner.lock();
+        let held = std::mem::take(&mut inner.held);
+        current().release(self.tag, held);
+        inner.state = None;
+        inner.seen = 0;
+    }
+
+    /// What it holds in memory now.
+    pub fn held(&self) -> usize {
+        self.inner.lock().held
+    }
+}
+
 impl Drop for QueryMemory {
     fn drop(&mut self) {
+        // what operators did not give back, on an error say, goes back with the query
+        for tag in MemoryTag::ALL {
+            self.pool.release(tag, *self.held[tag.index()].get_mut());
+        }
         // only when it is empty: another query may be using it
         if *self.made_directory.get_mut()
             && let Some(directory) = &self.directory
@@ -236,6 +353,8 @@ pub fn with_memory<T>(memory: Arc<QueryMemory>, f: impl FnOnce() -> T) -> T {
 #[derive(Debug)]
 pub struct SpillFile {
     memory: Arc<QueryMemory>,
+    /// what the data is, for `duckdb_memory()`'s temporary_storage_bytes
+    tag: MemoryTag,
     path: PathBuf,
     writer: Option<BufWriter<File>>,
     chunks: usize,
@@ -271,6 +390,7 @@ impl SpillFile {
         result.map_err(|e| self.io_error(e))?;
         self.chunks += 1;
         self.bytes += bytes.len() as u64 + 8;
+        self.memory.pool.add_evicted(self.tag, bytes.len() as u64 + 8);
         Ok(())
     }
 
@@ -301,6 +421,7 @@ impl Drop for SpillFile {
     fn drop(&mut self) {
         self.writer = None;
         let _ = std::fs::remove_file(&self.path);
+        self.memory.pool.remove_evicted(self.tag, self.bytes);
         self.memory.temp_size.fetch_sub(
             self.bytes.min(self.memory.temp_size.load(Ordering::Relaxed)),
             Ordering::Relaxed,
@@ -360,6 +481,7 @@ impl SpillReader {
 #[derive(Debug)]
 pub struct PartitionedSpill {
     partitions: Vec<Mutex<PartitionWriter>>,
+    tag: MemoryTag,
 }
 
 #[derive(Debug, Default)]
@@ -369,12 +491,12 @@ struct PartitionWriter {
 }
 
 impl PartitionWriter {
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self, tag: MemoryTag) -> Result<()> {
         let Some(rows) = self.rows.take() else {
             return Ok(());
         };
         if self.file.is_none() {
-            self.file = Some(current().spill_file()?);
+            self.file = Some(current().spill_file(tag)?);
         }
         let file = self.file.as_mut().expect("just made");
         for chunk in rows.chunks() {
@@ -385,9 +507,11 @@ impl PartitionWriter {
 }
 
 impl PartitionedSpill {
-    pub fn new(partitions: usize) -> Self {
+    /// Files for `partitions` partitions of data of `tag`.
+    pub fn new(partitions: usize, tag: MemoryTag) -> Self {
         Self {
             partitions: (0..partitions).map(|_| Mutex::default()).collect(),
+            tag,
         }
     }
 
@@ -402,7 +526,7 @@ impl PartitionedSpill {
             .get_or_insert_with(|| ColumnDataCollection::new(chunk.types().to_vec()));
         rows.append(chunk);
         if rows.len() >= STANDARD_VECTOR_SIZE {
-            writer.flush()?;
+            writer.flush(self.tag)?;
         }
         Ok(())
     }
@@ -413,7 +537,7 @@ impl PartitionedSpill {
             .iter()
             .map(|writer| {
                 let mut writer = writer.lock();
-                writer.flush()?;
+                writer.flush(self.tag)?;
                 Ok(writer.file.take())
             })
             .collect()
@@ -584,9 +708,9 @@ mod tests {
     #[test]
     fn encrypted_spill_files_hold_no_plaintext_and_give_back_their_chunks() {
         let directory = std::env::temp_dir().join(format!("pintail_spill_encrypted_{}", std::process::id()));
-        let memory = QueryMemory::new(1000, Some(directory.clone()), None);
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
         memory.set_encrypt_files(true);
-        let mut file = memory.spill_file().unwrap();
+        let mut file = memory.spill_file(MemoryTag::OrderBy).unwrap();
         let types = [LogicalType::VARCHAR];
         let mut chunk = DataChunk::new(&types);
         for i in 0..50 {
@@ -613,12 +737,12 @@ mod tests {
     #[test]
     fn spill_files_give_back_their_chunks_and_go_away() {
         let directory = std::env::temp_dir().join(format!("pintail_spill_test_{}", std::process::id()));
-        let memory = QueryMemory::new(1000, Some(directory.clone()), None);
-        assert!(memory.try_reserve(600));
-        assert!(!memory.try_reserve(600));
-        memory.release(600);
-        assert!(memory.try_reserve(600));
-        let mut file = memory.spill_file().unwrap();
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
+        assert!(memory.try_reserve(MemoryTag::OrderBy, 600));
+        assert!(!memory.try_reserve(MemoryTag::OrderBy, 600));
+        memory.release(MemoryTag::OrderBy, 600);
+        assert!(memory.try_reserve(MemoryTag::OrderBy, 600));
+        let mut file = memory.spill_file(MemoryTag::OrderBy).unwrap();
         let types = [LogicalType::INTEGER, LogicalType::VARCHAR];
         let mut chunk = DataChunk::new(&types);
         for i in 0..100 {
@@ -644,8 +768,8 @@ mod tests {
     #[test]
     fn the_temporary_directory_has_a_limit() {
         let directory = std::env::temp_dir().join(format!("pintail_spill_limit_{}", std::process::id()));
-        let memory = QueryMemory::new(1000, Some(directory), Some(100));
-        let mut file = memory.spill_file().unwrap();
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory), Some(100));
+        let mut file = memory.spill_file(MemoryTag::OrderBy).unwrap();
         let mut chunk = DataChunk::new(&[LogicalType::BIGINT]);
         for i in 0..100 {
             chunk.append_row(&[Value::bigint(i)]).unwrap();

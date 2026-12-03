@@ -31,6 +31,7 @@ use crate::planner::logical::{
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{
     NullOrder, OrderModifiers, OrderType, RowKey, RowKeyMap, RowKeySet, create_row_key_buffer, create_row_keys,
     create_sort_keys, sort_collection,
@@ -3814,6 +3815,8 @@ struct AggregateSpill {
     spilled: AtomicBool,
     /// what states took of the memory limit
     reserved: AtomicUsize,
+    /// what the groups may hold of the limit, among the operators that run at once
+    memory: temporary::OperatorMemory,
     /// the partitions to aggregate, with the groups in memory that belong to them
     pending: Mutex<Vec<PendingPartition>>,
 }
@@ -3829,7 +3832,7 @@ impl SpillTarget {
     fn new(level: u32) -> Self {
         Self {
             level,
-            files: PartitionedSpill::new(AGGREGATE_PARTITIONS),
+            files: PartitionedSpill::new(AGGREGATE_PARTITIONS, MemoryTag::HashTable),
         }
     }
 
@@ -4063,6 +4066,7 @@ impl PhysicalAggregate {
                 threads: AtomicBool::new(false),
                 spilled: AtomicBool::new(false),
                 reserved: AtomicUsize::new(0),
+                memory: temporary::OperatorMemory::new(MemoryTag::HashTable),
                 pending: Mutex::default(),
             });
         }
@@ -4190,7 +4194,11 @@ impl PhysicalAggregate {
         if !state.full {
             state.bytes += self.bytes_of(&inputs.1, known.len());
             let more = state.bytes.saturating_sub(state.reserved);
-            if temporary::current().try_reserve(more) {
+            let granted = match &self.spill {
+                Some(spill) => spill.memory.try_grow(more),
+                None => temporary::current().try_reserve(MemoryTag::HashTable, more),
+            };
+            if granted {
                 state.reserved += more;
                 if let Some(spill) = &self.spill {
                     spill.reserved.fetch_add(more, Ordering::Relaxed);
@@ -4371,7 +4379,10 @@ impl PhysicalAggregate {
         if let Some(target) = &target {
             pending.extend(self.pending_partitions(&mut state, target, false)?);
         }
-        temporary::current().release(state.reserved);
+        match &self.spill {
+            Some(spill) => spill.memory.release(state.reserved),
+            None => temporary::current().release(MemoryTag::HashTable, state.reserved),
+        }
         self.finish_ordered(&mut state)?;
         let mut output = Vec::new();
         self.set_output(set, &state, &mut output)?;
@@ -4918,7 +4929,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 if let Some(spill) = &self.spill {
                     spill.spilled.store(false, Ordering::Relaxed);
                     spill.pending.lock().clear();
-                    temporary::current().release(spill.reserved.swap(0, Ordering::Relaxed));
+                    spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
                 }
                 *self.output.lock() = output;
                 return Ok(());
@@ -4933,7 +4944,7 @@ impl PhysicalOperator for PhysicalAggregate {
             let pending = self.pending_partitions(&mut states[0], &spill.target, threads)?;
             spill.spilled.store(!pending.is_empty(), Ordering::Relaxed);
             *spill.pending.lock() = pending;
-            temporary::current().release(spill.reserved.swap(0, Ordering::Relaxed));
+            spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
         }
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             self.finish_ordered(state)?;
