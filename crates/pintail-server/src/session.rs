@@ -1,6 +1,7 @@
 //! One client session: its [`pintail::Connection`], the simple and extended query protocols on it, and its key for
 //! cancel requests.
 
+use crate::compat::{self, Translated};
 use crate::encode;
 use crate::metrics::QueryOutcome;
 use crate::{Server, lock};
@@ -41,6 +42,15 @@ struct Open {
     /// the rows of the query whose result is still streaming, held by its portal: a portal that `Execute` with
     /// `max_rows` left suspended keeps its query running, and the connection with it
     stream: Mutex<Weak<StreamSlot>>,
+    /// the Postgres settings the client has set
+    settings: Mutex<compat::Settings>,
+}
+
+impl Open {
+    /// `statement` as PintailDB runs it, or the tag of a `SET` the server answers itself.
+    fn translate<'a>(&self, statement: &'a str) -> Translated<'a> {
+        compat::translate(statement, &mut lock(&self.settings))
+    }
 }
 
 /// Where the rows of a streaming result come from; closed by a later statement of the session.
@@ -102,16 +112,25 @@ impl Session {
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes().to_vec());
         let server = self.server.clone();
-        let connection = tokio::task::spawn_blocking(move || server.database(&database)?.connect())
-            .await
-            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
-            .map_err(|error| encode::error(&error))?;
+        // the setup is work for the database like a query: past max_running_queries it waits its turn
+        let permit = self.server.query_permit().await?;
+        let connection = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut connection = server.database(&database)?.connect()?;
+            // the catalog functions and tables Postgres clients query
+            connection.query(&compat::setup(&database))?;
+            Ok::<_, pintail::Error>(connection)
+        })
+        .await
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+        .map_err(|error| encode::error(&error))?;
         self.server.register_session(key.clone(), connection.interrupt_handle());
         let made = Arc::new(Open {
             server: self.server.clone(),
             connection: Arc::new(Mutex::new(connection)),
             key,
             stream: Mutex::default(),
+            settings: Mutex::default(),
         });
         *open = Some(made.clone());
         Ok(made)
@@ -404,18 +423,27 @@ impl SimpleQueryHandler for Session {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let open = self.open(client).await?;
-        let sql = query.to_string();
+        // each statement as PintailDB runs it: `None` for a `SET` of a Postgres setting, answered with its tag
+        let statements: Vec<(String, Option<&'static str>)> = compat::split(query)
+            .into_iter()
+            .map(|statement| match open.translate(statement) {
+                Translated::Sql(sql) => (sql.into_owned(), None),
+                Translated::Done(tag) => (String::new(), Some(tag)),
+            })
+            .collect();
         let receiver = run_blocking(&open, move |connection, sender| {
-            let statements = match connection.extract_statements(&sql) {
-                Ok(statements) => statements,
-                Err(error) => {
-                    let kind = error.kind;
-                    let _ = sender.blocking_send(Message::Outcome(Outcome::Failed(error)));
-                    return Some(kind);
-                }
-            };
             let last = statements.len().saturating_sub(1);
-            for (index, text) in statements.iter().enumerate() {
+            for (index, (text, answered)) in statements.iter().enumerate() {
+                if let Some(tag) = answered {
+                    let done = Outcome::Done {
+                        command: (*tag).to_string(),
+                        transaction: None,
+                    };
+                    if sender.blocking_send(Message::Outcome(done)).is_err() {
+                        return None;
+                    }
+                    continue;
+                }
                 let properties = connection.statement_properties(text);
                 let returns_rows = properties.is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
                 // the last query streams its rows; the statements before it run to their end first
@@ -451,6 +479,8 @@ pub struct Statement {
     parameter_types: Vec<Type>,
     columns: Option<(Vec<String>, Vec<LogicalType>)>,
     properties: Option<pintail::StatementProperties>,
+    /// a `SET` of a Postgres setting, which the server answered with this tag when it was parsed
+    answered: Option<&'static str>,
 }
 
 /// Prepares the statements of `Parse` messages on the session's connection.
@@ -473,9 +503,21 @@ impl QueryParser for Parser {
             .upgrade()
             .ok_or_else(|| encode::query_error("08006", "the session has ended"))?;
         let open = session.open(client).await?;
+        let sql = match open.translate(sql) {
+            Translated::Sql(sql) => sql.into_owned(),
+            Translated::Done(tag) => {
+                return Ok(Some(Statement {
+                    sql: sql.to_string(),
+                    prepared: None,
+                    parameter_types: Vec::new(),
+                    columns: None,
+                    properties: None,
+                    answered: Some(tag),
+                }));
+            }
+        };
         open.close_stream().await;
         let connection = open.connection.clone();
-        let sql = sql.to_string();
         let statement = tokio::task::spawn_blocking(move || {
             let mut connection = lock(&connection);
             let properties = connection.statement_properties(&sql);
@@ -496,6 +538,7 @@ impl QueryParser for Parser {
                         parameter_types,
                         columns,
                         properties,
+                        answered: None,
                     })
                 }
                 // what can't be prepared runs as a simple query, unless it has parameters to bind
@@ -506,6 +549,7 @@ impl QueryParser for Parser {
                     parameter_types: Vec::new(),
                     columns: None,
                     properties,
+                    answered: None,
                 }),
             }
         })
@@ -520,9 +564,10 @@ impl QueryParser for Parser {
     }
 
     fn get_result_schema(&self, statement: &Statement, format: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> {
-        let returns_rows = statement
-            .properties
-            .is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
+        let returns_rows = statement.answered.is_none()
+            && statement
+                .properties
+                .is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
         Ok(match (&statement.columns, returns_rows) {
             (Some((names, types)), true) => encode::fields(names, types, format.unwrap_or(&Format::UnifiedText)),
             _ => Vec::new(),
@@ -551,6 +596,9 @@ impl ExtendedQueryHandler for Session {
     {
         let open = self.open(client).await?;
         let statement = portal.statement.statement.clone();
+        if let Some(tag) = statement.answered {
+            return Ok(Response::Execution(Tag::new(tag)));
+        }
         let values: Vec<Value> = encode::parameters(portal, &statement.parameter_types)?;
         let format = portal.result_column_format.clone();
         let receiver = run_blocking(&open, move |connection, sender| {

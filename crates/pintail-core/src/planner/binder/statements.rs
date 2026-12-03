@@ -3299,14 +3299,24 @@ impl Binder<'_> {
                         _ => None,
                     };
                     if let Some(schema) = schema
-                        && let Some(sql) = crate::catalog::defaults::default_view(schema, &name.name)
+                        && let Some((schema, sql)) = crate::catalog::defaults::default_view_entry(schema, &name.name)
                     {
                         let select = super::table_functions::parse_select(sql, "Expected a single SELECT statement")?;
                         let mut table_ref = table_ref.clone();
-                        if table_ref.alias.is_empty() {
+                        let kept_name = table_ref.alias.is_empty();
+                        if kept_name {
                             table_ref.alias = name.name.clone();
                         }
-                        return self.bind_rewritten(&select, &table_ref, &name.name);
+                        let plan = self.bind_rewritten(&select, &table_ref, &name.name)?;
+                        // `BindingAlias(view)`: a view that kept its name is `system.schema.name`, so
+                        // `pg_catalog.pg_namespace.nspname` and `system.pg_catalog.pg_namespace.nspname`
+                        // reach its columns
+                        if kept_name {
+                            let binding = self.bind_context.bindings.last_mut().expect("just added");
+                            binding.schema = Some(schema.to_string());
+                            binding.catalog = Some(crate::catalog::SYSTEM_CATALOG.to_string());
+                        }
+                        return Ok(plan);
                     }
                 }
                 let table = match entry? {
@@ -4999,5 +5009,46 @@ fn select_list_locations(select: &SelectStatement) -> Vec<pintail_parser::ast::Q
             node.select_list.iter().map(|expr| expr.location).collect()
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+
+    fn bind(catalog: &Catalog, sql: &str) -> Result<BoundStatement> {
+        let select = super::super::table_functions::parse_select(sql, "Expected a single SELECT statement")?;
+        Binder::new(catalog).bind_select_statement(&select)
+    }
+
+    /// `BindingAlias(view)`: a view of the system catalog that kept its name is `system.schema.name`,
+    /// as C++ binds it, so its columns can be qualified with the schema and the catalog.
+    #[test]
+    fn system_views_take_their_schema_and_catalog() {
+        let catalog = Catalog::new(DEFAULT_CATALOG);
+        for sql in [
+            "SELECT pg_catalog.pg_namespace.nspname FROM pg_catalog.pg_namespace",
+            "SELECT pg_catalog.pg_namespace.nspname FROM pg_namespace",
+            "SELECT system.pg_catalog.pg_namespace.nspname FROM pg_namespace",
+            "SELECT system.pg_namespace.nspname FROM pg_namespace",
+            "SELECT pg_namespace.nspname FROM system.pg_catalog.pg_namespace",
+            "SELECT information_schema.schemata.schema_name FROM information_schema.schemata",
+            "SELECT system.information_schema.schemata.schema_name FROM information_schema.schemata",
+            "SELECT main.duckdb_tables.table_name FROM duckdb_tables",
+        ] {
+            if let Err(error) = bind(&catalog, sql) {
+                panic!("{sql}: {error}");
+            }
+        }
+        for sql in [
+            // the view is not in `main`, nor in the database's catalog
+            "SELECT main.pg_namespace.nspname FROM pg_namespace",
+            "SELECT memory.pg_catalog.pg_namespace.nspname FROM pg_namespace",
+            // an alias hides the schema
+            "SELECT pg_catalog.p.nspname FROM pg_namespace p",
+        ] {
+            assert!(bind(&catalog, sql).is_err(), "{sql}");
+        }
     }
 }

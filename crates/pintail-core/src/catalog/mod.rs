@@ -31,6 +31,9 @@ pub use trigger::{TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTimi
 
 /// The name of the in-memory database's catalog.
 pub const DEFAULT_CATALOG: &str = "memory";
+/// The catalog of the built-in entries (`SYSTEM_CATALOG`): the views of `pg_catalog`,
+/// `information_schema` and the `duckdb_*` views of `main`.
+pub const SYSTEM_CATALOG: &str = "system";
 /// The schema used when a name is not qualified (`DEFAULT_SCHEMA`).
 pub const DEFAULT_SCHEMA: &str = "main";
 

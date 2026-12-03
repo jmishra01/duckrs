@@ -24,11 +24,17 @@ fn schemas(schema: Option<&str>) -> Vec<String> {
 
 /// `DefaultViewGenerator`: the query of the system view `schema.name`, if there is one.
 pub fn default_view(schema: Option<&str>, name: &str) -> Option<&'static str> {
+    default_view_entry(schema, name).map(|(_, sql)| sql)
+}
+
+/// [`default_view`] with the schema the view is in: `schema`, or the first schema of the
+/// search path that has it.
+pub fn default_view_entry(schema: Option<&str>, name: &str) -> Option<(&'static str, &'static str)> {
     let name = name.to_lowercase();
     schemas(schema)
         .iter()
         .find_map(|s| VIEWS.iter().find(|(vs, vn, _)| vs == s && *vn == name))
-        .map(|(_, _, sql)| *sql)
+        .map(|(schema, _, sql)| (*schema, *sql))
 }
 
 /// Whether `schema` is a schema of the system catalog that holds default entries.
