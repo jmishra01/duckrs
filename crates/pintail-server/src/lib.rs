@@ -6,6 +6,7 @@
 //! ([`pintail::Connection::query_stream`]), so a large result is never all in memory, and a Postgres cancel request
 //! interrupts the query through the connection's [`pintail::InterruptHandle`]. See `docs/PINTAIL_SERVER_DESIGN.md`.
 
+pub mod backup;
 mod compat;
 pub mod config;
 mod encode;
@@ -61,6 +62,8 @@ pub struct Server {
     stopping: tokio::sync::watch::Sender<bool>,
     /// the tasks of the client connections, which shutdown ends
     clients: Mutex<JoinSet<()>>,
+    /// the connection writing a backup, which shutdown interrupts
+    backup_interrupt: Mutex<Option<InterruptHandle>>,
 }
 
 /// What [`Server::shutdown`] did.
@@ -117,6 +120,7 @@ impl Server {
             serving: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
             clients: Mutex::default(),
+            backup_interrupt: Mutex::default(),
             config,
         }))
     }
@@ -323,6 +327,9 @@ impl Server {
             ..Shutdown::default()
         };
         for interrupt in lock(&self.sessions).values() {
+            interrupt.interrupt();
+        }
+        if let Some(interrupt) = lock(&self.backup_interrupt).as_ref() {
             interrupt.interrupt();
         }
         // ending a connection's task drops its session; a query on a blocking thread stops at its next interrupt check

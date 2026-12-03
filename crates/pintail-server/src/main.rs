@@ -99,6 +99,15 @@ fn serve(path: &Path) -> Result<(), String> {
                 None => std::future::pending().await,
             }
         };
+        if let Some(backup) = &config.backup {
+            tracing::info!(
+                "backups every {} minutes to {}, the newest {} of each database kept",
+                backup.interval_minutes,
+                backup.dir.display(),
+                backup.keep
+            );
+            tokio::spawn(server.clone().run_backups());
+        }
         let serving = server.clone().serve(listener);
         let stopped = async {
             stop_signal().await?;
