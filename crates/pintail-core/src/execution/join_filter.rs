@@ -521,6 +521,40 @@ impl Keys {
     }
 }
 
+impl Keys {
+    /// The rows of `values` that [`Self::may_contain`], into `kept`, with no branch a row: each row is written and
+    /// counted only if it passes.
+    #[inline]
+    fn select_flat<T: Copy>(&self, values: &[T], to_i64: impl Fn(T) -> i64, kept: &mut Vec<u32>) {
+        kept.clear();
+        kept.resize(values.len(), 0);
+        let mut passed = 0;
+        let min = self.min;
+        // how far past `min` a key can be; a value below `min` wraps to past it
+        let span = self.max.wrapping_sub(min) as u64;
+        if let Some(bits) = &self.exact {
+            // a bit per value from `min` to `max`: `span / 64` is its last word
+            for (row, &value) in values.iter().enumerate() {
+                let at = to_i64(value).wrapping_sub(min) as u64;
+                let word = bits[(at.min(span) / 64) as usize];
+                let pass = (at <= span) & ((word >> (at % 64)) & 1 != 0);
+                kept[passed] = row as u32;
+                passed += usize::from(pass);
+            }
+        } else {
+            for (row, &value) in values.iter().enumerate() {
+                let value = to_i64(value);
+                let h = hash(value);
+                let bits = block_bits(h);
+                let pass = ((value.wrapping_sub(min) as u64) <= span) & (self.blocks[self.block(h)] & bits == bits);
+                kept[passed] = row as u32;
+                passed += usize::from(pass);
+            }
+        }
+        kept.truncate(passed);
+    }
+}
+
 /// Calls `f` with each row's value, or `None` for a NULL, of an integer vector of a supported type.
 fn for_each_value(vector: &Vector, count: usize, mut f: impl FnMut(usize, Option<i64>)) {
     let unified = vector.to_unified(count);
@@ -949,17 +983,9 @@ impl JoinFilter {
             let unified = values.to_unified(count);
             if matches!(unified.sel, SelectionVector::Identity) && unified.validity.all_valid() {
                 if values.logical_type().id() == LogicalTypeId::BigInt {
-                    for (row, &value) in unified.data::<i64>()[..count].iter().enumerate() {
-                        if keys.may_contain(value) {
-                            kept.push(row as u32);
-                        }
-                    }
+                    keys.select_flat(&unified.data::<i64>()[..count], |value| value, &mut kept);
                 } else {
-                    for (row, &value) in unified.data::<i32>()[..count].iter().enumerate() {
-                        if keys.may_contain(i64::from(value)) {
-                            kept.push(row as u32);
-                        }
-                    }
+                    keys.select_flat(&unified.data::<i32>()[..count], i64::from, &mut kept);
                 }
                 selectivity(self.id, |stats| stats.update(kept.len(), count));
                 return Some(kept);
