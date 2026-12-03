@@ -45,7 +45,12 @@ fn common_subexpressions_are_computed_once() {
     let projection = explained[aggregate..]
         .find("Projection")
         .expect("a projection below the aggregate");
-    assert!(explained[aggregate..][..projection].contains("sum(#"), "{explained}");
+    // the sums read the product from that projection; statistics prove these decimal sums fit in an int64,
+    // so they are `sum_no_overflow` (`DecimalSumNoOverflow`)
+    assert!(
+        explained[aggregate..][..projection].contains("sum_no_overflow(#"),
+        "{explained}"
+    );
     for query in QUERIES {
         c.query("RESET disabled_optimizers").unwrap();
         let extracted = rows(&mut c, query);
