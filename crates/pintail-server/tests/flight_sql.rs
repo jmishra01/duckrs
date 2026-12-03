@@ -668,3 +668,235 @@ async fn cancel_flight_info_interrupts_the_running_query() {
     let (_, batches) = query(&mut client, "SELECT 7 AS x").await.unwrap();
     assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
 }
+
+/// A bulk ingest of `batches` into `table`, created or appended to as `if_missing` and `if_exists` say.
+async fn ingest(
+    client: &mut FlightSqlServiceClient<Channel>,
+    table: &str,
+    modes: (
+        arrow_flight::sql::TableNotExistOption,
+        arrow_flight::sql::TableExistsOption,
+    ),
+    temporary: bool,
+    transaction: Option<bytes::Bytes>,
+    batches: Vec<RecordBatch>,
+) -> Result<i64, String> {
+    use arrow_flight::sql::{CommandStatementIngest, TableDefinitionOptions};
+    let command = CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: modes.0 as i32,
+            if_exists: modes.1 as i32,
+        }),
+        table: table.into(),
+        schema: None,
+        catalog: None,
+        temporary,
+        transaction_id: transaction,
+        options: Default::default(),
+    };
+    client
+        .execute_ingest(command, futures::stream::iter(batches.into_iter().map(Ok)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `rows` rows of events: an id, a name (NULL every tenth), a time in UTC, an amount and a dictionary-encoded tag.
+fn events(first: i64, rows: i64) -> RecordBatch {
+    use pintail::arrow::array::{DictionaryArray, TimestampMicrosecondArray};
+    use pintail::arrow::datatypes::{Field, Int8Type, Schema, TimeUnit};
+    let ids = Int64Array::from((first..first + rows).collect::<Vec<_>>());
+    let names = StringArray::from(
+        (first..first + rows)
+            .map(|i| (i % 10 != 0).then(|| format!("event {i}")))
+            .collect::<Vec<_>>(),
+    );
+    let at = TimestampMicrosecondArray::from((first..first + rows).map(|i| i * 1_000_000).collect::<Vec<_>>())
+        .with_timezone("UTC");
+    let amounts = Decimal128Array::from((first..first + rows).map(i128::from).collect::<Vec<_>>())
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let tags: DictionaryArray<Int8Type> = (first..first + rows)
+        .map(|i| if i % 2 == 0 { "even" } else { "odd" })
+        .collect();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("amount", DataType::Decimal128(9, 2), true),
+        Field::new("tag", tags.data_type().clone(), true),
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(names),
+            Arc::new(at),
+            Arc::new(amounts),
+            Arc::new(tags),
+        ],
+    )
+    .unwrap()
+}
+
+/// The one value of `sql`, as text.
+async fn scalar(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> Result<String, String> {
+    let (_, batches) = query(client, sql).await?;
+    let column = batches[0].column(0);
+    Ok(pintail::arrow::util::display::array_value_to_string(column, 0).unwrap())
+}
+
+/// Bulk ingest: it creates, appends to and replaces tables from Arrow streams, typed as C++ reads Arrow, and it is
+/// all or nothing.
+#[tokio::test]
+async fn ingest_creates_appends_and_replaces_tables() {
+    use arrow_flight::sql::{TableExistsOption as Exists, TableNotExistOption as Missing};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    let create = (Missing::Create, Exists::Fail);
+    let append = (Missing::Fail, Exists::Append);
+
+    let inserted = ingest(
+        &mut client,
+        "events",
+        create,
+        false,
+        None,
+        vec![events(0, 3000), events(3000, 2)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted, 3002);
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'events'"
+        )
+        .await
+        .unwrap(),
+        "id BIGINT, name VARCHAR, at TIMESTAMP WITH TIME ZONE, amount DECIMAL(9,2), tag VARCHAR"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT count(*) || ' ' || count(name) || ' ' || sum(amount) || ' ' || max(events.at) || ' ' || \
+             count(*) FILTER (WHERE tag = 'odd') FROM events"
+        )
+        .await
+        .unwrap(),
+        "3002 2701 45045.01 1970-01-01 00:50:01+00 1501"
+    );
+    let error = ingest(&mut client, "events", create, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        ingest(&mut client, "events", append, false, None, vec![events(5000, 10)])
+            .await
+            .unwrap(),
+        10
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "3012");
+
+    // a batch the table refuses undoes the batches before it
+    client
+        .execute_update(
+            "CREATE TABLE keyed (id BIGINT PRIMARY KEY, name VARCHAR, \"at\" TIMESTAMPTZ, amount DECIMAL(9, 2), \
+             tag VARCHAR)"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = ingest(
+        &mut client,
+        "keyed",
+        append,
+        false,
+        None,
+        vec![events(0, 5), events(3, 5)],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("PRIMARY KEY") || error.contains("Duplicate key"),
+        "{error}"
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM keyed").await.unwrap(), "0");
+
+    let error = ingest(&mut client, "missing", append, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("does not exist"), "{error}");
+    assert_eq!(
+        ingest(
+            &mut client,
+            "events",
+            (Missing::Create, Exists::Replace),
+            false,
+            None,
+            vec![events(0, 4)]
+        )
+        .await
+        .unwrap(),
+        4
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "4");
+    // a stream with no rows still creates its table
+    assert_eq!(
+        ingest(&mut client, "empty", create, false, None, vec![events(0, 0)])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM empty").await.unwrap(), "0");
+
+    // a temporary table is the session's own
+    assert_eq!(
+        ingest(&mut client, "scratch", create, true, None, vec![events(0, 3)])
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(scalar(&mut client, "SELECT count(*) FROM scratch").await.unwrap(), "3");
+    assert!(scalar(&mut other, "SELECT count(*) FROM scratch").await.is_err());
+
+    // in a transaction it is the transaction's
+    let transaction = client.begin_transaction().await.unwrap();
+    assert_eq!(
+        ingest(
+            &mut client,
+            "later",
+            create,
+            false,
+            Some(transaction.clone()),
+            vec![events(0, 2)]
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    client
+        .end_transaction(transaction, arrow_flight::sql::EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert!(scalar(&mut other, "SELECT count(*) FROM later").await.is_err());
+
+    // the types it can't read yet are refused, not guessed
+    let nested = {
+        use pintail::arrow::array::ListArray;
+        use pintail::arrow::datatypes::{Field, Int32Type, Schema};
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
+        let schema = Schema::new(vec![Field::new("l", list.data_type().clone(), true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap()
+    };
+    let error = ingest(&mut client, "nested", create, false, None, vec![nested])
+        .await
+        .unwrap_err();
+    assert!(error.contains("can not be read yet"), "{error}");
+}

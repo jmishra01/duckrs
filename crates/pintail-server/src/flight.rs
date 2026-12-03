@@ -16,6 +16,10 @@
 //! it is open, a statement must name it: one that names none, or another, is refused rather than run inside it.
 //! `CancelFlightInfo` (and the older `CancelQuery`) interrupts the session's query if it is the one the ticket of
 //! the `FlightInfo` runs.
+//!
+//! Bulk ingest (`CommandStatementIngest`, ADBC's `adbc_ingest`) creates, appends to or replaces a table from the
+//! Arrow stream of a `DoPut`, its batches read into typed vectors ([`pintail::arrow_chunks`]) and inserted while
+//! more arrive. It is all or nothing: in the session's transaction if it names one, else in one of its own.
 
 use crate::Server;
 use crate::metrics::{QueryOutcome, Refusal};
@@ -24,7 +28,6 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
-use arrow_flight::sql::EndTransaction;
 use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
@@ -34,6 +37,7 @@ use arrow_flight::sql::{
     CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
     SqlSupportedTransaction,
 };
+use arrow_flight::sql::{CommandStatementIngest, EndTransaction, TableExistsOption, TableNotExistOption};
 use arrow_flight::sql::{
     CommandStatementQuery, CommandStatementUpdate, ProstMessageExt, SqlInfo, TicketStatementQuery,
 };
@@ -210,6 +214,8 @@ fn sql_info() -> Result<SqlInfoData, String> {
         SqlSupportedTransaction::Transaction as i32,
     );
     info.append(SqlInfo::FlightSqlServerCancel, true);
+    info.append(SqlInfo::FlightSqlServerBulkIngestion, true);
+    info.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, true);
     info.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
     info.build().map_err(|error| error.to_string())
 }
@@ -450,6 +456,142 @@ fn text_rows(result: &pintail::QueryResult) -> Vec<Vec<String>> {
 }
 
 /// `name` as a quoted SQL identifier.
+/// Where a bulk ingest goes, and what it does when the table is there or is not.
+struct Ingest {
+    /// the table, quoted and qualified as given
+    name: String,
+    /// whether it exists: a lookup in `duckdb_tables()`, which can't fail and abort the transaction it runs in
+    exists: String,
+    temporary: bool,
+    if_missing: TableNotExistOption,
+    if_exists: TableExistsOption,
+}
+
+impl Ingest {
+    fn of(ingest: &CommandStatementIngest) -> Result<Self, Status> {
+        if ingest.table.is_empty() {
+            return Err(Status::invalid_argument("ingest names no table"));
+        }
+        if ingest.temporary && (ingest.catalog.is_some() || ingest.schema.is_some()) {
+            return Err(Status::invalid_argument(
+                "a temporary table of an ingest is the session's: name no catalog or schema",
+            ));
+        }
+        let name = match (ingest.temporary, &ingest.catalog, &ingest.schema) {
+            (true, _, _) => format!("temp.main.{}", quoted(&ingest.table)),
+            (false, Some(catalog), Some(schema)) => {
+                format!("{}.{}.{}", quoted(catalog), quoted(schema), quoted(&ingest.table))
+            }
+            (false, Some(catalog), None) => format!("{}.main.{}", quoted(catalog), quoted(&ingest.table)),
+            (false, None, Some(schema)) => format!("{}.{}", quoted(schema), quoted(&ingest.table)),
+            (false, None, None) => quoted(&ingest.table),
+        };
+        let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let (catalog, schema) = match (ingest.temporary, &ingest.catalog, &ingest.schema) {
+            (true, _, _) => (literal("temp"), literal("main")),
+            (false, catalog, schema) => (
+                catalog
+                    .as_deref()
+                    .map_or_else(|| "current_database()".to_string(), literal),
+                schema.as_deref().map_or_else(
+                    || {
+                        if catalog.is_some() {
+                            literal("main")
+                        } else {
+                            "current_schema()".to_string()
+                        }
+                    },
+                    literal,
+                ),
+            ),
+        };
+        let exists = format!(
+            "SELECT count(*) FROM duckdb_tables() WHERE database_name = {catalog} AND schema_name = {schema} \
+             AND lower(table_name) = lower({})",
+            literal(&ingest.table)
+        );
+        let options = ingest.table_definition_options.unwrap_or_default();
+        Ok(Self {
+            name,
+            exists,
+            temporary: ingest.temporary,
+            if_missing: TableNotExistOption::try_from(options.if_not_exist).unwrap_or(TableNotExistOption::Unspecified),
+            if_exists: TableExistsOption::try_from(options.if_exists).unwrap_or(TableExistsOption::Unspecified),
+        })
+    }
+
+    /// Makes the table ready for the first batch's columns, then inserts every batch: how many rows it inserted.
+    fn run(
+        &self,
+        connection: &mut Connection,
+        batches: &mut tokio::sync::mpsc::Receiver<Result<RecordBatch, Status>>,
+    ) -> pintail::Result<i64> {
+        let failed = |status: Status| pintail::Error::new(ErrorKind::InvalidInput, status.message().to_string());
+        let Some(first) = batches.blocking_recv() else {
+            return Err(pintail::Error::new(
+                ErrorKind::InvalidInput,
+                "the ingest sent no Arrow stream",
+            ));
+        };
+        let first = first.map_err(failed)?;
+        let exists = text_rows(&connection.query(&self.exists)?)
+            .first()
+            .is_some_and(|row| row.first().is_some_and(|count| count != "0"));
+        let refuse = |message: String| Err(pintail::Error::new(ErrorKind::Catalog, message));
+        match (exists, self.if_exists, self.if_missing) {
+            (true, TableExistsOption::Append, _) => {}
+            (true, TableExistsOption::Replace, _) => self.create(connection, &first, true)?,
+            (true, _, _) => return refuse(format!("Table {} already exists", self.name)),
+            (false, _, TableNotExistOption::Create) => self.create(connection, &first, false)?,
+            (false, _, _) => return refuse(format!("Table {} does not exist", self.name)),
+        }
+        let insert = format!("INSERT INTO {} SELECT * FROM appended_data", self.name);
+        let mut inserted = 0;
+        let mut next = Some(first);
+        while let Some(batch) = next {
+            if batch.num_rows() > 0 {
+                let chunks = pintail::arrow_chunks(&batch)?;
+                let (names, types) = columns(&batch)?;
+                connection.append_query(&insert, "appended_data", names, types, chunks)?;
+                inserted += i64::try_from(batch.num_rows()).unwrap_or(i64::MAX);
+            }
+            next = batches.blocking_recv().transpose().map_err(failed)?;
+        }
+        Ok(inserted)
+    }
+
+    /// `CREATE TABLE` (or `CREATE OR REPLACE`) with the columns of `batch`.
+    fn create(&self, connection: &mut Connection, batch: &RecordBatch, replace: bool) -> pintail::Result<()> {
+        let (names, types) = columns(batch)?;
+        let columns = names
+            .iter()
+            .zip(&types)
+            .map(|(name, ty)| format!("{} {ty}", quoted(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let or_replace = if replace { "OR REPLACE " } else { "" };
+        let temporary = if self.temporary { "TEMP " } else { "" };
+        connection
+            .query(&format!(
+                "CREATE {or_replace}{temporary}TABLE {} ({columns})",
+                self.name
+            ))
+            .map(drop)
+    }
+}
+
+/// The names of the columns of `batch`, and the types they are read as.
+fn columns(batch: &RecordBatch) -> pintail::Result<(Vec<String>, Vec<LogicalType>)> {
+    let schema = batch.schema();
+    let names = schema.fields().iter().map(|field| field.name().clone()).collect();
+    let types = schema
+        .fields()
+        .iter()
+        .map(|field| pintail::arrow_logical_type(field.data_type()))
+        .collect::<pintail::Result<_>>()?;
+    Ok((names, types))
+}
+
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -1085,6 +1227,66 @@ impl FlightSqlService for Flight {
             builder.append(table_type);
         }
         Ok(one_batch(builder.build().map_err(arrow_status)?))
+    }
+
+    async fn do_put_statement_ingest(
+        &self,
+        ingest: CommandStatementIngest,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        let session = self.session(request.metadata())?;
+        if let Some(option) = ingest.options.keys().next() {
+            return Err(Status::invalid_argument(format!("no such ingest option: {option:?}")));
+        }
+        let target = Ingest::of(&ingest)?;
+        let logged = format!("INSERT INTO {} (bulk ingest)", target.name);
+        let own_transaction = ingest.transaction_id.is_none();
+        // the batches as they come, handed to the blocking side that inserts them
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<RecordBatch, Status>>(2);
+        let stream = request.into_inner();
+        let read = async move {
+            let data = stream
+                .try_filter(|data| std::future::ready(!data.data_header.is_empty()))
+                .map(|data| data.map_err(|e| FlightError::Tonic(Box::new(e))));
+            let mut batches = FlightRecordBatchStream::new_from_flight_data(data);
+            let mut sent = false;
+            while let Some(batch) = batches.next().await {
+                let failed = batch.is_err();
+                if sender.send(batch.map_err(Status::from)).await.is_err() || failed {
+                    return;
+                }
+                sent = true;
+            }
+            // a stream of no rows still says the columns of the table to create
+            if let (false, Some(schema)) = (sent, batches.schema()) {
+                let _ = sender.send(Ok(RecordBatch::new_empty(schema.clone()))).await;
+            }
+        };
+        let insert = self.update(
+            session,
+            logged,
+            ingest.transaction_id,
+            Box::new(move |connection| {
+                let mut receiver = receiver;
+                if own_transaction {
+                    connection.query("BEGIN TRANSACTION")?;
+                }
+                let result = target.run(connection, &mut receiver);
+                if own_transaction {
+                    match &result {
+                        Ok(_) => {
+                            connection.query("COMMIT")?;
+                        }
+                        Err(_) => {
+                            let _ = connection.query("ROLLBACK");
+                        }
+                    }
+                }
+                result
+            }),
+        );
+        let (inserted, ()) = tokio::join!(insert, read);
+        inserted
     }
 
     async fn do_action_begin_transaction(

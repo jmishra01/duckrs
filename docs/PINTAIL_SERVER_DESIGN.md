@@ -100,7 +100,12 @@ certificate):
 - **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
   runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
   cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
-- **Not yet:** bulk ingest (`CommandStatementIngest`), savepoints, keys and `GetXdbcTypeInfo`.
+- **Bulk ingest (phase 205):** `CommandStatementIngest` (ADBC's `adbc_ingest`) creates, appends to or replaces a
+  table (temporary if asked) from the Arrow stream of a `DoPut`. Batches are read into typed vectors as they arrive
+  (`pintail::arrow_chunks`, the types C++ gives Arrow's: a time-zoned timestamp as TIMESTAMPTZ, a dictionary as its
+  values) and inserted with the appender's query path, which casts to the table's columns. It is all or nothing:
+  in the session's transaction if it names one, else in its own. Nested Arrow types are refused for now.
+- **Not yet:** nested types in ingest, savepoints, keys and `GetXdbcTypeInfo`.
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -245,7 +250,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
