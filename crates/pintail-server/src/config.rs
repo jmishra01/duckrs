@@ -31,6 +31,9 @@ pub struct Config {
     /// What one client, and all of them, may use of the server.
     #[serde(default)]
     pub limits: Limits,
+    /// The HTTP listener of health checks and metrics; none without the section.
+    #[serde(default)]
+    pub http: Option<Http>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -46,6 +49,19 @@ fn default_listen() -> SocketAddr {
 pub struct Tls {
     pub cert: PathBuf,
     pub key: PathBuf,
+}
+
+/// The `[http]` section: where `/healthz`, `/readyz` and `/metrics` are served. They need no login, so the address
+/// is best one only the operators' network reaches.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http {
+    #[serde(default = "default_http_listen")]
+    pub listen: SocketAddr,
+}
+
+fn default_http_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9187))
 }
 
 /// The limits of the `[limits]` section.
@@ -208,6 +224,9 @@ mod tests {
         assert!(!config.user("alice").unwrap().may_open("hr"));
         assert!(!config.external_access);
         assert_eq!(config.limits.max_connections, 100);
+        assert!(config.http.is_none());
+        let config: Config = toml::from_str("plaintext = true\n[http]").unwrap();
+        assert_eq!(config.http.unwrap().listen.port(), 9187);
         assert_eq!(config.limits.statement_timeout_ms, 0);
         let twice =
             format!("{text}\n[[users]]\nname = \"alice\"\nsalt = \"00\"\nsalted_password = \"00\"\ndatabases = []");

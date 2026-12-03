@@ -67,8 +67,28 @@ fn serve(path: &std::path::Path) -> Result<(), String> {
             "with TLS"
         };
         eprintln!("pintail-server: listening on {}, {security}", config.listen);
+        let http = match &config.http {
+            Some(http) => {
+                let listener = tokio::net::TcpListener::bind(http.listen)
+                    .await
+                    .map_err(|error| format!("listening on {} (http): {error}", http.listen))?;
+                eprintln!(
+                    "pintail-server: /healthz, /readyz and /metrics on http://{}",
+                    http.listen
+                );
+                Some(listener)
+            }
+            None => None,
+        };
+        let operations = async {
+            match http {
+                Some(listener) => pintail_server::http::serve(server.clone(), listener).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            served = server.serve(listener) => served.map_err(|error| error.to_string()),
+            served = server.clone().serve(listener) => served.map_err(|error| error.to_string()),
+            served = operations => served.map_err(|error| format!("http: {error}")),
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("pintail-server: stopping");
                 Ok(())
