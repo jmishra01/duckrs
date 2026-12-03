@@ -397,6 +397,9 @@ const OPTIMIZERS: [&str; 49] = [
 type SystemRows = (Vec<(&'static str, LogicalType)>, Vec<Vec<Value>>);
 
 /// A table of the listing, with the ids the listings share.
+/// Column names, column types and rows of a system table.
+pub(super) type SystemTableRows = (Vec<String>, Vec<LogicalType>, Vec<Vec<Value>>);
+
 struct ListedSchema {
     database: String,
     database_oid: i64,
@@ -1736,6 +1739,12 @@ impl Binder<'_> {
 
     /// `duckdb_databases()` and the like.
     pub(super) fn bind_system_table(&mut self, table_ref: &TableRef, name: &str) -> Result<LogicalOperator> {
+        let (names, types, rows) = self.system_table_rows(name)?;
+        self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)
+    }
+
+    /// The column names, types and rows of the system table `name`.
+    pub(super) fn system_table_rows(&mut self, name: &str) -> Result<SystemTableRows> {
         let varchar = LogicalType::VARCHAR;
         let bigint = LogicalType::BIGINT;
         let boolean = LogicalType::BOOLEAN;
@@ -3251,6 +3260,6 @@ impl Binder<'_> {
         };
         let (names, types): (Vec<String>, Vec<LogicalType>) =
             columns.into_iter().map(|(n, t)| (n.to_string(), t)).unzip();
-        self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)
+        Ok((names, types, rows))
     }
 }

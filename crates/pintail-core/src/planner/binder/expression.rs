@@ -3129,6 +3129,7 @@ pub(super) fn is_system_function(name: &str) -> bool {
                 | "current_schema"
                 | "current_schemas"
                 | "in_search_path"
+                | "duckdb_format_sql"
                 | "current_query"
                 | "txid_current"
                 | "current_transaction_id"
@@ -3491,6 +3492,75 @@ impl Binder<'_> {
     }
 
     /// `InSearchPathFun`: the paths of `CatalogSearchPath::SetPathsInternal`, read when the query runs.
+    /// `FormatSQLBind`: the config map is read once, when binding.
+    fn bind_format_sql(&mut self, function: &FunctionExpr) -> Result<BoundExpr> {
+        use pintail_parser::sql_formatter::{FormatterConfig, KeywordCase};
+        let sql = self
+            .bind_expression(&function.args[0].expr)?
+            .cast_to(&LogicalType::VARCHAR, false);
+        let mut config = FormatterConfig::default();
+        if let Some(argument) = function.args.get(1) {
+            let map_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
+            let value = crate::function::cast::cast_value(&self.constant_argument(&argument.expr)?, &map_type)?;
+            let invalid =
+                |message: String| pintail_common::Error::new(pintail_common::ErrorKind::InvalidInput, message);
+            if let pintail_common::value::ValueData::List(pairs) = value.data() {
+                for pair in pairs {
+                    let pintail_common::value::ValueData::Struct(kv) = pair.data() else {
+                        continue;
+                    };
+                    let key = kv[0].try_to_string()?.to_lowercase();
+                    let val = kv[1].try_to_string()?;
+                    let number = || {
+                        val.trim()
+                            .parse::<usize>()
+                            .map_err(|_| invalid(format!("duckdb_format_sql: invalid value '{val}' for '{key}'")))
+                    };
+                    match key.as_str() {
+                        "indent_size" => config.indent_size = number()?,
+                        "inline_threshold" => config.inline_threshold = number()?,
+                        "keyword_case" => {
+                            config.keyword_case = match val.to_lowercase().as_str() {
+                                "upper" => KeywordCase::Upper,
+                                "lower" => KeywordCase::Lower,
+                                "preserve" => KeywordCase::Preserve,
+                                _ => {
+                                    return Err(invalid(format!(
+                                        "duckdb_format_sql: keyword_case must be 'upper', 'lower', or 'preserve'; got '{val}'"
+                                    )));
+                                }
+                            }
+                        }
+                        _ => return Err(invalid(format!("duckdb_format_sql: unknown config key '{key}'"))),
+                    }
+                }
+            }
+        }
+        // `UnaryExecutor::Execute<string_t, string_t>`: NULL stays NULL
+        let bound: crate::function::BoundCallback = std::sync::Arc::new(move |args, result| {
+            pintail_common::executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+                let input = String::from_utf8_lossy(input);
+                out.extend_from_slice(pintail_parser::sql_formatter::format_sql(&input, &config).as_bytes());
+            });
+            Ok(())
+        });
+        let mut scalar = crate::function::ScalarFunction::new(
+            "duckdb_format_sql",
+            vec![LogicalType::VARCHAR],
+            LogicalType::VARCHAR,
+            |_, _| Err(crate::unported("duckdb_format_sql without its config")),
+        );
+        scalar.bound = Some(bound);
+        Ok(BoundExpr::new(
+            BoundExprKind::Function {
+                function: std::sync::Arc::new(scalar),
+                children: vec![sql],
+                is_operator: false,
+            },
+            LogicalType::VARCHAR,
+        ))
+    }
+
     fn bind_in_search_path(&mut self, function: &FunctionExpr) -> Result<BoundExpr> {
         let mut children = Vec::with_capacity(2);
         for argument in &function.args {
@@ -3582,6 +3652,13 @@ impl Binder<'_> {
                 "v{}",
                 env!("CARGO_PKG_VERSION")
             )))));
+        }
+        // `duckdb_format_sql` of the autocomplete extension
+        if name == "duckdb_format_sql"
+            && (1..=2).contains(&function.args.len())
+            && function.name.qualification.iter().all(String::is_empty)
+        {
+            return self.bind_format_sql(function).map(Some);
         }
         // `InSearchPathFunction`: whether the schema of the database is on the search path
         if name == "in_search_path"

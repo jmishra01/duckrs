@@ -11,7 +11,7 @@ use crate::keywords;
 use crate::tokenizer::{
     Token, TokenType, is_initial_number, is_keyword_char, is_number_char, is_operator_char, is_scientific,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// What a terminal matched.
@@ -142,9 +142,104 @@ pub enum IdentifierCase {
     Upper,
 }
 
+/// `SuggestionState`: what is suggested at the autocomplete cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SuggestionState {
+    Keyword,
+    CatalogName,
+    SchemaName,
+    TableName,
+    TypeName,
+    ColumnName,
+    FileName,
+    Directory,
+    ScalarFunctionName,
+    TableFunctionName,
+    PragmaName,
+    SettingName,
+    Variable,
+    BareLabel,
+}
+
+/// `MatcherSuggestion`: a keyword, or a kind of name to look up in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatcherSuggestion {
+    pub state: SuggestionState,
+    /// The keyword, for [`SuggestionState::Keyword`].
+    pub keyword: String,
+    /// `KeywordInfo::score_bonus`
+    pub score_bonus: i32,
+    /// `KeywordInfo::extra_char`: appended to the keyword when it is completed
+    pub extra_char: Option<char>,
+}
+
+impl MatcherSuggestion {
+    pub fn new(state: SuggestionState) -> Self {
+        Self {
+            state,
+            keyword: String::new(),
+            score_bonus: 0,
+            extra_char: None,
+        }
+    }
+}
+
+/// `SuggestionType`: whether the input may skip what a suggestion was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuggestionType {
+    Optional,
+    Mandatory,
+}
+
+/// Rules whose suggestions are dropped (`MatcherFactory::SuppressSuggestions`).
+const SUPPRESSED_RULES: &[&str] = &["ShowDeprecatedQualifiedTableName", "ShowDeprecatedSelect"];
+
+/// The suggestion state of a rule that is matched by an identifier terminal (the `GENERATED RULE
+/// OVERRIDES` of `compiled_grammar.cpp`).
+fn identifier_suggestion(rule: &str) -> SuggestionState {
+    use SuggestionState::*;
+    match rule {
+        "BareColLabel" => BareLabel,
+        "CatalogName" => CatalogName,
+        "SchemaName" | "ReservedSchemaName" => SchemaName,
+        "TableName" | "ReservedTableName" => TableName,
+        "ColumnName" | "ReservedColumnName" => ColumnName,
+        "FunctionName" | "ReservedFunctionName" => ScalarFunctionName,
+        "TableFunctionName" => TableFunctionName,
+        "TypeName" | "ReservedTypeName" => TypeName,
+        "PragmaName" => PragmaName,
+        "SettingName" => SettingName,
+        _ => Variable,
+    }
+}
+
+/// `KeywordInfo` of a keyword (`AddKeywordOverride`): its score bonus and the character after it.
+fn keyword_info(keyword: &str) -> (i32, Option<char>) {
+    match keyword {
+        _ if keyword.eq_ignore_ascii_case("TABLE") => (1, Some(' ')),
+        "." | "(" => (0, None),
+        _ => (0, Some(' ')),
+    }
+}
+
+/// What is walked to collect suggestions once (`MatchState::added_suggestions`): a matcher is
+/// walked at most once per list, which also ends walks through recursive rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WalkKey {
+    Rule(RuleId),
+    Node(usize),
+}
+
 pub struct Matcher<'a> {
     /// `MatchState::FoldIdentifier`: what happens to an identifier that is not quoted
     pub identifier_case: IdentifierCase,
+    /// The autocomplete cursor: the index of the token that stands for it, where suggestions are
+    /// collected instead of matching (`END_OF_INPUT_AUTOCOMPLETE`).
+    pub cursor: Option<usize>,
+    /// The suggestions collected at the cursor.
+    pub suggestions: Vec<MatcherSuggestion>,
+    /// `SetPreviousTokenType`: when set, the kind of name each token was last matched as.
+    pub annotations: Option<Vec<Option<SuggestionState>>>,
     grammar: &'a Grammar,
     tokens: &'a [Token],
     memo: Memo,
@@ -177,6 +272,9 @@ impl<'a> Matcher<'a> {
     pub fn with_stack_budget(grammar: &'a Grammar, tokens: &'a [Token], stack_budget: usize) -> Self {
         Self {
             identifier_case: IdentifierCase::Preserve,
+            cursor: None,
+            suggestions: Vec::new(),
+            annotations: None,
             grammar,
             tokens,
             memo: Memo::default(),
@@ -204,9 +302,20 @@ impl<'a> Matcher<'a> {
             self.depth_exceeded = true;
             return None;
         }
-        let result = self
-            .match_node(&grammar.rules[rule].node, pos)
-            .map(|(end, child)| (end, Arc::new(child)));
+        let result = if self.cursor.is_some() {
+            self.match_rule_at_cursor(rule, pos)
+        } else {
+            self.match_node(&grammar.rules[rule].node, pos)
+        }
+        .map(|(end, child)| (end, Arc::new(child)));
+        if result.is_some()
+            && let Some(annotations) = &mut self.annotations
+            && let Node::Terminal(Terminal::Identifier { .. } | Terminal::ReservedIdentifier { .. }) =
+                &grammar.rules[rule].node
+            && let Some(slot) = annotations.get_mut(pos)
+        {
+            *slot = Some(identifier_suggestion(&grammar.rules[rule].name));
+        }
         if memoized {
             self.memo.insert((rule, pos), result.clone());
         }
@@ -222,16 +331,7 @@ impl<'a> Matcher<'a> {
             Node::Rule(id) => self
                 .match_rule_body(*id, pos)
                 .map(|(end, child)| (end, ParseNode::Rule { rule: *id, child })),
-            Node::Seq(items) => {
-                let mut children = Vec::new();
-                let mut cur = pos;
-                for item in items {
-                    let (end, child) = self.match_node(item, cur)?;
-                    children.push(child);
-                    cur = end;
-                }
-                Some((cur, ParseNode::List(children)))
-            }
+            Node::Seq(items) => self.match_list(items, pos, false),
             Node::Choice(alternatives) => alternatives.iter().enumerate().find_map(|(i, alt)| {
                 self.match_node(alt, pos).map(|(end, child)| {
                     (
@@ -257,6 +357,11 @@ impl<'a> Matcher<'a> {
                         break;
                     }
                     cur = end;
+                    // `RepeatMatchFrame`: at the cursor the element is suggested once more
+                    if self.cursor == Some(cur) {
+                        self.add_suggestion(inner, &mut HashSet::new());
+                        break;
+                    }
                 }
                 if matches!(node, Node::Plus(_)) && children.is_empty() {
                     return None;
@@ -297,7 +402,7 @@ impl<'a> Matcher<'a> {
         let leaf = |value| ParseNode::Terminal { token: pos, value };
         match terminal {
             Terminal::EndOfInput => {
-                if token.token_type != TokenType::EndOfInput {
+                if token.token_type != TokenType::EndOfInput || self.cursor == Some(pos) {
                     return None;
                 }
                 Some((pos + 1, leaf(TerminalValue::EndOfInput)))
@@ -355,6 +460,129 @@ impl<'a> Matcher<'a> {
 }
 
 impl Matcher<'_> {
+    /// `ListMatchFrame::StepNextChild`: the children of a list in order. At the cursor each child
+    /// adds its suggestions instead; the list goes on past optional ones and fails at the first
+    /// one that is not. A list that suppresses suggestions fails at the cursor.
+    fn match_list(&mut self, items: &[Node], pos: usize, suppressed: bool) -> Option<(usize, ParseNode)> {
+        let mut children = Vec::new();
+        let mut cur = pos;
+        let mut walked = HashSet::new();
+        for item in items {
+            if self.cursor == Some(cur) {
+                if suppressed || self.add_suggestion(item, &mut walked) == SuggestionType::Mandatory {
+                    return None;
+                }
+                children.push(ParseNode::Optional(None));
+                continue;
+            }
+            let (end, child) = self.match_node(item, cur)?;
+            children.push(child);
+            cur = end;
+        }
+        Some((cur, ParseNode::List(children)))
+    }
+
+    /// A rule while autocompleting: its body is a list (`ListMatcher`), whose suggestions a
+    /// suppressing rule drops (`DiscardSuggestions`).
+    fn match_rule_at_cursor(&mut self, rule: RuleId, pos: usize) -> Option<(usize, ParseNode)> {
+        let grammar = self.grammar;
+        let rule = &grammar.rules[rule];
+        let suppressed = SUPPRESSED_RULES.contains(&rule.name.as_str());
+        let saved = self.suggestions.len();
+        let result = match &rule.node {
+            Node::Terminal(_) => self.match_node(&rule.node, pos),
+            Node::Seq(items) => self.match_list(items, pos, suppressed),
+            node => self
+                .match_list(std::slice::from_ref(node), pos, suppressed)
+                .map(|(end, mut list)| {
+                    let ParseNode::List(children) = &mut list else {
+                        unreachable!("a list matches a list")
+                    };
+                    (end, children.pop().expect("one child"))
+                }),
+        };
+        if suppressed {
+            self.suggestions.truncate(saved);
+        }
+        result
+    }
+
+    /// `Matcher::AddSuggestion`: the suggestions of `node` at the cursor, and whether the input may
+    /// skip it.
+    fn add_suggestion(&mut self, node: &Node, walked: &mut HashSet<WalkKey>) -> SuggestionType {
+        let key = match node {
+            Node::Rule(id) => WalkKey::Rule(*id),
+            _ => WalkKey::Node(node as *const Node as usize),
+        };
+        if !walked.insert(key) {
+            return SuggestionType::Mandatory;
+        }
+        match node {
+            Node::Literal(keyword) => {
+                self.add_keyword(keyword);
+                SuggestionType::Mandatory
+            }
+            Node::LiteralSet(keywords, _) => {
+                for keyword in keywords {
+                    self.add_keyword(keyword);
+                }
+                SuggestionType::Mandatory
+            }
+            Node::Rule(id) => {
+                let grammar = self.grammar;
+                let rule = &grammar.rules[*id];
+                match &rule.node {
+                    Node::Terminal(Terminal::Identifier { .. } | Terminal::ReservedIdentifier { .. }) => {
+                        self.suggestions
+                            .push(MatcherSuggestion::new(identifier_suggestion(&rule.name)));
+                        SuggestionType::Mandatory
+                    }
+                    Node::Terminal(_) => SuggestionType::Mandatory,
+                    // `ListMatcher::AddSuggestionInternal`
+                    _ if SUPPRESSED_RULES.contains(&rule.name.as_str()) => SuggestionType::Optional,
+                    Node::Seq(items) => self.add_list_suggestion(items, walked),
+                    body => self.add_list_suggestion(std::slice::from_ref(body), walked),
+                }
+            }
+            Node::Seq(items) => self.add_list_suggestion(items, walked),
+            Node::Choice(alternatives) => {
+                for alternative in alternatives {
+                    self.add_suggestion(alternative, walked);
+                }
+                SuggestionType::Mandatory
+            }
+            Node::Optional(inner) | Node::Star(inner) => {
+                self.add_suggestion(inner, walked);
+                SuggestionType::Optional
+            }
+            Node::Plus(inner) => {
+                self.add_suggestion(inner, walked);
+                SuggestionType::Mandatory
+            }
+            Node::Terminal(_) | Node::Unsupported => SuggestionType::Mandatory,
+        }
+    }
+
+    fn add_list_suggestion(&mut self, items: &[Node], walked: &mut HashSet<WalkKey>) -> SuggestionType {
+        for item in items {
+            if self.add_suggestion(item, walked) == SuggestionType::Mandatory {
+                return SuggestionType::Mandatory;
+            }
+        }
+        SuggestionType::Optional
+    }
+
+    /// `KeywordMatcher::AddSuggestionInternal`
+    fn add_keyword(&mut self, keyword: &str) {
+        let (score_bonus, extra_char) = keyword_info(keyword);
+        self.suggestions.push(MatcherSuggestion {
+            state: SuggestionState::Keyword,
+            keyword: keyword.to_string(),
+            score_bonus,
+            extra_char,
+        });
+    }
+
     /// `FoldIdentifier` of an identifier written as `written`: quoted ones and paths stay as they are.
     fn fold(&self, written: &str, text: String) -> String {
         if written.starts_with(['"', '`', '\'']) {

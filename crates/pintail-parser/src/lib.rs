@@ -5,6 +5,7 @@
 //! The transformer covers SELECT statements so far.
 
 pub mod ast;
+pub mod autocomplete;
 pub mod grammar;
 pub mod keywords;
 pub mod matcher;
@@ -177,6 +178,139 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
         }
     }
     Ok((text, tokens, statements, starts))
+}
+
+/// Where `check_peg_parser` stopped: the token it got to and the text of every token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecognizeFailure {
+    /// Index of the token the program matcher got to.
+    pub position: usize,
+    /// The tokens, with `""` for the end of input.
+    pub tokens: Vec<String>,
+}
+
+/// `CheckPEGParserBind`: matches `Program <- TopLevelStatement*` in recognize-only mode. A
+/// statement that does not end at `;` or the end of input stops the repeat at its first token.
+/// Input the tokenizer rejects is not checked.
+pub fn recognize(sql: &str) -> std::result::Result<(), RecognizeFailure> {
+    let sql = sql.to_string();
+    pool::run(move || recognize_on_this_thread(&sql)).unwrap_or(Ok(()))
+}
+
+fn recognize_on_this_thread(sql: &str) -> std::result::Result<(), RecognizeFailure> {
+    let text = unicode::strip_unicode_spaces(sql).unwrap_or_else(|| sql.to_string());
+    let Ok(tokens) = tokenizer::tokenize(&text) else {
+        return Ok(());
+    };
+    let grammar = Grammar::duckdb();
+    let statement = grammar.rule("Statement").expect("the grammar has a Statement rule");
+    let mut matcher = Matcher::new(grammar, &tokens);
+    let mut pos = 0;
+    loop {
+        let end = matcher.match_rule(statement, pos).map_or(pos, |(end, _)| end);
+        match tokens[end].token_type {
+            TokenType::Terminator => {
+                pos = end;
+                while tokens[pos].token_type == TokenType::Terminator {
+                    pos += 1;
+                }
+            }
+            TokenType::EndOfInput => return Ok(()),
+            _ => break,
+        }
+    }
+    Err(RecognizeFailure {
+        position: pos,
+        tokens: tokens
+            .iter()
+            .map(|t| match t.token_type {
+                TokenType::EndOfInput => String::new(),
+                _ => t.text.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// The first half of `GenerateAutoCompleteSuggestions`: what the grammar expects at the end of
+/// `sql`, and the unfinished word there. Nothing is suggested where the input ends in a comment.
+pub fn completion_suggestions(sql: &str) -> Option<(Vec<matcher::MatcherSuggestion>, tokenizer::CompletionPrefix)> {
+    let sql = sql.to_string();
+    pool::run(move || completion_on_this_thread(&sql)).ok().flatten()
+}
+
+fn completion_on_this_thread(sql: &str) -> Option<(Vec<matcher::MatcherSuggestion>, tokenizer::CompletionPrefix)> {
+    let text = unicode::strip_unicode_spaces(sql).unwrap_or_else(|| sql.to_string());
+    let (tokens, prefix) = tokenizer::tokenize_for_completion(&text)?;
+    if prefix.in_string {
+        let suggestion = matcher::MatcherSuggestion::new(matcher::SuggestionState::FileName);
+        return Some((vec![suggestion], prefix));
+    }
+    let grammar = Grammar::duckdb();
+    let program = grammar.rule("Program").expect("the grammar has a Program rule");
+    let mut matcher = Matcher::new(grammar, &tokens);
+    matcher.cursor = Some(tokens.len() - 1);
+    matcher.match_rule(program, 0);
+    Some((matcher.suggestions, prefix))
+}
+
+/// `GenerateTokens` of `sql_tokenize`: each token's offset, type and text. The grammar names the
+/// kind of each identifier it matches, up to the first comment.
+pub fn highlight_tokens(sql: &str) -> Vec<(usize, &'static str, String)> {
+    let sql = sql.to_string();
+    pool::run(move || highlight_on_this_thread(&sql)).unwrap_or_default()
+}
+
+fn highlight_on_this_thread(sql: &str) -> Vec<(usize, &'static str, String)> {
+    use matcher::SuggestionState as S;
+    let tokens = tokenizer::tokenize_for_highlight(sql);
+    let mut matched: Vec<Token> = tokens
+        .iter()
+        .take_while(|t| !matches!(t.token_type, TokenType::Comment | TokenType::EndOfInput))
+        .cloned()
+        .collect();
+    matched.push(Token {
+        token_type: TokenType::EndOfInput,
+        text: String::new(),
+        offset: sql.len(),
+        preceded_by_newline: false,
+        preceded_by_block_comment: false,
+    });
+    let grammar = Grammar::duckdb();
+    let program = grammar.rule("Program").expect("the grammar has a Program rule");
+    let mut matcher = Matcher::new(grammar, &matched);
+    matcher.annotations = Some(vec![None; matched.len()]);
+    matcher.match_rule(program, 0);
+    let annotations = matcher.annotations.take().unwrap_or_default();
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.token_type != TokenType::EndOfInput)
+        .map(|(i, t)| {
+            let kind = match annotations.get(i).copied().flatten() {
+                Some(S::CatalogName) => "CATALOG_NAME",
+                Some(S::SchemaName) => "SCHEMA_NAME",
+                Some(S::TableName) => "TABLE_NAME",
+                Some(S::TypeName) => "TYPE_NAME",
+                Some(S::ColumnName) => "COLUMN_NAME",
+                Some(S::ScalarFunctionName) => "SCALAR_FUNCTION",
+                Some(S::TableFunctionName) => "TABLE_FUNCTION",
+                Some(S::PragmaName) => "PRAGMA_FUNCTION",
+                Some(S::SettingName) => "SETTING_NAME",
+                Some(_) => "IDENTIFIER",
+                None => match t.token_type {
+                    TokenType::Keyword => "KEYWORD",
+                    TokenType::StringLiteral => "STRING_LITERAL",
+                    TokenType::NumberLiteral => "NUMBER_LITERAL",
+                    TokenType::Operator => "OPERATOR",
+                    TokenType::Identifier => "IDENTIFIER",
+                    TokenType::Terminator => "TERMINATOR",
+                    TokenType::Comment => "COMMENT",
+                    TokenType::EndOfInput => "END_OF_INPUT",
+                },
+            };
+            (t.offset, kind, t.text.clone())
+        })
+        .collect()
 }
 
 /// Whether the statement at the start of `text` parses up to its end.

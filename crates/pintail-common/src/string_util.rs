@@ -63,7 +63,12 @@ fn top_n_strings_with(mut scores: Vec<(String, f64)>, n: usize, threshold: f64) 
     scores.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            // `CILessThan`: bytes compared upper-cased
+            .then_with(|| {
+                a.0.bytes()
+                    .map(|c| c.to_ascii_uppercase())
+                    .cmp(b.0.bytes().map(|c| c.to_ascii_uppercase()))
+            })
     });
     let mut result = vec![scores[0].0.clone()];
     for (name, score) in scores.into_iter().take(n).skip(1) {
@@ -94,6 +99,20 @@ fn levenshtein_distance(a: &str, b: &str, not_equal_penalty: usize) -> usize {
         previous = current;
     }
     previous[b.len()]
+}
+
+/// `StringUtil::SimilarityScore`: the edit distance, ignoring case, where a substitution costs 3.
+pub fn similarity_score(a: &str, b: &str) -> usize {
+    levenshtein_distance(a, b, 3)
+}
+
+/// `StringUtil::TopNStrings` over distances: they are normalized to ratings in [0, 1], where
+/// `threshold` and the largest distance bound the scale.
+pub fn top_n_by_distance(scores: Vec<(String, usize)>, n: usize, threshold: usize) -> Vec<String> {
+    let max_score = scores.iter().map(|(_, d)| *d).max().unwrap_or(0).max(threshold);
+    let normalize = |d: usize| 1.0 - d as f64 / max_score as f64;
+    let rated = scores.into_iter().map(|(s, d)| (s, normalize(d))).collect();
+    top_n_strings_with(rated, n, normalize(threshold))
 }
 
 /// `StringUtil::TopNLevenshtein` (n = 5, threshold = 5): the strings closest to `target`, where

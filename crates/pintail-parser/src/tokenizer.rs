@@ -13,6 +13,8 @@ pub enum TokenType {
     /// `;`
     Terminator,
     EndOfInput,
+    /// Only in [`tokenize_for_highlight`]: comments are dropped otherwise.
+    Comment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +100,8 @@ fn syntax_error(message: impl Into<String>) -> Error {
 
 struct Tokens<'a> {
     sql: &'a str,
+    /// `HighlightTokenizerBehavior`: comments are tokens, and nothing is an error.
+    highlight: bool,
     tokens: Vec<Token>,
     last_block_comment: Option<usize>,
 }
@@ -118,6 +122,12 @@ impl Tokens<'_> {
         let bytes = self.sql.as_bytes();
         let Some(token_type) = token_type else {
             // A comment.
+            if self.highlight {
+                if start < end {
+                    self.push_raw(self.sql[start..end].to_string(), start, TokenType::Comment);
+                }
+                return Ok(());
+            }
             if unterminated {
                 let comment = &self.sql[start..end];
                 return Err(syntax_error(format!(
@@ -133,6 +143,7 @@ impl Tokens<'_> {
             return Ok(());
         }
         if token_type == TokenType::Identifier
+            && !self.highlight
             && end == start + 2
             && ((bytes[start] == b'"' && bytes[start + 1] == b'"')
                 || (bytes[start] == b'`' && bytes[start + 1] == b'`'))
@@ -183,10 +194,49 @@ impl Tokens<'_> {
 /// Splits SQL into tokens (`Tokenizer::TokenizeInput` with the parser behavior). Comments are
 /// dropped, `;` becomes a terminator token, and an end-of-input token is appended.
 pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
+    tokenize_with(sql, Mode::Parse).map(|(tokens, _)| tokens)
+}
+
+/// `TokenizeInput` with `HighlightTokenizerBehavior`: every token, comments and unterminated
+/// ones included, ending in an end-of-input token.
+pub fn tokenize_for_highlight(sql: &str) -> Vec<Token> {
+    tokenize_with(sql, Mode::Highlight).map_or_else(|_| Vec::new(), |(tokens, _)| tokens)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Parse,
+    Completion,
+    Highlight,
+}
+
+/// Where the text being completed starts (`AutoCompleteTokenizerBehavior::OnLastToken`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionPrefix {
+    /// The unfinished last word, without the opening quote of a string.
+    pub word: String,
+    /// Its byte offset.
+    pub offset: usize,
+    /// The input ends inside a string literal, so a file name is suggested.
+    pub in_string: bool,
+}
+
+/// `TokenizeInput` with `AutoCompleteTokenizerBehavior`: the tokens of the last statement, ending
+/// in an end-of-input token that stands for the cursor, and the unfinished word before it. `None`
+/// where the input ends in a comment or a dollar-quoted string, where nothing is suggested.
+pub fn tokenize_for_completion(sql: &str) -> Option<(Vec<Token>, CompletionPrefix)> {
+    tokenize_with(sql, Mode::Completion)
+        .ok()
+        .and_then(|(tokens, prefix)| prefix.map(|prefix| (tokens, prefix)))
+}
+
+fn tokenize_with(sql: &str, mode: Mode) -> Result<(Vec<Token>, Option<CompletionPrefix>)> {
+    let completion = mode == Mode::Completion;
     let bytes = sql.as_bytes();
     let n = bytes.len();
     let mut t = Tokens {
         sql,
+        highlight: mode == Mode::Highlight,
         tokens: Vec::new(),
         last_block_comment: None,
     };
@@ -210,7 +260,12 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
                     quote = c;
                     last_pos = i;
                 } else if c == b';' {
-                    t.push_raw(";".into(), i, TokenType::Terminator);
+                    if completion {
+                        // `OnStatementEnd`: only the statement being completed is matched
+                        t.tokens.clear();
+                    } else {
+                        t.push_raw(";".into(), i, TokenType::Terminator);
+                    }
                     last_pos = i + 1;
                 } else if c == b'$' {
                     if i + 1 < n {
@@ -374,7 +429,51 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
         }
         i += 1;
     }
+    if completion {
+        let prefix = match state {
+            State::SingleLineComment | State::MultiLineComment | State::DollarQuotedString => None,
+            State::Operator => {
+                t.push_operator(last_pos, n)?;
+                Some(CompletionPrefix {
+                    word: String::new(),
+                    offset: 0,
+                    in_string: false,
+                })
+            }
+            _ => {
+                let mut word = &sql[last_pos..];
+                let mut offset = last_pos;
+                if let Some(rest) = word.strip_prefix('\'') {
+                    word = rest;
+                    offset += 1;
+                }
+                Some(CompletionPrefix {
+                    word: word.to_string(),
+                    offset,
+                    in_string: state == State::StringLiteral,
+                })
+            }
+        };
+        t.push_raw(String::new(), n, TokenType::EndOfInput);
+        return Ok((t.tokens, prefix));
+    }
+    if mode == Mode::Highlight {
+        match state {
+            State::SingleLineComment | State::MultiLineComment => t.push(last_pos, n, None, true)?,
+            State::StringLiteral | State::DollarQuotedString => {
+                t.push(last_pos, n, Some(TokenType::StringLiteral), true)?
+            }
+            State::QuotedIdentifier => t.push(last_pos, n, Some(TokenType::Identifier), true)?,
+            _ => {}
+        }
+    }
     match state {
+        State::SingleLineComment
+        | State::MultiLineComment
+        | State::StringLiteral
+        | State::QuotedIdentifier
+        | State::DollarQuotedString
+            if mode == Mode::Highlight => {}
         State::SingleLineComment => {}
         State::MultiLineComment => t.push(last_pos, n, None, true)?,
         State::Operator => t.push_operator(last_pos, n)?,
@@ -393,7 +492,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
         _ => {}
     }
     t.push_raw(String::new(), n, TokenType::EndOfInput);
-    Ok(t.tokens)
+    Ok((t.tokens, None))
 }
 
 #[cfg(test)]
