@@ -74,7 +74,36 @@ pub mod udf {
 }
 
 mod arrow_export;
-pub use arrow_export::{arrow_schema, arrow_type, record_batches};
+
+/// What [`Connection::query_arrow_stream`] gives: the result's schema, then its rows.
+#[derive(Debug)]
+pub enum ArrowStreamItem {
+    Schema(arrow::datatypes::SchemaRef),
+    Batch(arrow::record_batch::RecordBatch),
+}
+
+/// A [`StreamItem`] reader that hands `on_item` the schema and a record batch per chunk.
+fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl FnMut(StreamItem) -> Result<()> {
+    let mut columns: Option<(arrow::datatypes::SchemaRef, Vec<LogicalType>)> = None;
+    move |item| match item {
+        StreamItem::Columns { names, types } => {
+            let schema = std::sync::Arc::new(arrow_schema_of(&names, &types));
+            on_item(ArrowStreamItem::Schema(schema.clone()))?;
+            columns = Some((schema, types));
+            Ok(())
+        }
+        StreamItem::Chunk(mut chunk) => {
+            let Some((schema, types)) = &columns else {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "a result chunk came before its columns",
+                ));
+            };
+            on_item(ArrowStreamItem::Batch(chunk_batch(&mut chunk, schema, types)?))
+        }
+    }
+}
+pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, record_batches};
 mod relation;
 pub use relation::{JoinKind, Relation};
 
@@ -275,6 +304,26 @@ impl Connection {
     pub fn query_arrow(&mut self, sql: &str, batch_rows: usize) -> Result<Vec<arrow::record_batch::RecordBatch>> {
         let result = self.query(sql)?;
         record_batches(&result, batch_rows)
+    }
+
+    /// [`Self::query_stream`] as Arrow: `on_item` gets the schema of the last statement's result
+    /// ([`ArrowStreamItem::Schema`], once), then a record batch per chunk of its rows, converted from the
+    /// chunk's typed vectors ([`chunk_batch`]). A SELECT's batches come while it runs.
+    pub fn query_arrow_stream(&mut self, sql: &str, on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> Result<()> {
+        let mut on_chunk = arrow_stream(on_item);
+        self.context.query_stream(sql, &mut on_chunk)
+    }
+
+    /// [`Self::query_arrow_stream`] for a prepared statement, with values for its parameters `1`, `2`, ...
+    pub fn execute_arrow_stream(
+        &mut self,
+        statement: &PreparedStatement,
+        values: &[Value],
+        on_item: impl FnMut(ArrowStreamItem) -> Result<()>,
+    ) -> Result<()> {
+        let mut on_chunk = arrow_stream(on_item);
+        self.context
+            .execute_prepared_stream(&statement.data, values, &mut on_chunk)
     }
 
     /// Runs `sql` and gives `on_item` the columns of the last statement's result ([`StreamItem::Columns`], once),
