@@ -24,6 +24,7 @@ fn test_config() -> Config {
         plaintext: true,
         limits: Limits::default(),
         http: None,
+        shutdown_grace_ms: 5_000,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),
@@ -628,4 +629,217 @@ async fn metrics_count_refused_clients_and_rejected_queries() {
     );
     assert_eq!(sample(&metrics, "pintail_queries_total{outcome=\"rejected\"}"), 1.0);
     assert_eq!(sample(&metrics, "pintail_queries_queued"), 0.0);
+}
+
+/// A new empty directory for database files, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pintail-server-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The rows of `sql` on the database file `path`, opened as the server left it.
+fn rows_in_file(path: &std::path::Path, sql: &str) -> Vec<String> {
+    let database = pintail::Database::open(path, false).unwrap();
+    let mut connection = database.connect().unwrap();
+    let result = connection.query(sql).unwrap();
+    (0..result.row_count())
+        .map(|row| result.value(0, row).try_to_string().unwrap())
+        .collect()
+}
+
+/// Whether the WAL next to `path` holds nothing, as after a checkpoint.
+fn wal_is_empty(path: &std::path::Path) -> bool {
+    let wal = PathBuf::from(format!("{}.wal", path.display()));
+    std::fs::metadata(wal).map_or(true, |metadata| metadata.len() == 0)
+}
+
+#[tokio::test]
+async fn shutdown_closes_the_sessions_left_and_checkpoints_the_databases() {
+    let dir = TempDir::new("shutdown");
+    let mut config = test_config();
+    config.data_dir = Some(dir.0.clone());
+    let (server, address) = start_server(config).await;
+    let http_address = start_http(&server).await;
+    let writer = connect(address).await;
+    writer
+        .batch_execute("CREATE TABLE t AS SELECT i FROM range(1000) r(i); INSERT INTO t VALUES (1000)")
+        .await
+        .unwrap();
+    let open_transaction = connect(address).await;
+    open_transaction
+        .batch_execute("BEGIN; INSERT INTO t VALUES (-1)")
+        .await
+        .unwrap();
+
+    // the committed changes are in the WAL until the checkpoint
+    let file = dir.0.join("sales.db");
+    assert!(!wal_is_empty(&file));
+    let started = Instant::now();
+    let report = server.shutdown(Duration::from_millis(300)).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "it waits for the sessions"
+    );
+    assert_eq!(report.sessions_closed, 2, "{report:?}");
+    assert!(report.queries_ended);
+    assert_eq!(report.databases, ["sales"]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    // the sessions are gone, no client gets in, and the server says it is not ready
+    assert!(writer.simple_query("SELECT 1").await.is_err());
+    assert!(connect_as(address, "alice", PASSWORD, "sales").await.is_err());
+    let (status, body) = http(http_address, "GET", "/readyz").await;
+    assert_eq!((status, body.as_str()), (503, "not ready: shutting down\n"));
+
+    // the file holds what was committed, not the open transaction, and needs no WAL
+    assert!(wal_is_empty(&file));
+    assert_eq!(
+        rows_in_file(&file, "SELECT count(*) || ' ' || min(i) || ' ' || max(i) FROM t"),
+        ["1001 0 1000"]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_lets_sessions_that_end_in_the_grace_period_go_on_their_own() {
+    let (server, address) = start_server(test_config()).await;
+    let client = connect(address).await;
+    let leaving = tokio::spawn(async move {
+        assert_eq!(simple_rows(&client, "SELECT 5").await, [[Some("5".to_string())]]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+    });
+    let started = Instant::now();
+    let report = server.shutdown(Duration::from_secs(20)).await;
+    leaving.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it waited for the grace period: {report:?}"
+    );
+    assert_eq!(report.sessions_closed, 0);
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_the_queries_still_running() {
+    let (server, address) = start_server(test_config()).await;
+    let client = connect(address).await;
+    let running = tokio::spawn(async move {
+        client
+            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
+            .await
+            .is_err()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    let report = server.shutdown(Duration::from_millis(100)).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(report.queries_ended, "{report:?}");
+    assert_eq!(report.sessions_closed, 1);
+    assert!(running.await.unwrap());
+    assert_eq!(sample(&server.render_metrics(), "pintail_queries_running"), 0.0);
+}
+
+#[tokio::test]
+async fn the_healthcheck_command_asks_readyz() {
+    let (server, _) = start_server(test_config()).await;
+    let http_address = start_http(&server).await;
+    let healthcheck = move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_pintail-server"))
+            .args(["healthcheck", "--address", &http_address.to_string()])
+            .output()
+            .unwrap()
+    };
+    let ready = tokio::task::spawn_blocking(healthcheck).await.unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+    assert_eq!(String::from_utf8_lossy(&ready.stdout), "ready\n");
+    server.shutdown(Duration::ZERO).await;
+    let stopping = tokio::task::spawn_blocking(healthcheck).await.unwrap();
+    assert!(!stopping.status.success());
+    assert!(
+        String::from_utf8_lossy(&stopping.stderr).contains("503 not ready: shutting down"),
+        "{stopping:?}"
+    );
+}
+
+/// The server binary, stopped with SIGTERM as `docker stop` does: it closes its sessions, checkpoints and exits 0.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_stops_the_server_binary_cleanly() {
+    let dir = TempDir::new("sigterm");
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (port, http_port) = (free_port(), free_port());
+    let (salt, salted) = hash_password(PASSWORD);
+    let config = format!(
+        "listen = \"127.0.0.1:{port}\"\nplaintext = true\ndata_dir = {:?}\nshutdown_grace_ms = 200\n\
+         [http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+         [[users]]\nname = \"alice\"\nsalt = \"{}\"\nsalted_password = \"{}\"\ndatabases = [\"sales\"]\n",
+        dir.0.display().to_string(),
+        to_hex(&salt),
+        to_hex(&salted)
+    );
+    let config_path = dir.0.join("server.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pintail-server"))
+        .args(["serve", "--config"])
+        .arg(&config_path)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let started = Instant::now();
+    let client = loop {
+        match connect_as(address, "alice", PASSWORD, "sales").await {
+            Ok(client) => break client,
+            Err(error) if started.elapsed() < Duration::from_secs(20) => {
+                let _ = error;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("the server did not start: {error}"),
+        }
+    };
+    client
+        .batch_execute("CREATE TABLE kept AS SELECT 42 AS answer")
+        .await
+        .unwrap();
+    let pid = child.id().unwrap().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the server stops")
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(
+        log.contains("closed 1 sessions") && log.contains("checkpointed and closed sales"),
+        "{log}"
+    );
+    let file = dir.0.join("sales.db");
+    assert!(wal_is_empty(&file));
+    assert_eq!(rows_in_file(&file, "SELECT answer FROM kept"), ["42"]);
 }

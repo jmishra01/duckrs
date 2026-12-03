@@ -2,8 +2,10 @@
 
 use clap::{Parser, Subcommand};
 use pintail_server::{Config, Server, config};
-use std::io::BufRead;
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -24,6 +26,16 @@ enum Command {
         #[arg(long, short)]
         config: PathBuf,
     },
+    /// Asks a running server's HTTP listener whether it is ready (`/readyz`); exits 0 if so, 1 if not. For container
+    /// health checks, which have no curl.
+    Healthcheck {
+        /// The server's configuration file, whose `[http] listen` is asked.
+        #[arg(long, short, conflicts_with = "address")]
+        config: Option<PathBuf>,
+        /// The address of the HTTP listener (default 127.0.0.1:9187).
+        #[arg(long)]
+        address: Option<SocketAddr>,
+    },
     /// Reads a password from standard input and prints the `[[users]]` entry that lets `name` log in with it.
     HashPassword {
         /// The user's name.
@@ -39,6 +51,7 @@ fn main() {
     let result = match args.command {
         Command::Serve { config } => serve(&config),
         Command::HashPassword { name, databases } => hash_password(&name, databases),
+        Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
     };
     if let Err(error) = result {
         eprintln!("pintail-server: {error}");
@@ -46,7 +59,7 @@ fn main() {
     }
 }
 
-fn serve(path: &std::path::Path) -> Result<(), String> {
+fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
     if config.users.is_empty() {
         return Err(format!("{}: no [[users]], so nobody could log in", path.display()));
@@ -80,21 +93,117 @@ fn serve(path: &std::path::Path) -> Result<(), String> {
             }
             None => None,
         };
+        // the operations endpoints keep answering while the server stops, so `/readyz` tells it
         let operations = async {
             match http {
                 Some(listener) => pintail_server::http::serve(server.clone(), listener).await,
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
-            served = server.clone().serve(listener) => served.map_err(|error| error.to_string()),
-            served = operations => served.map_err(|error| format!("http: {error}")),
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("pintail-server: stopping");
-                Ok(())
+        let serving = server.clone().serve(listener);
+        let stopped = async {
+            stop_signal().await?;
+            let grace = Duration::from_millis(config.shutdown_grace_ms);
+            eprintln!(
+                "pintail-server: stopping; {} sessions have {} ms to end",
+                server.session_count(),
+                grace.as_millis()
+            );
+            tokio::select! {
+                report = server.shutdown(grace) => {
+                    if report.sessions_closed > 0 {
+                        eprintln!("pintail-server: closed {} sessions", report.sessions_closed);
+                    }
+                    if !report.queries_ended {
+                        eprintln!("pintail-server: some interrupted queries had not ended by the checkpoint");
+                    }
+                    if !report.databases.is_empty() {
+                        eprintln!("pintail-server: checkpointed and closed {}", report.databases.join(", "));
+                    }
+                    for (name, error) in &report.errors {
+                        eprintln!("pintail-server: checkpoint of {name} failed: {error}");
+                    }
+                    if report.errors.is_empty() { Ok(()) } else { Err("stopped with errors".to_string()) }
+                }
+                // a second signal stops at once
+                _ = stop_signal() => Err("stopped without waiting".to_string()),
             }
+        };
+        tokio::pin!(serving, operations, stopped);
+        let failure = tokio::select! {
+            served = &mut serving => match served {
+                // `serve` ends without an error only once shutdown has started: let it finish
+                Ok(()) => return stopped.await,
+                Err(error) => format!("listener: {error}"),
+            },
+            served = &mut operations => format!("http: {}", served.err().map_or("ended".into(), |e| e.to_string())),
+            done = &mut stopped => return done,
+        };
+        // a listener failed: stop as a signal would, so the databases are still checkpointed
+        eprintln!("pintail-server: {failure}; stopping");
+        let report = server.shutdown(Duration::from_millis(config.shutdown_grace_ms)).await;
+        for (name, error) in &report.errors {
+            eprintln!("pintail-server: checkpoint of {name} failed: {error}");
         }
+        Err(failure)
     })
+}
+
+/// SIGTERM (what `docker stop` and Kubernetes send) or SIGINT (Ctrl-C).
+async fn stop_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            interrupted = tokio::signal::ctrl_c() => interrupted.map_err(|error| error.to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(|error| error.to_string())
+}
+
+/// `GET /readyz` of the HTTP listener of `config`, or at `address`.
+fn healthcheck(config: Option<&Path>, address: Option<SocketAddr>) -> Result<(), String> {
+    let mut address = match (config, address) {
+        (Some(path), _) => {
+            Config::load(path)?
+                .http
+                .ok_or_else(|| format!("{}: no [http] section to ask", path.display()))?
+                .listen
+        }
+        (None, Some(address)) => address,
+        (None, None) => SocketAddr::from(([127, 0, 0, 1], 9187)),
+    };
+    // a listener on every address is reached on this machine's own
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let timeout = Duration::from_secs(3);
+    let mut socket = TcpStream::connect_timeout(&address, timeout).map_err(|error| format!("{address}: {error}"))?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    socket
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .map_err(|error| format!("{address}: {error}"))?;
+    let mut response = String::new();
+    socket
+        .read_to_string(&mut response)
+        .map_err(|error| format!("{address}: {error}"))?;
+    let status = response.split(' ').nth(1).unwrap_or_default();
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body).trim();
+    if status == "200" {
+        println!("{body}");
+        Ok(())
+    } else {
+        Err(format!("{address}: {status} {body}"))
+    }
 }
 
 fn hash_password(name: &str, databases: Vec<String>) -> Result<(), String> {
