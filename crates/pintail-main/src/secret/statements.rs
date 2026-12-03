@@ -318,6 +318,7 @@ impl ClientContext {
         chunk.append_row(&[Value::boolean(true)])?;
         collection.append(&chunk);
         Ok(MaterializedQueryResult {
+            memory: None,
             names: vec!["Success".to_string()],
             types,
             collection,

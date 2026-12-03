@@ -78,6 +78,7 @@ fn project(
         collection.append(&part);
     }
     Ok(MaterializedQueryResult {
+        memory: None,
         names,
         types,
         collection,
@@ -492,6 +493,7 @@ impl ClientContext {
             chunk.append_row(&[Value::bigint(count)])?;
             collection.append(&chunk);
             return Ok(MaterializedQueryResult {
+                memory: None,
                 names: vec!["Count".into()],
                 types,
                 collection,
