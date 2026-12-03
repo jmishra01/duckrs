@@ -51,7 +51,8 @@ fn check(database: &Database) {
                     format!("{groups}, ")
                 };
                 for value in ["big", "i32", "i16", "nulls", "cents"] {
-                    let fast = format!("SELECT {keys}sum({value}), count({value}), count(*) FROM t WHERE {filter} {by}");
+                    let fast =
+                        format!("SELECT {keys}sum({value}), count({value}), count(*) FROM t WHERE {filter} {by}");
                     let slow = format!(
                         "SELECT {keys}sum({value}::HUGEINT), count({value}), count(*) FROM t WHERE {filter} {by}"
                     );

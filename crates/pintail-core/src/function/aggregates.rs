@@ -1940,7 +1940,10 @@ pub struct ClusteredRows {
 enum ClusteredLayout {
     /// the group of each row
     Direct(Vec<u8>),
-    Sorted { order: Vec<u32>, bounds: Vec<u32> },
+    Sorted {
+        order: Vec<u32>,
+        bounds: Vec<u32>,
+    },
 }
 
 impl ClusteredRows {
@@ -2057,7 +2060,11 @@ fn direct_sums<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, ids
         (_, Some(indices)) => {
             for (n, groups) in runs.by_ref().enumerate() {
                 for bank in 0..DIRECT_BANKS {
-                    add(groups[bank], bank, data[indices[n * DIRECT_BANKS + bank] as usize].into());
+                    add(
+                        groups[bank],
+                        bank,
+                        data[indices[n * DIRECT_BANKS + bank] as usize].into(),
+                    );
                 }
             }
             let base = ids.len() - runs.remainder().len();
@@ -2136,7 +2143,11 @@ fn clustered_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, r
 /// The sum of the values of rows `0..count`, positions in `data` through `sel`: as [`clustered_sum`], in 64 bits
 /// where every value is small enough that they can't overflow it, and in 128 otherwise.
 fn selected_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, count: usize) -> i128 {
-    let wide = || (0..count).map(|row| i128::from(Into::<i64>::into(data[sel.get(row)]))).sum();
+    let wide = || {
+        (0..count)
+            .map(|row| i128::from(Into::<i64>::into(data[sel.get(row)])))
+            .sum()
+    };
     if count > STANDARD_VECTOR_SIZE {
         return wide();
     }
@@ -2590,7 +2601,11 @@ impl AggregateFunction {
             return Ok(false);
         }
         let u = input.to_unified(count);
-        if !u.validity.all_valid() || !states.iter().all(|state| matches!(state, AggregateState::Integer { .. })) {
+        if !u.validity.all_valid()
+            || !states
+                .iter()
+                .all(|state| matches!(state, AggregateState::Integer { .. }))
+        {
             return Ok(false);
         }
         let added = match input.physical_type() {

@@ -415,7 +415,10 @@ fn word_type(physical: PhysicalType) -> bool {
 
 /// The [`JoinKey::Word`] of each row of `vector`, or `None` for a NULL.
 fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
-    words_of(vector, count).into_iter().map(|word| word.map(JoinKey::Word)).collect()
+    words_of(vector, count)
+        .into_iter()
+        .map(|word| word.map(JoinKey::Word))
+        .collect()
 }
 
 /// The [`JoinKey::Pair`] of each row of `first` and `second`, or `None` where either is NULL.
@@ -436,10 +439,7 @@ fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
             (0..count)
                 .map(|row| {
                     let index = format.sel.get(row);
-                    format
-                        .validity
-                        .is_valid(index)
-                        .then(|| data[index] as u64)
+                    format.validity.is_valid(index).then(|| data[index] as u64)
                 })
                 .collect()
         }};
