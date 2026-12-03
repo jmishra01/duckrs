@@ -135,8 +135,9 @@ pub fn unary_pure<A: NativeType, R: NativeType>(input: &Vector, result: &mut Vec
         && let Some(indices) = dictionary.indices()
         && indices.len() >= count
     {
-        let entries = indices[..count].iter().max().map_or(0, |&max| max as usize + 1);
-        if entries <= count {
+        // a fold of `max`, which vectorizes; `Iterator::max` keeps the position of the largest, a row at a time
+        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        if count > 0 && entries <= count {
             let mut values = Vector::new(result.logical_type().clone(), entries.max(1));
             unary(child, &mut values, entries, &f);
             values.slice(dictionary, count);

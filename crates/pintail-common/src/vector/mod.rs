@@ -505,7 +505,12 @@ impl Vector {
             Repr::Flat(f) => UnifiedFormat::from_flat(f, self.physical_type(), SelectionVector::Identity),
             Repr::Constant(f) => UnifiedFormat::from_flat(f, self.physical_type(), SelectionVector::Zero),
             Repr::Dictionary { sel, child } => {
-                let child_count = (0..count).map(|i| sel.get(i) + 1).max().unwrap_or(0);
+                // a flat or constant child is the same whatever its count: the pass for it is spared, once per
+                // aggregate of each chunk of a filtered scan
+                let child_count = match child.repr {
+                    Repr::Flat(_) | Repr::Constant(_) => 0,
+                    _ => (0..count).map(|i| sel.get(i) + 1).max().unwrap_or(0),
+                };
                 let mut unified = child.to_unified(child_count);
                 unified.sel = unified.sel.compose(sel, count);
                 unified
