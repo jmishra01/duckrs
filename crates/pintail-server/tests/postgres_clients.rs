@@ -445,6 +445,10 @@ async fn a_query_past_max_running_queries_waits_its_turn() {
     let address = start_with(config).await;
     let busy = connect(address).await;
     let other = connect(address).await;
+    // a session opens on its first statement: open both before the timing starts
+    for client in [&busy, &other] {
+        simple_rows(client, "SELECT 0").await;
+    }
     let cancel = busy.cancel_token();
     let long = tokio::spawn(async move {
         busy.simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
@@ -601,6 +605,10 @@ async fn metrics_count_refused_clients_and_rejected_queries() {
     let busy = connect_tls(address, "require").await.unwrap();
     let other = connect_tls(address, "require").await.unwrap();
     assert!(connect_tls(address, "require").await.is_err());
+    // a session opens on its first statement: open both before the timing starts
+    for client in [&busy, &other] {
+        simple_rows(client, "SELECT 0").await;
+    }
     let cancel = busy.cancel_token();
     let long = tokio::spawn(async move {
         busy.simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
@@ -1049,5 +1057,130 @@ async fn execute_with_max_rows_sends_a_result_in_parts() {
     assert_eq!(
         simple_rows(&client, "SELECT count(*) FROM kept").await,
         [[Some("1".to_string())]]
+    );
+}
+
+/// Fails the test with `error`, which `query` ran into under `protocol`.
+fn failed<T>(protocol: &str, query: &str, error: tokio_postgres::Error) -> T {
+    let message = error
+        .as_db_error()
+        .map_or_else(|| error.to_string(), |db| db.message().to_string());
+    panic!("{protocol}: {query}\n{message}")
+}
+
+/// The catalog queries of psql, pgjdbc, SQLAlchemy and DBeaver (`tests/catalog_queries.sql`) run, and are described
+/// by the extended protocol; and they say what Postgres would about the tables they look at.
+#[tokio::test]
+async fn catalog_queries_of_postgres_clients_run() {
+    let address = start().await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer VARCHAR NOT NULL, total DECIMAL(10,2) DEFAULT 0, \
+             placed DATE); CREATE INDEX orders_placed ON orders (placed); \
+             CREATE VIEW big AS SELECT * FROM orders WHERE total > 100; CREATE SCHEMA hr; \
+             CREATE TABLE hr.staff (name VARCHAR); CREATE SEQUENCE seq1",
+        )
+        .await
+        .unwrap();
+    let oid = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone().unwrap();
+    let relation = |name: &'static str| {
+        let client = &client;
+        async move {
+            oid(simple_rows(
+                client,
+                &format!("SELECT oid FROM pg_catalog.pg_class WHERE relname = '{name}'"),
+            )
+            .await)
+        }
+    };
+    let oids = [
+        ("__ORDERS__", relation("orders").await),
+        ("__BIG__", relation("big").await),
+        ("__SEQ1__", relation("seq1").await),
+        (
+            "__MAIN__",
+            oid(simple_rows(
+                &client,
+                "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'main'",
+            )
+            .await),
+        ),
+    ];
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    let mut count = 0;
+    for block in queries.split("\n-- next\n") {
+        let mut query: String = block
+            .lines()
+            .filter(|line| !line.starts_with("-- "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if query.trim().is_empty() {
+            continue;
+        }
+        for (placeholder, oid) in &oids {
+            query = query.replace(placeholder, oid);
+        }
+        client
+            .simple_query(&query)
+            .await
+            .unwrap_or_else(|error| failed("simple", &query, error));
+        // the extended protocol describes the result first, which goes another way through the server
+        client
+            .prepare(query.trim().trim_end_matches(';'))
+            .await
+            .unwrap_or_else(|error| failed("prepare", &query, error));
+        count += 1;
+    }
+    assert!(count > 70, "{count} queries");
+
+    // what psql's \dt, \l and \d show
+    let tables = simple_rows(
+        &client,
+        "SELECT n.nspname, c.relname, pg_catalog.pg_get_userbyid(c.relowner) FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','') \
+         AND n.nspname <> 'pg_catalog' AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 1, 2",
+    )
+    .await;
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        tables,
+        [
+            [some("hr"), some("staff"), some("pintail")],
+            [some("main"), some("orders"), some("pintail")]
+        ]
+    );
+    assert_eq!(
+        simple_rows(&client, "SELECT d.datname FROM pg_catalog.pg_database d ORDER BY 1").await,
+        [[some("sales")]]
+    );
+    assert_eq!(
+        simple_rows(&client, "SELECT current_database(), current_catalog").await,
+        [[some("sales"), some("sales")]]
+    );
+    let version = simple_rows(&client, "SELECT pg_catalog.version()").await;
+    assert!(
+        version[0][0]
+            .as_ref()
+            .unwrap()
+            .starts_with("PostgreSQL 16.0 (PintailDB "),
+        "{version:?}"
+    );
+    assert_eq!(
+        simple_rows(
+            &client,
+            &format!("SELECT pg_catalog.pg_get_viewdef({}, true)", oids[1].1)
+        )
+        .await,
+        [[some("SELECT * FROM orders WHERE (total > 100);")]]
+    );
+    assert_eq!(
+        simple_rows(
+            &client,
+            "SELECT 'orders'::regclass = 'main.orders'::pg_catalog.regclass, quote_ident('Mixed')"
+        )
+        .await,
+        [[some("t"), some("\"Mixed\"")]]
     );
 }
