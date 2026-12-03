@@ -16,9 +16,62 @@ use parking_lot::{Mutex, RwLock};
 use pintail_common::memory_tag::{MEMORY_TAG_COUNT, MemoryInformation, MemoryTag, MemoryUsage};
 use pintail_common::string_util::bytes_to_human_readable;
 use pintail_common::{Error, ErrorKind, Result};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+
+/// Memory that C++ keeps in blocks of the buffer manager, which it writes to a temporary file when the pool needs
+/// room, and that Pintail keeps in memory regardless: the rows of an in-memory table, those an operator keeps
+/// without spilling, a result. It counts in memory while the pool has room for it within the limit it is set with,
+/// and counts as offloaded (`temporary_storage_bytes`) past that, or once something that has to be in memory needs
+/// the room ([`BufferPool::try_reserve_within`]). So the pool reports it, and leaves the room to what C++ would have
+/// given it to, rather than fail a query that C++ runs.
+#[derive(Debug)]
+pub struct Offloadable {
+    pool: Arc<BufferPool>,
+    id: u64,
+    tag: MemoryTag,
+    bytes: usize,
+}
+
+static NEXT_OFFLOADABLE: AtomicU64 = AtomicU64::new(0);
+
+impl Offloadable {
+    pub fn new(pool: Arc<BufferPool>, tag: MemoryTag) -> Self {
+        Self {
+            pool,
+            id: NEXT_OFFLOADABLE.fetch_add(1, Ordering::Relaxed),
+            tag,
+            bytes: 0,
+        }
+    }
+
+    /// It takes `bytes` now, in memory as far as the pool has room for them within `limit`.
+    pub fn set(&mut self, bytes: usize, limit: usize) {
+        self.bytes = bytes;
+        self.pool.set_offloadable(self.id, self.tag, bytes, limit);
+    }
+
+    /// What it takes, in memory or offloaded.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The part of the limit that operators may hold (`MAXIMUM_MEMORY_LIMIT_RATIO`), which leaves the rest for
+    /// the blocks that scans pin: the limit to [`Self::set`] with.
+    pub fn operators_limit(&self) -> usize {
+        (self.pool.max_memory() as f64 * super::temporary_memory_manager::MAXIMUM_MEMORY_LIMIT_RATIO) as usize
+    }
+}
+
+impl Drop for Offloadable {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.pool.set_offloadable(self.id, self.tag, 0, 0);
+        }
+    }
+}
 
 /// `BufferPool`
 #[derive(Debug)]
@@ -41,6 +94,9 @@ pub struct BufferPool {
     temporary_memory: Arc<TemporaryMemoryManager>,
     /// `ConnectionManager::GetConnectionCount` of the instance, as its last query saw it
     connections: AtomicUsize,
+    /// what C++ keeps in blocks it can write to a temporary file and Pintail can't (in-memory tables, kept rows of
+    /// operators, results), by [`Offloadable`]: its tag, what is counted in memory and what counts as offloaded
+    offloadable: Mutex<HashMap<u64, (MemoryTag, usize, usize)>>,
 }
 
 impl BufferPool {
@@ -55,6 +111,7 @@ impl BufferPool {
             temporary_directory: RwLock::default(),
             temporary_memory: Arc::default(),
             connections: AtomicUsize::new(1),
+            offloadable: Mutex::default(),
         })
     }
 
@@ -77,8 +134,8 @@ impl BufferPool {
     /// held is over it, the limit is still taken, and what is held goes back under it as it is let go.
     pub fn set_limit(&self, bytes: usize) {
         let old = self.max_memory.swap(bytes, Ordering::Relaxed);
-        if bytes < old {
-            self.evict_blocks(0, bytes);
+        if bytes < old && !self.evict_blocks(0, bytes) {
+            self.offload(0, bytes);
         }
     }
 
@@ -159,7 +216,51 @@ impl BufferPool {
             return true;
         }
         self.evict_blocks(bytes, limit);
-        self.try_add(tag, bytes, limit)
+        if self.try_add(tag, bytes, limit) {
+            return true;
+        }
+        self.offload(bytes, limit) && self.try_add(tag, bytes, limit)
+    }
+
+    /// [`Offloadable::set`].
+    fn set_offloadable(&self, id: u64, tag: MemoryTag, bytes: usize, limit: usize) {
+        let mut offloadable = self.offloadable.lock();
+        let (_, resident, offloaded) = offloadable.remove(&id).unwrap_or((tag, 0, 0));
+        self.release(tag, resident);
+        self.remove_evicted(tag, offloaded as u64);
+        let room = limit.saturating_sub(self.used_memory());
+        let mut resident = bytes.min(room);
+        if resident > 0 && !self.try_add(tag, resident, limit) {
+            resident = 0;
+        }
+        let offloaded = bytes - resident;
+        self.add_evicted(tag, offloaded as u64);
+        if bytes > 0 {
+            offloadable.insert(id, (tag, resident, offloaded));
+        }
+    }
+
+    /// `EvictBlocks` of the blocks C++ could write to a temporary file ([`Offloadable`]): what they count in memory
+    /// goes to what they count as offloaded until `bytes` more fit within `limit`. False if they had nothing to give.
+    fn offload(&self, bytes: usize, limit: usize) -> bool {
+        let mut offloadable = self.offloadable.lock();
+        let mut moved = false;
+        for (tag, resident, offloaded) in offloadable.values_mut() {
+            let over = (self.used_memory() + bytes).saturating_sub(limit);
+            if over == 0 {
+                break;
+            }
+            let take = over.min(*resident);
+            if take == 0 {
+                continue;
+            }
+            self.release(*tag, take);
+            self.add_evicted(*tag, take as u64);
+            *resident -= take;
+            *offloaded += take;
+            moved = true;
+        }
+        moved
     }
 
     /// [`Self::try_reserve_within`] the limit.

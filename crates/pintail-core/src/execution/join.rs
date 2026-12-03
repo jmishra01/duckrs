@@ -646,8 +646,10 @@ impl JoinBuild {
         }
     }
 
-    /// Copies the chunks that came in into `columns`, each column on a thread of its own when there are many rows.
-    fn materialize(&mut self) {
+    /// Copies the chunks that came in into `columns`, each column on a thread of its own when there are many rows
+    /// and `parallel`. Not while threads sink: a thread waiting for the copies may take up another sink's task,
+    /// which waits for the build this thread holds.
+    fn materialize(&mut self, parallel: bool) {
         let rows: usize = self
             .pending
             .first()
@@ -666,7 +668,7 @@ impl JoinBuild {
             }
         };
         let pending: Vec<_> = self.pending.iter_mut().map(std::mem::take).collect();
-        if rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
+        if !parallel || rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
             for (target, sources) in self.columns.iter_mut().zip(pending) {
                 copy(target, sources);
             }
@@ -1366,7 +1368,7 @@ impl PhysicalJoin {
     /// Writes the largest partitions in memory to their files, about half of the rows with keys,
     /// and keeps the rest of the build rows in their order.
     fn spill_partitions(&self, build: &mut JoinBuild, spill: &JoinSpill) -> Result<()> {
-        build.materialize();
+        build.materialize(false);
         build.settle_keys();
         if !build.partitioned {
             for (key, row) in std::mem::take(&mut build.keys[0]) {
@@ -1430,7 +1432,7 @@ impl PhysicalJoin {
 
     /// The build side, done.
     fn finish_build(build: &mut JoinBuild, threads: usize, total_count: usize, has_null_key: bool) -> FinishedBuild {
-        build.materialize();
+        build.materialize(true);
         let count = build.count;
         let keys = std::mem::take(&mut build.keys);
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
