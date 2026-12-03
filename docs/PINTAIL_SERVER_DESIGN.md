@@ -68,8 +68,25 @@ clients for free. Costs:
 - Catalog queries: BI tools query `pg_catalog` and `information_schema`. DuckDB already has a
   `pg_catalog` compatibility layer; check how much of it Pintail has before promising tool support.
 
-**Arrow Flight SQL** second: results are already columnar, and `pintail` already has
-`arrow_export.rs` / `Connection::query_arrow`, so batches go out with almost no conversion.
+**Arrow Flight SQL** second: results are already columnar. Phase 199 made `arrow_export.rs`
+convert a chunk's typed vectors to a record batch (`chunk_batch`; nested types still go value by
+value) and added `Connection::query_arrow_stream`, which gives a batch per chunk while the query
+runs.
+
+Flight SQL as built (phase 200, `[flight] listen`, `src/flight.rs`, on `tonic` with the `[tls]`
+certificate):
+- **Login:** the handshake takes HTTP Basic credentials of a `[[users]]` entry, checked against its
+  SCRAM salted password, and the database from a `database` header (or the user's only one). It
+  opens a session (a connection, one of `max_connections`) and answers with a bearer token, which
+  every later call sends. A session unused for `session_idle_secs` (600) is closed.
+- **Queries:** `GetFlightInfo(CommandStatementQuery)` prepares the statement for its schema and
+  gives a ticket holding the SQL; `DoGet` runs it under `max_running_queries` and streams a batch
+  per chunk. A client that stops reading interrupts the query.
+- **Updates:** `DoPut(CommandStatementUpdate)` returns the rows changed.
+- Statements are counted in `/metrics` and logged as the Postgres ones are; shutdown ends idle
+  sessions at once and interrupts running ones.
+- **Not yet:** prepared statements, the metadata commands (`GetCatalogs`, `GetTables`,
+  `GetSqlInfo`, ...), transactions and `CancelFlightInfo`.
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -214,7 +231,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
