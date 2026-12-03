@@ -8,18 +8,23 @@
 FROM rust:1.95-slim-trixie AS build
 # the compile jobs: all cores when empty
 ARG JOBS=
+# The binary's debug information: none by default, which keeps a panic's function names but not its file lines.
+# --build-arg DEBUG=line-tables-only keeps the lines too, as `cargo build --release` does, for some 300 MB more.
+ARG DEBUG=none
 WORKDIR /src
 COPY . .
 # the caches keep the crates downloaded and the build between image builds
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
+    CARGO_PROFILE_RELEASE_DEBUG=$DEBUG \
+    CARGO_PROFILE_RELEASE_STRIP=$([ "$DEBUG" = none ] && echo debuginfo || echo none) \
     cargo build --release --locked -p pintail-server ${JOBS:+-j $JOBS} \
  && cp target/release/pintail-server /usr/local/bin/pintail-server
 
 FROM debian:13-slim
 RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/pintail pintail \
- && mkdir -p /var/lib/pintail /etc/pintail/tls \
- && chown pintail:pintail /var/lib/pintail
+ && mkdir -p /var/lib/pintail /var/backups/pintail /etc/pintail/tls \
+ && chown pintail:pintail /var/lib/pintail /var/backups/pintail
 COPY --from=build /usr/local/bin/pintail-server /usr/local/bin/pintail-server
 COPY crates/pintail-server/docker/pintail-server.toml /etc/pintail/pintail-server.example.toml
 USER pintail
