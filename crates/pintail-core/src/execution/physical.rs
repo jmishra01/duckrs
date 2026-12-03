@@ -30,6 +30,7 @@ use crate::planner::logical::{
 };
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::sort_key::{
     NullOrder, OrderModifiers, OrderType, RowKey, RowKeyMap, RowKeySet, create_row_key_buffer, create_row_keys,
@@ -3829,7 +3830,7 @@ impl SpillTarget {
     fn new(level: u32) -> Self {
         Self {
             level,
-            files: PartitionedSpill::new(AGGREGATE_PARTITIONS),
+            files: PartitionedSpill::new(AGGREGATE_PARTITIONS, MemoryTag::HashTable),
         }
     }
 
@@ -4190,7 +4191,7 @@ impl PhysicalAggregate {
         if !state.full {
             state.bytes += self.bytes_of(&inputs.1, known.len());
             let more = state.bytes.saturating_sub(state.reserved);
-            if temporary::current().try_reserve(more) {
+            if temporary::current().try_reserve(MemoryTag::HashTable, more) {
                 state.reserved += more;
                 if let Some(spill) = &self.spill {
                     spill.reserved.fetch_add(more, Ordering::Relaxed);
@@ -4371,7 +4372,7 @@ impl PhysicalAggregate {
         if let Some(target) = &target {
             pending.extend(self.pending_partitions(&mut state, target, false)?);
         }
-        temporary::current().release(state.reserved);
+        temporary::current().release(MemoryTag::HashTable, state.reserved);
         self.finish_ordered(&mut state)?;
         let mut output = Vec::new();
         self.set_output(set, &state, &mut output)?;
@@ -4918,7 +4919,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 if let Some(spill) = &self.spill {
                     spill.spilled.store(false, Ordering::Relaxed);
                     spill.pending.lock().clear();
-                    temporary::current().release(spill.reserved.swap(0, Ordering::Relaxed));
+                    temporary::current().release(MemoryTag::HashTable, spill.reserved.swap(0, Ordering::Relaxed));
                 }
                 *self.output.lock() = output;
                 return Ok(());
@@ -4933,7 +4934,7 @@ impl PhysicalOperator for PhysicalAggregate {
             let pending = self.pending_partitions(&mut states[0], &spill.target, threads)?;
             spill.spilled.store(!pending.is_empty(), Ordering::Relaxed);
             *spill.pending.lock() = pending;
-            temporary::current().release(spill.reserved.swap(0, Ordering::Relaxed));
+            temporary::current().release(MemoryTag::HashTable, spill.reserved.swap(0, Ordering::Relaxed));
         }
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             self.finish_ordered(state)?;

@@ -8,6 +8,7 @@
 
 use super::temporary::{QueryMemory, SpillFile, SpillReader, current, estimated_bytes};
 use crate::storage::log_writer::can_serialize;
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::Result;
 use pintail_common::STANDARD_VECTOR_SIZE;
 use pintail_common::column_data::ColumnDataCollection;
@@ -50,7 +51,7 @@ impl SortSpill {
     ) -> Result<()> {
         let memory = current();
         let bytes = estimated_bytes(chunk);
-        if memory.try_reserve(bytes) {
+        if memory.try_reserve(MemoryTag::OrderBy, bytes) {
             self.reserved += bytes;
             return Ok(());
         }
@@ -59,12 +60,12 @@ impl SortSpill {
         }
         let sorted = sort_collection(data, orders)?;
         *data = ColumnDataCollection::new(data.types().to_vec());
-        let mut run = memory.spill_file()?;
+        let mut run = memory.spill_file(MemoryTag::OrderBy)?;
         for chunk in sorted.chunks() {
             run.write(chunk)?;
         }
         self.runs.push(run);
-        memory.release(std::mem::take(&mut self.reserved));
+        memory.release(MemoryTag::OrderBy, std::mem::take(&mut self.reserved));
         Ok(())
     }
 
@@ -85,7 +86,7 @@ impl SortSpill {
         while runs.len() > MAX_MERGE_WIDTH {
             let rest = runs.split_off(MAX_MERGE_WIDTH);
             let mut merge = Merge::new(std::mem::replace(&mut runs, rest), &types, orders)?;
-            let mut merged = memory.spill_file()?;
+            let mut merged = memory.spill_file(MemoryTag::OrderBy)?;
             while let Some(chunk) = merge.next_chunk()? {
                 merged.write(&chunk)?;
             }
@@ -109,7 +110,7 @@ impl SortSpill {
     }
 
     fn release(&mut self, memory: &Arc<QueryMemory>) {
-        memory.release(std::mem::take(&mut self.reserved));
+        memory.release(MemoryTag::OrderBy, std::mem::take(&mut self.reserved));
     }
 }
 

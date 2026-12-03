@@ -116,6 +116,9 @@ pub struct DatabaseInstance {
     log_manager: pintail_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
+    /// `BufferManager::GetBufferPool`: the memory that `memory_limit` bounds, of all its connections and of
+    /// the databases attached to it, which share it
+    buffer_pool: Arc<storage::buffer_pool::BufferPool>,
     /// `ExternalResourceTypeRegistry` and `ExternalResourcesManager`
     external_resources: external_resources::ExternalResources,
     /// `DatabaseManager::GetNewQueryNumber`: the queries so far
@@ -161,6 +164,8 @@ pub struct AttachOptions {
     pub listed: Vec<(String, String)>,
     /// `ENCRYPTION_KEY` and what goes with it
     pub encryption: Option<storage::encryption::EncryptionRequest>,
+    /// The memory of the database it is attached to, which it takes from too.
+    buffer_pool: Option<Arc<storage::buffer_pool::BufferPool>>,
 }
 
 /// `StorageOptions::SetEncryptionVersion`: the encryption version a new file gets. Version 1 needs v1.5.0, so an
@@ -350,6 +355,10 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
+            // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
+            buffer_pool: storage::buffer_pool::BufferPool::new(
+                pintail_core::execution::temporary::default_memory_limit(),
+            ),
             external_resources: external_resources::ExternalResources::default(),
             query_number: AtomicU64::new(0),
             transaction_number: AtomicU64::new(0),
@@ -529,12 +538,16 @@ impl DatabaseInstance {
             &SettingValues::default(),
         )
         .is_some_and(|value| matches!(value.data(), pintail_common::value::ValueData::Bool(true)));
+        if let Some(pool) = &options.buffer_pool {
+            db.buffer_pool = pool.clone();
+        }
         let buffer = storage::load_database(
             path,
             &db.catalog,
             read_only,
             options.encryption.as_ref(),
             abort_on_wal_failure,
+            &db.buffer_pool,
         )?;
         // `SingleFileStorageManager::LoadDatabase`: a block size given has to be the file's
         if let Some(size) = options.block_size {
@@ -2254,8 +2267,9 @@ impl ClientContext {
                 .filter(|v| !v.is_null())
                 .and_then(|v| v.try_to_string().ok())
         };
-        let limit = match text("max_memory") {
-            Some(limit) => parse_setting_bytes(&limit)?.map_or(usize::MAX, |bytes| bytes as usize),
+        let shown = text("max_memory");
+        let limit = match &shown {
+            Some(limit) => parse_setting_bytes(limit)?.map_or(usize::MAX, |bytes| bytes as usize),
             None => default_memory_limit(),
         };
         // the database's default when nobody set one; empty is none (`use_temporary_directory`)
@@ -2266,7 +2280,16 @@ impl ClientContext {
             Some(size) => parse_setting_bytes(&size)?,
             None => None,
         };
-        let memory = QueryMemory::new(limit, directory, max_temp_size);
+        // the instance's pool, which all queries take from, has the limit SET gave it in bytes; it follows the setting
+        // where that changed otherwise (RESET, the default)
+        let pool = &self.home.buffer_pool;
+        let unchanged = shown.as_deref().is_some_and(|shown| {
+            pintail_core::execution::temporary::format_bytes(pool.max_memory() as u64) == shown
+        });
+        if !unchanged && pool.max_memory() != limit {
+            pool.set_limit(limit);
+        }
+        let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
         Ok(memory)
     }
@@ -2402,6 +2425,7 @@ impl ClientContext {
                     let options = AttachOptions {
                         read_only: true,
                         settings: Some(home.settings.clone()),
+                        buffer_pool: Some(home.buffer_pool.clone()),
                         ..AttachOptions::default()
                     };
                     let database = DatabaseInstance::open_with(Path::new(path), &options)?;
@@ -2411,6 +2435,7 @@ impl ClientContext {
             },
             settings: Box::new(move || settings::list_settings(&list_db.settings.read(), &list_session)),
             secrets: Some(self.secret_view()),
+            memory: Some(self.home.buffer_pool.clone()),
             external_resources: Some(Arc::new(external_resources::ExternalResourceView {
                 db: self.home.clone(),
                 autoload: self.setting_text("autoload_known_extensions") == "true"
@@ -4962,12 +4987,14 @@ impl ClientContext {
             database.attach_options.clone_from(&options.listed);
             database.name.clone_from(&name);
             database.settings = self.home.settings.clone();
+            database.buffer_pool = self.home.buffer_pool.clone();
             if let Some(rows) = options.row_group_size {
                 database.catalog.set_row_group_rows(rows as usize);
             }
             Arc::new(database)
         } else {
             options.settings = Some(self.home.settings.clone());
+            options.buffer_pool = Some(self.home.buffer_pool.clone());
             options.no_write_ahead = true;
             let mut opened = DatabaseInstance::open_with(Path::new(&path), &options)?;
             let Some(database) = Arc::get_mut(&mut opened) else {
@@ -5973,6 +6000,14 @@ impl ClientContext {
                     }
                     return Err(error);
                 }
+                // `MaxMemorySetting::SetGlobal`: `SetMemoryLimit` of the instance's pool, with the bytes as given (the
+                // setting keeps them as shown, rounded)
+                if settings::find_setting(name).is_some_and(|(_, setting)| setting.name == "max_memory")
+                    && !value.is_null()
+                {
+                    let bytes = settings::max_memory_bytes(&value)?;
+                    self.home.buffer_pool.set_limit(usize::try_from(bytes).unwrap_or(usize::MAX));
+                }
                 // `EnableExternalAccessSetting::OnSet`: the databases attached so far stay reachable
                 if turning_off_access && !settings::external_access_enabled(&global, &self.settings) {
                     let mut databases = vec![self.home.clone()];
@@ -6493,8 +6528,6 @@ impl ClientContext {
         }
         let memory = self.query_memory()?;
         memory.set_threads(threads);
-        // the blocks of the files in memory take what `memory_limit` gives, as C++'s buffer pool does
-        self.db.set_block_memory(memory.limit());
         // an auto-commit statement is a transaction of its own, which starts now
         memory.set_transaction_start(
             self.transaction
@@ -6734,20 +6767,6 @@ fn on_create_conflict(conflict: AstConflict) -> OnCreateConflict {
         AstConflict::Error => OnCreateConflict::Error,
         AstConflict::Ignore => OnCreateConflict::Ignore,
         AstConflict::Replace => OnCreateConflict::Replace,
-    }
-}
-
-impl DatabaseInstance {
-    /// The limit of the blocks in memory of its file and of the files attached to it.
-    fn set_block_memory(&self, bytes: usize) {
-        if let Some(file) = &self.file {
-            file.buffer.set_memory_limit(bytes);
-        }
-        for attached in self.attached.read().values() {
-            if let Some(file) = &attached.file {
-                file.buffer.set_memory_limit(bytes);
-            }
-        }
     }
 }
 

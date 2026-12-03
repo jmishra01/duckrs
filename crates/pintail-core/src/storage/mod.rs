@@ -5,6 +5,7 @@ pub mod appended;
 pub mod bitpacking;
 pub mod block_manager;
 pub mod buffer_manager;
+pub mod buffer_pool;
 pub mod checkpoint;
 pub mod checksum;
 pub mod compression;
@@ -66,20 +67,17 @@ pub fn is_database_file(path: &Path) -> bool {
 /// Puts what the last checkpoint of the file at `path` left into `catalog`, with what its write-ahead
 /// log committed since. The tables stay in the file, which is what the result reads them through.
 /// `encryption` is what `ATTACH` gave to open an encrypted file with, and `abort_on_wal_failure` refuses a log
-/// that ends torn (`debug_abort_on_wal_failure`).
+/// that ends torn (`debug_abort_on_wal_failure`). The blocks it reads take from `pool`, the instance's.
 pub fn load_database(
     path: &Path,
     catalog: &Catalog,
     read_only: bool,
     encryption: Option<&encryption::EncryptionRequest>,
     abort_on_wal_failure: bool,
+    pool: &Arc<buffer_pool::BufferPool>,
 ) -> Result<Arc<BufferManager>> {
     let blocks = Arc::new(SingleFileBlockManager::open(path, read_only, encryption)?);
-    // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
-    let buffer = Arc::new(BufferManager::new(
-        blocks,
-        crate::execution::temporary::default_memory_limit(),
-    ));
+    let buffer = BufferManager::new(blocks, pool.clone());
     use crate::execution::profiler::{add_counter, time_metric};
     metadata::load_free_list(&buffer)?;
     let records = time_metric("storage.attach_replay_wal_latency", || {
@@ -156,12 +154,16 @@ mod tests {
 
     const FILES: [&str; 3] = ["parsed_v100.db", "parsed_v150.db", "parsed_v200.db"];
 
+    fn test_pool() -> Arc<buffer_pool::BufferPool> {
+        buffer_pool::BufferPool::new(crate::execution::temporary::default_memory_limit())
+    }
+
     fn load(file: &str) -> Catalog {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../pintail/tests/fixtures")
             .join(file);
         let catalog = Catalog::new("test");
-        load_database(&path, &catalog, true, None, false).unwrap();
+        load_database(&path, &catalog, true, None, false, &test_pool()).unwrap();
         catalog
     }
 
@@ -172,7 +174,7 @@ mod tests {
         use crate::execution::art::allocator::{FixedSizeAllocator, PREFIX_METADATA_SIZE, segment_sizes};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pintail/tests/fixtures/parsed_v200.db");
         let catalog = Catalog::new("test");
-        let buffer = load_database(&path, &catalog, true, None, false).unwrap();
+        let buffer = load_database(&path, &catalog, true, None, false, &test_pool()).unwrap();
         let block_size = buffer.block_manager().block_size();
         assert_eq!(block_size, 16_376);
         let mut buffers = 0;
@@ -213,7 +215,7 @@ mod tests {
         let files = std::env::var("PINTAIL_ART_FILES").expect("the files to read");
         for file in files.split(':') {
             let catalog = Catalog::new("test");
-            let buffer = load_database(Path::new(file), &catalog, true, None, false).unwrap();
+            let buffer = load_database(Path::new(file), &catalog, true, None, false, &test_pool()).unwrap();
             let block_size = buffer.block_manager().block_size();
             let tables = checkpoint::read_catalog(&buffer).unwrap().entries.into_iter();
             let table = tables
@@ -344,7 +346,7 @@ mod tests {
     fn a_group_is_read_a_column_at_a_time() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pintail/tests/fixtures/scan_v122880.db");
         let catalog = Catalog::new("test");
-        load_database(&path, &catalog, true, None, false).unwrap();
+        load_database(&path, &catalog, true, None, false, &test_pool()).unwrap();
         let table = catalog.get_table(None, "big").unwrap();
         let source = table.source().unwrap();
         let chunk = source.read_group(1, &[0]).unwrap();

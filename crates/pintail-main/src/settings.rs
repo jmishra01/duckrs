@@ -883,28 +883,8 @@ fn on_set(setting: &SettingDefinition, value: Value) -> Result<Value> {
         }
         // `MaxMemorySetting::SetGlobal` and `GetSetting`: a size, shown as one
         "max_memory" => {
-            use pintail_core::execution::temporary::{format_bytes, parse_memory_limit, physical_memory};
-            let input = value.try_to_string()?;
-            let bytes = match input.strip_suffix('%') {
-                Some(percentage) => {
-                    let percentage: f64 = percentage
-                        .trim()
-                        .parse()
-                        .ok()
-                        .filter(|p| (0.0..=100.0).contains(p))
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorKind::InvalidInput,
-                                format!("Unable to parse valid percentage (input: {input})"),
-                            )
-                        })?;
-                    let memory = physical_memory().unwrap_or(u64::MAX) as f64;
-                    // C++ rounds a tiny percentage down to whole bytes, but never to none
-                    ((percentage * memory / 100.0) as u64).max(1)
-                }
-                None => parse_memory_limit(&input)?.unwrap_or(u64::MAX),
-            };
-            Value::varchar(format_bytes(bytes))
+            use pintail_core::execution::temporary::format_bytes;
+            Value::varchar(format_bytes(max_memory_bytes(&value)?))
         }
         // `MaxTempDirectorySizeSetting::SetGlobal`
         "max_temp_directory_size" => {
@@ -955,6 +935,32 @@ fn database_default(index: usize, setting: &SettingDefinition, global: &SettingV
 
 /// Sets the default of `name` this database has, which RESET goes back to (`DBConfig::SetDefaultTempDirectory`
 /// makes `temp_directory` the database file's with `.tmp`, or `.tmp` in memory).
+/// `MaxMemorySetting::SetGlobal`: the bytes `memory_limit` is set to, exactly, from a size or a percentage of the
+/// machine's memory.
+pub fn max_memory_bytes(value: &Value) -> Result<u64> {
+    use pintail_core::execution::temporary::{parse_memory_limit, physical_memory};
+    let input = value.try_to_string()?;
+    Ok(match input.strip_suffix('%') {
+        Some(percentage) => {
+            let percentage: f64 = percentage
+                .trim()
+                .parse()
+                .ok()
+                .filter(|p| (0.0..=100.0).contains(p))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("Unable to parse valid percentage (input: {input})"),
+                    )
+                })?;
+            let memory = physical_memory().unwrap_or(u64::MAX) as f64;
+            // C++ rounds a tiny percentage down to whole bytes, but never to none
+            ((percentage * memory / 100.0) as u64).max(1)
+        }
+        None => parse_memory_limit(&input)?.unwrap_or(u64::MAX),
+    })
+}
+
 pub fn set_database_default(name: &str, value: Value, global: &mut SettingValues) {
     if let Some((index, _)) = find_setting(name) {
         global.2.insert(index, value);

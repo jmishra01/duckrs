@@ -726,6 +726,9 @@ pub struct SessionValues {
     /// the secret manager of the database, for `duckdb_secrets()` and the other secret table
     /// functions (`SecretManager::Get(context)`); `None` where the client has none
     pub secrets: Option<Arc<dyn SecretTables>>,
+    /// the instance's buffer pool, for `pragma_database_size()` and `duckdb_memory()`; `None` where the client
+    /// has none
+    pub memory: Option<Arc<dyn pintail_common::memory_tag::MemoryUsage>>,
     /// the external resource registries of the instance and the connections their callbacks run on, for the
     /// external resource table functions; `None` where the client has none
     pub external_resources: Option<Arc<dyn ExternalResourceTables>>,

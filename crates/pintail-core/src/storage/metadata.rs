@@ -122,7 +122,7 @@ impl MetadataChains {
                     pointer.block_index()
                 )));
             }
-            let block = buffer.pin(pointer.block_id())?;
+            let block = buffer.pin_metadata(pointer.block_id())?;
             let start = pointer.block_index() as usize * size;
             let sub_block = &block[start..start + size];
             self.starts.insert(next, self.data.len());

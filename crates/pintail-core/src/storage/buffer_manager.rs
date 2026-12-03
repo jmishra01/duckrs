@@ -1,20 +1,23 @@
 //! A small version of duckdb/src/storage/standard_buffer_manager.cpp @ rust-port-baseline.
 //!
-//! Keeps blocks read from a file in memory up to a limit, `memory_limit` as a query sets it, and evicts
-//! those least recently used that nobody holds. A pinned block is an `Arc`, so a block in use stays valid
-//! and stays here however far over the limit that goes, as it does in C++ only until `memory_limit` throws.
-//! Temporary files and spilling come with Phase 8's out-of-core operators.
+//! Keeps blocks read from a file in memory while the instance's [`BufferPool`] has room for them, and lets the
+//! pool evict those that nobody holds, least recently used first across all files. A pinned block is an
+//! `Arc`, so a block in use stays valid; reading one in when the pool has no room left is C++'s
+//! "failed to pin block" error.
 
 use super::block_manager::SingleFileBlockManager;
+use super::buffer_pool::BufferPool;
 use parking_lot::Mutex;
 use pintail_common::Result;
+use pintail_common::memory_tag::MemoryTag;
+use pintail_common::string_util::bytes_to_human_readable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct BufferManager {
     blocks: Arc<SingleFileBlockManager>,
-    memory_limit: std::sync::atomic::AtomicUsize,
+    pool: Arc<BufferPool>,
     state: Mutex<State>,
     /// Blocks an append fills ahead of a checkpoint that have no id of the file yet (`PartialBlock` of
     /// `APPEND_TO_TABLE`), by the provisional id their segments have, and those that got one since.
@@ -37,7 +40,6 @@ struct State {
     cached: HashMap<u64, Cached>,
     /// the bytes in `cached`
     used: usize,
-    clock: u64,
     /// how many blocks went into `cached`, ever
     insertions: u64,
 }
@@ -46,29 +48,27 @@ struct State {
 struct Cached {
     block: Arc<Vec<u8>>,
     last_use: u64,
+    tag: MemoryTag,
+    /// what the pool counts for it: the block as allocated, with its header (`GetMemoryUsage`)
+    size: usize,
 }
 
 impl BufferManager {
-    pub fn new(blocks: Arc<SingleFileBlockManager>, memory_limit: usize) -> Self {
-        Self {
+    /// The block cache of `blocks`, which takes from `pool`.
+    pub fn new(blocks: Arc<SingleFileBlockManager>, pool: Arc<BufferPool>) -> Arc<Self> {
+        let buffer = Arc::new(Self {
             blocks,
-            memory_limit: std::sync::atomic::AtomicUsize::new(memory_limit),
+            pool: pool.clone(),
             state: Mutex::default(),
             provisional: Mutex::default(),
-        }
+        });
+        pool.register(Arc::downgrade(&buffer));
+        buffer
     }
 
-    /// What the blocks in memory may take from now on: those over it that nobody holds go.
-    pub fn set_memory_limit(&self, bytes: usize) {
-        let old = self.memory_limit.swap(bytes, std::sync::atomic::Ordering::Relaxed);
-        if bytes < old {
-            Self::evict(&mut self.state.lock(), bytes);
-        }
-    }
-
-    /// `memory_limit`, as a query last set it.
-    pub fn memory_limit(&self) -> usize {
-        self.memory_limit.load(std::sync::atomic::Ordering::Relaxed)
+    /// The pool of the instance, which the blocks take from.
+    pub fn pool(&self) -> &Arc<BufferPool> {
+        &self.pool
     }
 
     /// A block an append is filling, which segments in it are read from until it is written.
@@ -112,7 +112,7 @@ impl BufferManager {
         &self.blocks
     }
 
-    /// The bytes of the blocks in memory.
+    /// The bytes of this file's blocks in memory.
     pub fn used_memory(&self) -> usize {
         self.state.lock().used
     }
@@ -120,69 +120,93 @@ impl BufferManager {
     /// Forgets all blocks, after a checkpoint that changed what they hold.
     pub fn clear(&self) {
         let mut state = self.state.lock();
-        state.cached.clear();
+        for (_, cached) in state.cached.drain() {
+            self.pool.release(cached.tag, cached.size);
+        }
         state.used = 0;
     }
 
     /// `Pin`: what the block holds.
     pub fn pin(&self, block_id: u64) -> Result<Arc<Vec<u8>>> {
+        self.pin_tagged(block_id, MemoryTag::BaseTable)
+    }
+
+    /// [`Self::pin`] of a block of the metadata, which the pool counts as that.
+    pub fn pin_metadata(&self, block_id: u64) -> Result<Arc<Vec<u8>>> {
+        self.pin_tagged(block_id, MemoryTag::Metadata)
+    }
+
+    fn pin_tagged(&self, block_id: u64, tag: MemoryTag) -> Result<Arc<Vec<u8>>> {
         if block_id >= PROVISIONAL_BLOCK {
             let found = self.provisional.lock().get(&block_id).cloned();
             match found {
                 Some(Provisional::Open(bytes)) => return Ok(Arc::new(bytes.lock().clone())),
-                Some(Provisional::Flushed(block)) => return self.pin(block),
+                Some(Provisional::Flushed(block)) => return self.pin_tagged(block, tag),
                 None => {}
             }
         }
-        let mut state = self.state.lock();
-        state.clock += 1;
-        let clock = state.clock;
-        if let Some(cached) = state.cached.get_mut(&block_id) {
+        let clock = self.pool.tick();
+        if let Some(cached) = self.state.lock().cached.get_mut(&block_id) {
             cached.last_use = clock;
             return Ok(cached.block.clone());
         }
-        drop(state);
-        // outside of the lock: others can use what is in memory during the read
+        // outside of the lock: others can use what is in memory during the read, and the pool can evict
+        // from this file to make room
         let block = Arc::new(self.blocks.read_block(block_id)?);
+        let size = block.len().max(self.blocks.block_alloc_size());
+        self.pool.reserve(tag, size, || {
+            format!("failed to pin block of size {}", bytes_to_human_readable(size as u64))
+        })?;
         let mut state = self.state.lock();
-        state.used += block.len();
+        state.used += size;
         let previous = state.cached.insert(
             block_id,
             Cached {
                 block: block.clone(),
                 last_use: clock,
+                tag,
+                size,
             },
         );
         if let Some(previous) = previous {
             // somebody else read it in the meantime
-            state.used -= previous.block.len();
+            state.used -= previous.size;
+            self.pool.release(previous.tag, previous.size);
         } else {
             state.insertions += 1;
         }
-        Self::evict(&mut state, self.memory_limit.load(std::sync::atomic::Ordering::Relaxed));
         Ok(block)
     }
 
-    /// Over `limit`, the blocks nobody holds go, least recently used first, until a tenth of the limit is free, so
-    /// that the next blocks read don't each look through all of them again.
-    fn evict(state: &mut State, limit: usize) {
-        if state.used <= limit {
-            return;
-        }
-        let target = limit - limit / 10;
-        let mut victims: Vec<(u64, u64)> = state
-            .cached
-            .iter()
-            .filter(|(_, cached)| Arc::strong_count(&cached.block) == 1)
-            .map(|(&id, cached)| (cached.last_use, id))
-            .collect();
-        victims.sort_unstable();
-        for (_, id) in victims {
-            if state.used <= target {
-                break;
+    /// The blocks in memory that nobody holds, with when each was last used.
+    pub(super) fn evictable(&self, mut found: impl FnMut(u64, u64)) {
+        for (&id, cached) in &self.state.lock().cached {
+            if Arc::strong_count(&cached.block) == 1 {
+                found(cached.last_use, id);
             }
+        }
+    }
+
+    /// Evicts block `id` if it is in memory and nobody holds it.
+    pub(super) fn evict(&self, id: u64) {
+        let mut state = self.state.lock();
+        if state
+            .cached
+            .get(&id)
+            .is_some_and(|cached| Arc::strong_count(&cached.block) == 1)
+        {
             let cached = state.cached.remove(&id).expect("just found");
-            state.used -= cached.block.len();
+            state.used -= cached.size;
+            self.pool.release(cached.tag, cached.size);
+        }
+    }
+}
+
+impl Drop for BufferManager {
+    fn drop(&mut self) {
+        // the file is closed: what it had in memory goes back to the pool
+        for (_, cached) in self.state.get_mut().cached.drain() {
+            self.pool.release(cached.tag, cached.size);
         }
     }
 }
@@ -209,21 +233,31 @@ mod tests {
         for id in 0..4 {
             blocks.write_block(id, &vec![id as u8; size]).unwrap();
         }
-        let buffer = BufferManager::new(blocks, 2 * size);
+        // the pool counts blocks as allocated
+        let alloc = blocks.block_alloc_size();
+        let pool = BufferPool::new(2 * alloc);
+        let buffer = BufferManager::new(blocks, pool.clone());
 
         let held = buffer.pin(0).unwrap();
         buffer.pin(1).unwrap();
         buffer.pin(2).unwrap();
         // block 1 went, and held block 0 stayed
-        assert_eq!(buffer.used_memory(), 2 * size);
+        assert_eq!(buffer.used_memory(), 2 * alloc);
+        assert_eq!(pool.used_memory(), 2 * alloc);
         assert!(buffer.state.lock().cached.contains_key(&0));
         assert!(!buffer.state.lock().cached.contains_key(&1));
 
-        // what is held does not go, however far over the limit that takes us
+        // what is held does not go: with all of the pool held, a block can't be read in
         let also_held = buffer.pin(3).unwrap();
+        let error = buffer.pin(1).unwrap_err().to_string();
+        assert!(error.contains("failed to pin block of size"), "{error}");
+        assert_eq!(pool.used_memory(), 2 * alloc);
+        drop(also_held);
         let third = buffer.pin(1).unwrap();
-        assert_eq!(buffer.used_memory(), 3 * size);
-        assert_eq!((held[0], also_held[0], third[0]), (0, 3, 1));
+        assert_eq!((held[0], third[0]), (0, 1));
+        assert_eq!(pool.used_by(MemoryTag::BaseTable), 2 * alloc);
+        drop(buffer);
+        assert_eq!(pool.used_memory(), 0);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }
