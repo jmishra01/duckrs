@@ -331,7 +331,7 @@ fn safe_cast(source: &LogicalType, target: &LogicalType) -> bool {
 }
 
 /// A filter C++ puts into the scan as one: of one column of it, and not one it keeps above as well.
-fn table_filter(filter: &BoundExpr, scan_index: usize) -> bool {
+pub(super) fn table_filter(filter: &BoundExpr, scan_index: usize) -> bool {
     let mut columns = std::collections::HashSet::new();
     let mut other = false;
     filter.clone().walk_mut(&mut |e| {
