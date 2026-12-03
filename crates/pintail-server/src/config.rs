@@ -38,6 +38,9 @@ pub struct Config {
     /// The HTTP listener of health checks and metrics; none without the section.
     #[serde(default)]
     pub http: Option<Http>,
+    /// What the server logs, and how.
+    #[serde(default)]
+    pub log: Log,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -70,6 +73,38 @@ pub struct Http {
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9187))
+}
+
+/// The `[log]` section. The server logs to standard error: its start and stop, sessions, refused clients and failed
+/// logins, and one line per statement with its session, user, database, command, rows, duration and outcome. Never
+/// the SQL text or its parameter values, which can hold personal data.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Log {
+    pub format: LogFormat,
+    pub level: LogLevel,
+}
+
+/// How a log line looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// one line of text per event, for people
+    #[default]
+    Text,
+    /// one JSON object per line, for log collectors
+    Json,
+}
+
+/// The least severe events logged: `info` has the statements, `warn` only refusals and failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
 }
 
 /// The limits of the `[limits]` section.

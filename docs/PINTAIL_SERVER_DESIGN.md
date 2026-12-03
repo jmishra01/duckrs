@@ -157,9 +157,16 @@ Until then: cap result size with a setting, and return an error past it.
   left, then `CHECKPOINT` each database and close it.
 - **Health:** HTTP `/healthz` (process up) and `/readyz` (databases open).
 - **Metrics:** Prometheus `/metrics`: sessions, running and queued queries, query latency, bytes
-  sent, memory used, spill bytes.
-- **Logs:** structured (`tracing`), one line per query with user, database, duration and rows,
-  never the parameter values (they can hold personal data).
+  sent, memory used, spill bytes. Per open database, `pintail_memory_used_bytes`,
+  `pintail_memory_limit_bytes` and `pintail_temporary_storage_bytes` come from `duckdb_memory()`
+  and `current_setting('memory_limit')`, read on a blocking thread at each scrape; a scrape that
+  waits more than 5 s for them answers without them. Used memory reads what the buffer pool
+  accounts for, which is not yet the table data (§10 item 6).
+- **Logs:** structured (`tracing`) on stderr, as text or JSON lines (`[log] format`, `level`).
+  One line per statement (target `pintail_server::statement`) with session, user, database,
+  command tag, rows, duration and outcome, and the SQLSTATE when it failed; never the SQL text,
+  the parameter values or the error message (they can hold personal data). Sessions log when
+  they open and close; failed logins and refused clients log as warnings.
 - **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
 - **Backups:** `CHECKPOINT` + copy of the file, or `EXPORT DATABASE`, on a schedule.
 

@@ -251,8 +251,14 @@ impl Server {
         Ok(())
     }
 
-    /// `/metrics` of the HTTP listener: the counters, and the gauges read now.
+    /// `/metrics` of the HTTP listener: the counters, and the gauges read now. It asks each open database for its
+    /// memory, which blocks: [`Server::render_metrics_with`] takes memory read elsewhere.
     pub fn render_metrics(&self) -> String {
+        self.render_metrics_with(self.database_memory())
+    }
+
+    /// [`Server::render_metrics`], with the memory of the databases given.
+    pub fn render_metrics_with(&self, memory: Vec<metrics::DatabaseMemory>) -> String {
         let limits = &self.config.limits;
         self.metrics.render(&metrics::Gauges {
             sessions: limits.max_connections - self.connections.available_permits(),
@@ -261,7 +267,41 @@ impl Server {
             max_running_queries: limits.max_running_queries,
             databases: lock(&self.databases).len(),
             uptime: self.started.elapsed(),
+            memory,
         })
+    }
+
+    /// The memory of each open database, by name, as its engine reports it to SQL. A database whose query fails is
+    /// left out.
+    pub fn database_memory(&self) -> Vec<metrics::DatabaseMemory> {
+        let mut databases: Vec<(String, Arc<Database>)> = lock(&self.databases)
+            .iter()
+            .map(|(name, database)| (name.clone(), database.clone()))
+            .collect();
+        databases.sort_by(|a, b| a.0.cmp(&b.0));
+        databases
+            .into_iter()
+            .filter_map(|(name, database)| {
+                let result = database
+                    .connect()
+                    .and_then(|mut connection| {
+                        connection.query(
+                            "SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT, \
+                             coalesce(sum(temporary_storage_bytes), 0)::BIGINT, current_setting('memory_limit') \
+                             FROM duckdb_memory()",
+                        )
+                    })
+                    .ok()?;
+                let number = |column| result.value(column, 0).as_i128().map_or(0, |n| n.max(0) as u64);
+                let limit = result.value(2, 0).try_to_string().ok();
+                Some(metrics::DatabaseMemory {
+                    database: name,
+                    used: number(0),
+                    limit: limit.as_deref().and_then(metrics::parse_bytes),
+                    temporary: number(1),
+                })
+            })
+            .collect()
     }
 
     /// The client sessions open now.
@@ -450,9 +490,11 @@ impl StartupHandler for Startup {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let address = client.socket_addr();
         if let PgWireFrontendMessage::Startup(_) = &message {
             if !client.is_secure() && !self.server.config.plaintext {
                 self.server.metrics.refused(Refusal::NoTls);
+                tracing::warn!(target: "pintail_server::login", client = %address, "client refused: no TLS");
                 return Err(encode::server_error(
                     "28000",
                     "this server takes only connections with TLS (sslmode=require)",
@@ -460,11 +502,26 @@ impl StartupHandler for Startup {
             }
             let permit = self.server.connections.clone().try_acquire_owned().map_err(|_| {
                 self.server.metrics.refused(Refusal::TooMany);
+                tracing::warn!(
+                    target: "pintail_server::login",
+                    client = %address, "client refused: max_connections reached"
+                );
                 encode::server_error("53300", "sorry, too many clients already")
             })?;
             self.session.hold_connection(permit);
         }
-        self.sasl.on_startup(client, message).await
+        // an unknown user, a database the user may not open, or a wrong password
+        self.sasl.on_startup(client, message).await.inspect_err(|error| {
+            let metadata = client.metadata();
+            tracing::warn!(
+                target: "pintail_server::login",
+                client = %address,
+                user = metadata.get("user").map_or("", String::as_str),
+                database = metadata.get("database").map_or("", String::as_str),
+                reason = %error,
+                "login failed"
+            );
+        })
     }
 }
 

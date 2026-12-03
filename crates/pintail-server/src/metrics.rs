@@ -32,7 +32,7 @@ impl QueryOutcome {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Error => "error",
@@ -75,6 +75,41 @@ pub struct Gauges {
     pub max_running_queries: usize,
     pub databases: usize,
     pub uptime: Duration,
+    /// the memory of each open database, as its engine reports it; empty if it could not be read in time
+    pub memory: Vec<DatabaseMemory>,
+}
+
+/// What a database's buffer pool holds (`duckdb_memory()`), and its `memory_limit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatabaseMemory {
+    pub database: String,
+    /// bytes the pool holds now
+    pub used: u64,
+    /// bytes the pool may hold; none when unlimited
+    pub limit: Option<u64>,
+    /// bytes the database evicted to its temporary files (spilled)
+    pub temporary: u64,
+}
+
+/// The bytes of a size as PintailDB prints one (`format_bytes`: `0 bytes`, `256.0 KiB`, `3.7 GiB`), or none for
+/// `Unlimited` and anything else.
+pub fn parse_bytes(text: &str) -> Option<u64> {
+    let (number, unit) = text.trim().split_once(' ')?;
+    let number: f64 = number.parse().ok()?;
+    let scale: u64 = match unit {
+        "byte" | "bytes" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        "PiB" => 1 << 50,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        _ => return None,
+    };
+    (number >= 0.0).then(|| (number * scale as f64).round() as u64)
 }
 
 impl Metrics {
@@ -185,6 +220,36 @@ impl Metrics {
             "Queries waiting for their turn now.",
             &one(self.queued.load(Ordering::Relaxed).max(0).to_string()),
         );
+        let per_database = |value: fn(&DatabaseMemory) -> Option<u64>| -> Vec<(String, String)> {
+            gauges
+                .memory
+                .iter()
+                .filter_map(|memory| {
+                    Some((
+                        format!("{{database=\"{}\"}}", memory.database),
+                        value(memory)?.to_string(),
+                    ))
+                })
+                .collect()
+        };
+        metric(
+            "pintail_memory_used_bytes",
+            "gauge",
+            "Bytes the buffer pool of each open database holds now (duckdb_memory()).",
+            &per_database(|memory| Some(memory.used)),
+        );
+        metric(
+            "pintail_memory_limit_bytes",
+            "gauge",
+            "memory_limit of each open database, in bytes; none when unlimited.",
+            &per_database(|memory| memory.limit),
+        );
+        metric(
+            "pintail_temporary_storage_bytes",
+            "gauge",
+            "Bytes each open database evicted to its temporary files: what its queries spilled.",
+            &per_database(|memory| Some(memory.temporary)),
+        );
         let outcomes: Vec<_> = QueryOutcome::ALL
             .iter()
             .zip(&self.outcomes)
@@ -259,6 +324,7 @@ mod tests {
             max_running_queries: 8,
             databases: 1,
             uptime: Duration::from_secs(3),
+            memory: Vec::new(),
         }
     }
 
@@ -297,5 +363,16 @@ mod tests {
         drop(first);
         drop(second);
         assert!(metrics.render(&gauges()).contains("pintail_queries_queued 0\n"));
+    }
+
+    #[test]
+    fn sizes_as_pintail_prints_them_become_bytes() {
+        assert_eq!(parse_bytes("0 bytes"), Some(0));
+        assert_eq!(parse_bytes("256.0 KiB"), Some(262_144));
+        assert_eq!(parse_bytes("476.8 MiB"), Some(499_961_037));
+        assert_eq!(parse_bytes("3.7 GiB"), Some(3_972_844_749));
+        assert_eq!(parse_bytes("500 MB"), Some(500_000_000));
+        assert_eq!(parse_bytes("Unlimited"), None);
+        assert_eq!(parse_bytes("-1 MiB"), None);
     }
 }
