@@ -10,6 +10,7 @@ license.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

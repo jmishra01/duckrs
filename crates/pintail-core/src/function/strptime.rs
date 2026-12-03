@@ -194,6 +194,8 @@ fn parse_specifiers(format: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<Spec>), String> 
 pub(crate) struct Parsed {
     data: [i32; 8],
     special: Option<i32>,
+    /// The time zone name `%Z` read (`ParseResult::tz`)
+    pub tz: Option<String>,
 }
 
 /// `StrpTimeFormat::ParseResult`'s error: the message and where in the (trimmed) input.
@@ -376,6 +378,7 @@ impl StrpFormat {
         let mut result = Parsed {
             data: [1900, 1, 1, 0, 0, 0, 0, 0],
             special: None,
+            tz: None,
         };
         let mut pos = 0;
         if size > 4 {
@@ -732,6 +735,7 @@ impl StrpFormat {
                             fail("Empty Time Zone name".into(), Some(begin));
                             return None;
                         }
+                        result.tz = Some(String::from_utf8_lossy(&data[begin..pos]).into_owned());
                     }
                     _ => unreachable!("{spec:?} is numeric"),
                 }
@@ -824,6 +828,11 @@ fn finite(value: i64) -> bool {
 }
 
 impl Parsed {
+    /// Whether this is a special date ("infinity", "epoch"), which is an instant of its own.
+    pub fn is_special(&self) -> bool {
+        self.special.is_some()
+    }
+
     /// `ParseResult::TryToDate`
     pub fn date(&self) -> Option<i32> {
         match self.special {

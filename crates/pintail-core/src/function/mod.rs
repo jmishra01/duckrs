@@ -21,6 +21,7 @@ mod holistic_states;
 mod hyperloglog;
 // the whole of C++'s TDigest is ported; approx_quantile uses part of it
 pub mod geojson_copy;
+pub mod icu;
 pub mod json;
 pub mod json_serialize;
 mod lists;
@@ -64,6 +65,7 @@ pub type ScalarCallback = fn(args: &DataChunk, result: &mut Vector) -> Result<()
 pub type ResolveTypesCallback = fn(function: &ScalarFunction, arguments: &[LogicalType]) -> Result<ScalarFunction>;
 
 /// One overload of a scalar function (`ScalarFunction`).
+#[derive(Clone)]
 pub struct ScalarFunction {
     pub name: String,
     pub arguments: Vec<LogicalType>,
@@ -185,7 +187,7 @@ impl fmt::Display for ScalarFunction {
 }
 
 /// All overloads of a scalar function name (`ScalarFunctionSet`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ScalarFunctionSet {
     pub name: String,
     pub functions: Vec<Arc<ScalarFunction>>,
@@ -459,6 +461,114 @@ pub struct BuiltinFunctions {
     aggregate: HashMap<String, aggregates::AggregateFunctionSet>,
 }
 
+/// The function sets ICU adds to or changes, with the core's overloads of the same name in them too.
+fn icu_scalar() -> &'static HashMap<String, ScalarFunctionSet> {
+    static FUNCTIONS: OnceLock<HashMap<String, ScalarFunctionSet>> = OnceLock::new();
+    FUNCTIONS.get_or_init(|| {
+        let core = BuiltinFunctions::get();
+        let mut functions: HashMap<String, ScalarFunctionSet> = icu::functions::icu_functions()
+            .into_iter()
+            .map(|set| {
+                let mut merged = core
+                    .scalar
+                    .get(&set.name)
+                    .cloned()
+                    .unwrap_or_else(|| ScalarFunctionSet::new(&set.name));
+                for function in set.functions {
+                    // an overload of ICU takes the place of the core's with the same arguments
+                    merged.functions.retain(|f| f.arguments != function.arguments);
+                    merged.functions.push(function);
+                }
+                (set.name, merged)
+            })
+            .collect();
+        for name in ICU_NANOSECOND_FUNCTIONS {
+            let Some(core_set) = core.scalar.get(name) else {
+                continue;
+            };
+            let set = functions.entry(name.to_string()).or_insert_with(|| core_set.clone());
+            with_nanosecond_overloads(set);
+        }
+        functions
+    })
+}
+
+/// The functions to which ICU adds a TIMESTAMPTZ_NS overload for each of TIMESTAMPTZ (`AddDateAddFunctions`,
+/// `GetLastDayFunction`, `GetDateTruncFunction`, `ICUCalendarSub`, `GetTimeBucketFunction`, ...).
+const ICU_NANOSECOND_FUNCTIONS: [&str; 41] = [
+    "+",
+    "-",
+    "date_diff",
+    "datediff",
+    "date_sub",
+    "datesub",
+    "date_trunc",
+    "datetrunc",
+    "last_day",
+    "monthname",
+    "dayname",
+    "time_bucket",
+    "date_part",
+    "datepart",
+    "era",
+    "year",
+    "month",
+    "day",
+    "decade",
+    "century",
+    "millennium",
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "dayofweek",
+    "isodow",
+    "week",
+    "dayofyear",
+    "quarter",
+    "isoyear",
+    "timezone",
+    "timezone_hour",
+    "timezone_minute",
+    "epoch",
+    "julian",
+    "yearweek",
+    "dayofmonth",
+    "weekday",
+    "weekofyear",
+];
+
+/// Adds to `set` a copy of each overload that takes a TIMESTAMPTZ, with TIMESTAMPTZ_NS in its place (in the
+/// arguments and the result), where `set` has no overload with those arguments yet. The callbacks see the type.
+fn with_nanosecond_overloads(set: &mut ScalarFunctionSet) {
+    let swap = |ty: &LogicalType| {
+        if ty.id() == LogicalTypeId::TimestampTz {
+            LogicalType::new(LogicalTypeId::TimestampTzNs)
+        } else {
+            ty.clone()
+        }
+    };
+    let copies: Vec<_> = set
+        .functions
+        .iter()
+        .filter(|f| f.arguments.iter().any(|a| a.id() == LogicalTypeId::TimestampTz))
+        // ICU subtracts two instants of TIMESTAMPTZ only (`AddDateSubOperators`)
+        .filter(|f| !(set.name == "-" && f.return_type.id() == LogicalTypeId::Interval))
+        .map(|f| {
+            let mut copy = (**f).clone();
+            copy.arguments = f.arguments.iter().map(swap).collect();
+            copy.return_type = swap(&f.return_type);
+            copy
+        })
+        .collect();
+    for copy in copies {
+        if !set.functions.iter().any(|f| f.arguments == copy.arguments) {
+            set.functions.push(Arc::new(copy));
+        }
+    }
+}
+
 impl BuiltinFunctions {
     pub fn get() -> &'static BuiltinFunctions {
         static FUNCTIONS: OnceLock<BuiltinFunctions> = OnceLock::new();
@@ -555,7 +665,14 @@ impl BuiltinFunctions {
     }
 
     pub fn scalar(&self, name: &str) -> Option<&ScalarFunctionSet> {
-        self.scalar.get(&name.to_ascii_lowercase())
+        let name = name.to_ascii_lowercase();
+        // with ICU loaded, its overloads join those of the core (`ExtensionLoader::RegisterFunction`)
+        if icu::current().is_some()
+            && let Some(set) = icu_scalar().get(&name)
+        {
+            return Some(set);
+        }
+        self.scalar.get(&name)
     }
 
     pub fn aggregate(&self, name: &str) -> Option<&aggregates::AggregateFunctionSet> {
@@ -564,7 +681,17 @@ impl BuiltinFunctions {
 
     /// The scalar function sets, by name.
     pub fn scalar_sets(&self) -> Vec<&ScalarFunctionSet> {
-        let mut sets: Vec<_> = self.scalar.values().collect();
+        let mut sets: Vec<_> = if icu::current().is_some() {
+            let icu = icu_scalar();
+            let core = self
+                .scalar
+                .iter()
+                .filter(|(name, _)| !icu.contains_key(*name))
+                .map(|(_, set)| set);
+            core.chain(icu.values()).collect()
+        } else {
+            self.scalar.values().collect()
+        };
         sets.sort_by(|a, b| a.name.cmp(&b.name));
         sets
     }

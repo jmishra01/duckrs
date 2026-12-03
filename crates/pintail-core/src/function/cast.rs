@@ -210,7 +210,7 @@ pub enum CastMode {
     Try,
 }
 
-pub(super) fn conversion_error(message: String) -> Error {
+pub(crate) fn conversion_error(message: String) -> Error {
     Error::new(ErrorKind::Conversion, message)
 }
 
@@ -1372,6 +1372,12 @@ pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: Cas
         }
         *result = Vector::constant_null(to);
         return Ok(());
+    }
+    // with ICU loaded, TIMESTAMPTZ meets the types without a zone in the session's time zone
+    if let Some(zone) = super::icu::current()
+        && let Some(done) = super::icu::casts::icu_cast(&zone, source, result, count, mode)
+    {
+        return done;
     }
     // a VARCHAR cast to JSON[] is read as one JSON document, as the JSON extension's cast does
     let json_list = to.id() == LogicalTypeId::List

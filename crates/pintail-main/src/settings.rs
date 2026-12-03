@@ -61,7 +61,6 @@ const UNHONORED: &[&str] = &[
     // the parser (`Parser::ParseQuery`), and pintail has none, so every value parses alike
     // `dialect_compatibility_mode` is honored: SPARK changes how GROUP BY ALL and ORDER BY ALL bind when the
     // parser reads ALL as a column, and the pintail parser always reads it as the keyword
-    "disable_timestamptz_casts",
     "legacy_disable_null_type",
     "schema",
     "search_path",
@@ -1032,6 +1031,8 @@ pub struct ExtensionOption {
     pub default_value: Value,
     /// The scope a SET without one uses (`default_scope`): anything but `Global` means the session
     pub default_scope: SetScope,
+    /// `set_function`: what checks a value SET gives it, after the cast, and the value it stores instead
+    pub on_set: Option<fn(&Value) -> Result<Value>>,
 }
 
 /// Where a current value comes from (`SettingLookupResult::GetScope`).
@@ -1172,6 +1173,10 @@ pub fn set_variable(
             ),
             _ => error,
         })?;
+        let value = match option.on_set {
+            Some(on_set) => on_set(&value)?,
+            None => value,
+        };
         let target = if is_global { global } else { session };
         target.0.insert(index, value);
         return Ok(());
@@ -1659,6 +1664,7 @@ mod tests {
             ty: LogicalType::INTEGER,
             default_value: Value::integer(42),
             default_scope,
+            on_set: None,
         };
         add_extension_option(option("my_option", SetScope::Session), &mut global).unwrap();
         assert!(add_extension_option(option("MY_OPTION", SetScope::Global), &mut global).is_err());

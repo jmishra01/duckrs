@@ -257,6 +257,12 @@ impl Connection {
         self.context.query(sql)
     }
 
+    /// Runs `f` in the session of this connection: with ICU loaded, TIMESTAMPTZ values turn into text in its time
+    /// zone.
+    pub fn in_session<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.context.in_session(f)
+    }
+
     /// Prepares one statement, with `?` or `$1` for values given when it runs.
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
         Ok(PreparedStatement {

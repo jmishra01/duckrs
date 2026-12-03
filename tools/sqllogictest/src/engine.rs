@@ -138,19 +138,23 @@ impl Connection for PintailConnection {
         let result = self.0.query(sql).map_err(|e| e.to_string())?;
         let elapsed = started.elapsed();
         let types = result.types.iter().map(column_type).collect();
-        let mut rows = Vec::with_capacity(result.row_count());
-        for row in 0..result.row_count() {
-            let mut cells = Vec::with_capacity(result.column_count());
-            for column in 0..result.column_count() {
-                let value = result.value(column, row);
-                cells.push(if value.is_null() {
-                    None
-                } else {
-                    Some(value.try_to_string().map_err(|e| e.to_string())?)
-                });
+        // the values turn into text in the session, as C++ casts them to VARCHAR with the connection's context
+        let rows = self.0.in_session(|| {
+            let mut rows = Vec::with_capacity(result.row_count());
+            for row in 0..result.row_count() {
+                let mut cells = Vec::with_capacity(result.column_count());
+                for column in 0..result.column_count() {
+                    let value = result.value(column, row);
+                    cells.push(if value.is_null() {
+                        None
+                    } else {
+                        Some(value.try_to_string().map_err(|e| e.to_string())?)
+                    });
+                }
+                rows.push(cells);
             }
-            rows.push(cells);
-        }
+            Ok::<_, String>(rows)
+        })?;
         Ok((
             QueryOutput {
                 names: result.names,
@@ -162,8 +166,12 @@ impl Connection for PintailConnection {
     }
 
     fn load_extension(&mut self, name: &str) -> bool {
-        // what pintail has compiled in
-        matches!(name, "parquet" | "json" | "tpch" | "tpcds")
+        // what pintail has compiled in; ICU changes the database once loaded, as `LOAD icu` does
+        match name {
+            "parquet" | "json" | "tpch" | "tpcds" => true,
+            "icu" => self.query("LOAD icu").is_ok(),
+            _ => false,
+        }
     }
 }
 

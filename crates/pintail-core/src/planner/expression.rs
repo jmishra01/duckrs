@@ -271,6 +271,9 @@ pub(crate) const CONSISTENT_WITHIN_QUERY_FUNCTIONS: &[&str] = &[
     "current_timestamp",
     "current_date",
     "today",
+    "get_current_time",
+    "current_localtimestamp",
+    "current_localtime",
     "in_search_path",
 ];
 

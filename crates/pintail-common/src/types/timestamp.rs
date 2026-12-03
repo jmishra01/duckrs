@@ -4,7 +4,7 @@
 use super::date::{Date, DateCastError, is_space, write_ymd};
 use super::time::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC, NANOS_PER_DAY, NANOS_PER_MICRO, Time,
-    write_time,
+    write_time, write_utc_offset,
 };
 use std::fmt;
 
@@ -67,7 +67,11 @@ impl Timestamp {
     }
 
     fn convert(buf: &[u8], use_offset: bool, nanos: Option<&mut i32>) -> Result<Timestamp, TimestampCastError> {
-        let (result, zone) = convert_tz(buf, use_offset, nanos)?;
+        let ZonedTimestamp {
+            timestamp: result,
+            zone,
+            ..
+        } = convert_tz(buf, use_offset, nanos)?;
         match zone {
             None => Ok(result),
             Some(z) if z.eq_ignore_ascii_case(b"utc") => Ok(result),
@@ -128,8 +132,27 @@ fn can_start_suffix(c: u8) -> bool {
 }
 
 /// `CharacterIsTimeZone`: `[A-Za-z0-9/_]`.
+/// `Timestamp::CharacterIsTimeZone`
 fn is_tz_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'/' || c == b'_'
+    c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'+' | b'-' | b':')
+}
+
+/// What `Timestamp::TryConvertTimestampTZ` reads.
+pub struct ZonedTimestamp<'a> {
+    /// The timestamp, less the offset if one was given and used
+    pub timestamp: Timestamp,
+    /// Whether the text gave an offset (or `Z`)
+    pub has_offset: bool,
+    /// The name of the time zone the text ends in, if any
+    pub zone: Option<&'a [u8]>,
+}
+
+/// `Timestamp::TryConvertTimestampTZ` with the offset applied: what the ICU cast from VARCHAR to TIMESTAMPTZ reads.
+pub fn try_convert_timestamp_tz<'a>(
+    buf: &'a [u8],
+    nanos: Option<&mut i32>,
+) -> Result<ZonedTimestamp<'a>, TimestampCastError> {
+    convert_tz(buf, true, nanos)
 }
 
 /// `Timestamp::TryConvertTimestampTZ`: returns the timestamp and any trailing zone name.
@@ -137,7 +160,12 @@ fn convert_tz<'a>(
     buf: &'a [u8],
     use_offset: bool,
     nanos: Option<&mut i32>,
-) -> Result<(Timestamp, Option<&'a [u8]>), TimestampCastError> {
+) -> Result<ZonedTimestamp<'a>, TimestampCastError> {
+    let plain = |timestamp| ZonedTimestamp {
+        timestamp,
+        has_offset: false,
+        zone: None,
+    };
     let parsed = Date::try_convert(buf, false).map_err(|e| match e {
         DateCastError::IncorrectFormat => TimestampCastError::IncorrectFormat,
         DateCastError::Range => TimestampCastError::Range,
@@ -146,14 +174,19 @@ fn convert_tz<'a>(
     let mut pos = parsed.pos;
     let date = parsed.date;
     if pos == len {
+        // a special value ("epoch", "infinity") is an instant, as if it had an offset (`TryConvertDate`)
+        let plain = |timestamp| ZonedTimestamp {
+            has_offset: parsed.special,
+            ..plain(timestamp)
+        };
         if date == Date::INFINITY {
-            return Ok((Timestamp::INFINITY, None));
+            return Ok(plain(Timestamp::INFINITY));
         }
         if date == Date::NINFINITY {
-            return Ok((Timestamp::NINFINITY, None));
+            return Ok(plain(Timestamp::NINFINITY));
         }
         return Timestamp::from_datetime(date, Time(0))
-            .map(|t| (t, None))
+            .map(plain)
             .ok_or(TimestampCastError::Range);
     }
     if buf[pos] == b' ' || buf[pos] == b'T' {
@@ -178,10 +211,13 @@ fn convert_tz<'a>(
     pos += time_pos;
     let mut result = Timestamp::from_datetime(date, time).ok_or(TimestampCastError::Range)?;
     let mut zone = None;
+    let mut has_offset = false;
     if pos < len {
         if buf[pos] == b'Z' {
             pos += 1;
+            has_offset = true;
         } else if let Some((hh, mm, ss)) = parse_utc_offset(buf, &mut pos, true) {
+            has_offset = true;
             let delta =
                 i64::from(hh) * MICROS_PER_HOUR + i64::from(mm) * MICROS_PER_MINUTE + i64::from(ss) * MICROS_PER_SEC;
             if use_offset {
@@ -210,7 +246,11 @@ fn convert_tz<'a>(
             return Err(TimestampCastError::IncorrectFormat);
         }
     }
-    Ok((result, zone))
+    Ok(ZonedTimestamp {
+        timestamp: result,
+        has_offset,
+        zone,
+    })
 }
 
 /// Parses `±H[H][[:]MM[:SS]]` at `pos` (`Timestamp::TryParseUTCOffset`); every part carries the
@@ -310,13 +350,16 @@ impl fmt::Display for Timestamp {
     }
 }
 
-/// TIMESTAMP (or with `tz`, TIMESTAMP WITH TIME ZONE, printed in UTC as without ICU).
+/// TIMESTAMP (or with `tz`, TIMESTAMP WITH TIME ZONE: in the zone of ICU if it is loaded, else in UTC).
 pub fn timestamp_to_string(micros: i64, tz: bool) -> String {
     if let Some(s) = infinity_string(micros) {
         return s;
     }
+    if tz {
+        return zoned_to_string(micros, 0);
+    }
     let ts = Timestamp(micros);
-    format_timestamp(ts.date(), ts.time(), 0, tz)
+    format_timestamp(ts.date(), ts.time(), 0, false)
 }
 
 /// TIMESTAMP_NS (or with `tz`, TIMESTAMPTZ_NS).
@@ -324,14 +367,31 @@ pub fn timestamp_ns_to_string(nanos: i64, tz: bool) -> String {
     if let Some(s) = infinity_string(nanos) {
         return s;
     }
+    if tz {
+        return zoned_to_string(nanos.div_euclid(NANOS_PER_MICRO), nanos.rem_euclid(NANOS_PER_MICRO));
+    }
     let date = Date(nanos.div_euclid(NANOS_PER_DAY) as i32);
     let time_nanos = nanos.rem_euclid(NANOS_PER_DAY);
     format_timestamp(
         date,
         Time(time_nanos / NANOS_PER_MICRO),
         time_nanos % NANOS_PER_MICRO,
-        tz,
+        false,
     )
+}
+
+/// A finite TIMESTAMPTZ: without ICU in UTC; with it (`ICUStrftime::CastOperation`) the local time of the zone, then
+/// its offset.
+fn zoned_to_string(micros: i64, extra_nanos: i64) -> String {
+    let zone = crate::timezone::current();
+    let offset = zone.as_deref().map_or(0, |zone| zone.offset_at(micros));
+    // the local time of an instant at the edge of the range can be outside it, as ICU's calendar fields are not
+    let local = i128::from(micros) + i128::from(offset) * i128::from(MICROS_PER_SEC);
+    let day = i128::from(MICROS_PER_DAY);
+    let (date, time) = (Date(local.div_euclid(day) as i32), Time(local.rem_euclid(day) as i64));
+    let mut s = format_timestamp(date, time, extra_nanos, false);
+    write_utc_offset(&mut s, offset);
+    s
 }
 
 /// TIMESTAMP_MS: converted to microseconds, then formatted.

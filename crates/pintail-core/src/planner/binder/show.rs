@@ -272,7 +272,7 @@ const LINKED_EXTENSIONS: [&str; 5] = ["core_functions", "json", "parquet", "tpcd
 
 const DESCRIBE_NAMES: [&str; 6] = ["column_name", "column_type", "null", "key", "default", "extra"];
 
-const SYSTEM_TABLES: [&str; 29] = [
+const SYSTEM_TABLES: [&str; 30] = [
     "duckdb_eviction_queues",
     "duckdb_available_metrics",
     "duckdb_dependencies",
@@ -288,6 +288,7 @@ const SYSTEM_TABLES: [&str; 29] = [
     "pragma_user_agent",
     "duckdb_dialects",
     "duckdb_keywords",
+    "pg_timezone_names",
     "pragma_version",
     "pragma_platform",
     "duckdb_triggers",
@@ -2320,6 +2321,55 @@ impl Binder<'_> {
             }
             // `DuckDBDialectsFunction`: the dialect extensions, of which there are none
             "duckdb_dialects" => (vec![("dialect_name", varchar.clone())], Vec::new()),
+            // `ICUTimeZoneFunction`: the zones of ICU, with their offsets now; the short name is the zone's own
+            "pg_timezone_names" => {
+                if crate::function::icu::current().is_none() {
+                    return Err(pintail_common::Error::new(
+                        ErrorKind::Catalog,
+                        "Table Function with name pg_timezone_names does not exist!",
+                    ));
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as i64);
+                let rows = crate::function::icu::zone_names()
+                    .iter()
+                    .filter_map(|name| {
+                        let zone = crate::function::icu::find_zone(name).ok()?;
+                        let offset = i64::from(zone.offset_at(now)) * pintail_common::types::MICROS_PER_SEC;
+                        // the shortest, lexicographically first equivalent id without a slash
+                        let abbrev = crate::function::icu::equivalent_names(name)
+                            .into_iter()
+                            .filter(|id| !id.contains('/'))
+                            .fold(name.as_str(), |short, id| {
+                                if (id.len(), id) < (short.len(), short) {
+                                    id
+                                } else {
+                                    short
+                                }
+                            });
+                        Some(vec![
+                            text(name),
+                            text(abbrev),
+                            Value::interval(pintail_common::types::Interval {
+                                months: 0,
+                                days: 0,
+                                micros: offset,
+                            }),
+                            Value::boolean(zone.is_dst_at(now)),
+                        ])
+                    })
+                    .collect();
+                (
+                    vec![
+                        ("name", varchar.clone()),
+                        ("abbrev", varchar.clone()),
+                        ("utc_offset", LogicalType::INTERVAL),
+                        ("is_dst", LogicalType::BOOLEAN),
+                    ],
+                    rows,
+                )
+            }
             // `DuckDBKeywordsFunction`
             "duckdb_keywords" => (
                 vec![("keyword_name", varchar.clone()), ("keyword_category", varchar.clone())],
