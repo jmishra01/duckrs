@@ -263,6 +263,14 @@ pub(super) fn parse_part(name: &str) -> Result<DatePart> {
 }
 
 fn part_value(part: DatePart, value: &Value, ty: &LogicalType) -> Result<Value> {
+    // a part that was not constant at bind time returns DOUBLE for every part
+    let integer = |v: i64| {
+        if ty.id() == LogicalTypeId::Double {
+            Value::double(v as f64)
+        } else {
+            Value::bigint(v)
+        }
+    };
     let id = value.logical_type().id();
     if matches!(
         part,
@@ -291,16 +299,16 @@ fn part_value(part: DatePart, value: &Value, ty: &LogicalType) -> Result<Value> 
         if moment(value).is_none() {
             return Ok(Value::null(ty.clone()));
         }
-        return Ok(Value::bigint(0));
+        return Ok(integer(0));
     }
     if id == LogicalTypeId::TimeTz
         && let Some(raw) = value.as_i128()
     {
         let offset = i64::from(TimeTz(raw as u64).offset());
         match part {
-            DatePart::Timezone => return Ok(Value::bigint(offset)),
-            DatePart::TimezoneHour => return Ok(Value::bigint(offset / 3600)),
-            DatePart::TimezoneMinute => return Ok(Value::bigint((offset % 3600) / 60)),
+            DatePart::Timezone => return Ok(integer(offset)),
+            DatePart::TimezoneHour => return Ok(integer(offset / 3600)),
+            DatePart::TimezoneMinute => return Ok(integer((offset % 3600) / 60)),
             _ => {}
         }
     }

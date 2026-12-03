@@ -37,6 +37,7 @@ test/fuzzer/duckfuzz/complex_join_cardinality_assert.test
 test/fuzzer/duckfuzz/compressed_materialization_json.test
 test/fuzzer/duckfuzz/correlated_subqueries.test
 test/fuzzer/duckfuzz/create_sort_key_strings.test
+test/fuzzer/duckfuzz/duck_fuzz_column_binding_tests.test
 test/fuzzer/duckfuzz/duckdb_fuzzer_4430.test
 test/fuzzer/duckfuzz/empty_result_pullup_delim_joins.test
 test/fuzzer/duckfuzz/enum_const_cast.test
@@ -65,6 +66,7 @@ test/fuzzer/duckfuzz/map_concat_type_mismatch.test
 test/fuzzer/duckfuzz/null_checkpoint.test
 test/fuzzer/duckfuzz/ordagg_nargs.test
 test/fuzzer/duckfuzz/order_by_positional_reference.test
+test/fuzzer/duckfuzz/pivot_aggregate_mismatch.test
 test/fuzzer/duckfuzz/qualify_column_reference.test
 test/fuzzer/duckfuzz/regex_syntax_2889.test
 test/fuzzer/duckfuzz/regexp_replace_constant.test
@@ -261,6 +263,7 @@ test/fuzzer/sqlsmith/subquery_binding_error.test
 test/fuzzer/sqlsmith/test_abs_overflow.test
 test/fuzzer/sqlsmith/timestamp_diff_overflow.test
 test/fuzzer/sqlsmith/timestamp_overflow.test
+test/fuzzer/sqlsmith/timestamptz_null_range.test
 test/fuzzer/sqlsmith/validity_mask_out_of_bounds.test
 test/fuzzer/sqlsmith/window-leadlag-overflow.test
 test/fuzzer/sqlsmith/window-list-value.test
@@ -320,6 +323,7 @@ test/issues/general/test_18803.test
 test/issues/general/test_1881.test
 test/issues/general/test_1890.test
 test/issues/general/test_19067.test
+test/issues/general/test_19327.test
 test/issues/general/test_1933.test
 test/issues/general/test_19504.test
 test/issues/general/test_19575.test
@@ -363,6 +367,7 @@ test/issues/general/test_26175.test
 test/issues/general/test_26175_bind_once.test
 test/issues/general/test_26177.test
 test/issues/general/test_26274.test
+test/issues/general/test_26797_icu.test
 test/issues/general/test_26797_parquet.test
 test/issues/general/test_26957.test
 test/issues/general/test_27041.test
@@ -543,6 +548,7 @@ test/optimizer/csv_pushdown.test
 test/optimizer/cte_inlining.test
 test/optimizer/cte_statistics_propagation.test
 test/optimizer/date_trunc_simplification.test
+test/optimizer/date_trunc_simplification_icu.test
 test/optimizer/deliminator_nullability.test
 test/optimizer/disjunctive_join_rewriter.test
 test/optimizer/disjunctive_join_rewriter_exclusions.test
@@ -680,6 +686,7 @@ test/optimizer/pushdown/table_or_pushdown.test
 test/optimizer/pushdown/test_constant_or_null_pushdown.test
 test/optimizer/pushdown/test_pushdown_cte_group_by_all.test
 test/optimizer/pushdown/timestamp_to_date_infinity_pushdown.test
+test/optimizer/pushdown/timestamp_to_date_pushdown.test
 test/optimizer/pushdown/type_pushdown_projection_index.test
 test/optimizer/pushdown/type_pushdown_virtual_column.test
 test/optimizer/pushdown/volatile_filter_aggregate_distinct.test
@@ -752,8 +759,10 @@ test/optimizer/string_prefix.test
 test/optimizer/struct_cast_can_throw_reordering.test
 test/optimizer/table_in_out_unique_keys.test
 test/optimizer/temporal_cardinality_bounds.test
+test/optimizer/temporal_cardinality_bounds_icu.test
 test/optimizer/test_aggregate_function_rewrite.test
 test/optimizer/test_try_cast_decimal.test
+test/optimizer/timestamp_comparisons.test
 test/optimizer/topn/complex_top_n.test
 test/optimizer/topn/topn_optimizer.test
 test/optimizer/topn_window_elimination_filter_above_null.test
@@ -1310,6 +1319,7 @@ test/sql/binder/group_by_incremental_alias.test
 test/sql/binder/group_by_qualification.test
 test/sql/binder/integer_literal_binding.test
 test/sql/binder/missing_column_error.test
+test/sql/binder/named_parameter_cast.test
 test/sql/binder/not_similar_to.test
 test/sql/binder/old_implicit_cast.test
 test/sql/binder/old_implicit_cast_template.test
@@ -1374,6 +1384,7 @@ test/sql/cast/test_string_binary_cast.test
 test/sql/cast/test_string_cast.test
 test/sql/cast/test_try_cast.test
 test/sql/cast/timestamp_casts.test
+test/sql/cast/timestamp_casts_icu.test
 test/sql/cast/timestamp_date_cast.test
 test/sql/cast/try_cast_blob_to_bit.test
 test/sql/cast/try_cast_union_impossible.test
@@ -1424,6 +1435,7 @@ test/sql/catalog/did_you_mean_default_entries.test
 test/sql/catalog/drop_create_rollback.test
 test/sql/catalog/function/attached_macro.test
 test/sql/catalog/function/builtin_macro_parser_settings.test
+test/sql/catalog/function/default_macro_shadowing.test
 test/sql/catalog/function/default_macro_shadowing_logging.test
 test/sql/catalog/function/default_table_macro_shadowing.test
 test/sql/catalog/function/information_schema_macro.test
@@ -1846,6 +1858,7 @@ test/sql/copy/csv/test_csv_no_trailing_newline.test
 test/sql/copy/csv/test_csv_options_typed_null.test
 test/sql/copy/csv/test_csv_projection_pushdown.test
 test/sql/copy/csv/test_csv_projection_pushdown_glob.test
+test/sql/copy/csv/test_csv_timestamp_tz_icu.test
 test/sql/copy/csv/test_date.test
 test/sql/copy/csv/test_date_sniffer.test
 test/sql/copy/csv/test_dateformat.test
@@ -2091,6 +2104,7 @@ test/sql/copy/parquet/parquet_signed_zero.test
 test/sql/copy/parquet/parquet_silly.test
 test/sql/copy/parquet/parquet_sqlnull_write.test
 test/sql/copy/parquet/parquet_string_stats.test
+test/sql/copy/parquet/parquet_timestamptz_ns_as_timestamp.test
 test/sql/copy/parquet/parquet_union_by_name.test
 test/sql/copy/parquet/parquet_variant_leaf_types.test
 test/sql/copy/parquet/parquet_virtual_columns.test
@@ -2133,6 +2147,7 @@ test/sql/copy/parquet/test_parquet_stats.test
 test/sql/copy/parquet/timestamp_ms_stats.test
 test/sql/copy/parquet/timestamp_s.test
 test/sql/copy/parquet/timetz_parquet.test
+test/sql/copy/parquet/timezone.test
 test/sql/copy/parquet/union_by_name_hive_partitioning.test
 test/sql/copy/parquet/union_by_name_null_nested.test
 test/sql/copy/parquet/union_by_name_pushdown.test
@@ -2397,6 +2412,7 @@ test/sql/export/export_csv_empty_strings.test
 test/sql/export/export_database.test
 test/sql/export/export_exhausted_sequence.test
 test/sql/export/export_external_access.test
+test/sql/export/export_functions.test
 test/sql/export/export_hive_path.test
 test/sql/export/export_indexes.test
 test/sql/export/export_legacy_options.test
@@ -2432,6 +2448,7 @@ test/sql/filter/test_constant_comparisons.test
 test/sql/filter/test_dynamic_filter_nullable.test
 test/sql/filter/test_expression_executor_select.test
 test/sql/filter/test_illegal_filters.test
+test/sql/filter/test_last_option_corruption.test
 test/sql/filter/test_like_null.test
 test/sql/filter/test_obsolete_filters.test
 test/sql/filter/test_or_pushdown.test
@@ -2516,6 +2533,7 @@ test/sql/function/generic/table_func_varargs.test
 test/sql/function/generic/test_approx_database_count.test
 test/sql/function/generic/test_barrier.test
 test/sql/function/generic/test_between.test
+test/sql/function/generic/test_between_sideeffects.test
 test/sql/function/generic/test_boolean_test.test
 test/sql/function/generic/test_connection_count.test
 test/sql/function/generic/test_if.test
@@ -2575,6 +2593,7 @@ test/sql/function/list/generate_series.test
 test/sql/function/list/generate_series_timestamp.test
 test/sql/function/list/generate_series_timestamp_range_end.test
 test/sql/function/list/generate_subscripts.test
+test/sql/function/list/icu_generate_series_timestamptz.test
 test/sql/function/list/lambda_constant_null.test
 test/sql/function/list/lambdas/arrow/expression_iterator_cases_deprecated.test
 test/sql/function/list/lambdas/arrow/filter_deprecated.test
@@ -2762,6 +2781,7 @@ test/sql/function/string/test_jaro_winkler.test
 test/sql/function/string/test_left.test
 test/sql/function/string/test_length.test
 test/sql/function/string/test_levenshtein.test
+test/sql/function/string/test_levenshtein_interrupt.test
 test/sql/function/string/test_like.test
 test/sql/function/string/test_like_escape.test
 test/sql/function/string/test_like_many_wildcards.test
@@ -2809,9 +2829,14 @@ test/sql/function/time/test_extract.test
 test/sql/function/time/test_extract_stats.test
 test/sql/function/time/test_time_bucket_time.test
 test/sql/function/timestamp/age.test
+test/sql/function/timestamp/current_time.test
+test/sql/function/timestamp/current_timestamp.test
 test/sql/function/timestamp/date_sub_diff.test
 test/sql/function/timestamp/date_trunc_fixed_overflow.test
 test/sql/function/timestamp/epoch.test
+test/sql/function/timestamp/icu_get_time_overflow.test
+test/sql/function/timestamp/icu_timestamptz_ns_to_date_min.test
+test/sql/function/timestamp/icu_try_cast_varchar_timestamptz_range.test
 test/sql/function/timestamp/make_date.test
 test/sql/function/timestamp/strptime_timestamp_ns_range.test
 test/sql/function/timestamp/strptime_year_day_366.test
@@ -2819,6 +2844,16 @@ test/sql/function/timestamp/test_date_diff_epoch.test
 test/sql/function/timestamp/test_date_part.test
 test/sql/function/timestamp/test_extract.test
 test/sql/function/timestamp/test_extract_ms.test
+test/sql/function/timestamp/test_icu_age.test
+test/sql/function/timestamp/test_icu_dateadd.test
+test/sql/function/timestamp/test_icu_dateadd_ns.test
+test/sql/function/timestamp/test_icu_datepart_ns.test
+test/sql/function/timestamp/test_icu_datetrunc.test
+test/sql/function/timestamp/test_icu_strftime.test
+test/sql/function/timestamp/test_icu_strptime.test
+test/sql/function/timestamp/test_icu_time_bucket_repeated_local_time.test
+test/sql/function/timestamp/test_icu_time_bucket_timestamptz.test
+test/sql/function/timestamp/test_last_modified.test
 test/sql/function/timestamp/test_now.test
 test/sql/function/timestamp/test_now_prepared.test
 test/sql/function/timestamp/test_strftime_timestamp.test
@@ -2827,12 +2862,16 @@ test/sql/function/timestamp/test_strptime.test
 test/sql/function/timestamp/test_strptime_edge_paths.test
 test/sql/function/timestamp/test_strptime_nonascii.test
 test/sql/function/timestamp/test_time_bucket_timestamp.test
+test/sql/function/timestamp/test_timestamp_difference_range.test
 test/sql/function/timestamp/test_timestamp_lower_bound.test
 test/sql/function/timestamp/test_try_strptime.test
 test/sql/function/timestamp/test_try_strptime_special.test
+test/sql/function/timetz/icu_timezone_offset_range.test
 test/sql/function/timetz/test_date_part.test
 test/sql/function/timetz/test_extract.test
+test/sql/function/timetz/timetz_group_by.test
 test/sql/function/uuid/test_uuid.test
+test/sql/function/uuid/test_uuid_function.test
 test/sql/function/variant/blob_offset_overflow.test
 test/sql/function/variant/variant_array_length.test
 test/sql/function/variant/variant_array_length_shredded.test
@@ -3253,6 +3292,7 @@ test/sql/json/scalar/test_json_exists.test
 test/sql/json/scalar/test_json_extract.test
 test/sql/json/scalar/test_json_extract_input_types.test
 test/sql/json/scalar/test_json_geometry_crs.test
+test/sql/json/scalar/test_json_icu.test
 test/sql/json/scalar/test_json_insert.test
 test/sql/json/scalar/test_json_keys.test
 test/sql/json/scalar/test_json_merge_deep_nesting.test
@@ -3472,6 +3512,7 @@ test/sql/optimizer/modulo_zonemap_pruning.test
 test/sql/optimizer/monotone_function_zonemap_pruning.test
 test/sql/optimizer/monotone_preimage.test
 test/sql/optimizer/monotone_preimage_tinyint_boundaries.test
+test/sql/optimizer/monotone_preimage_tz.test
 test/sql/optimizer/multiple_column_stats_pruning.test
 test/sql/optimizer/narrowing_cast_not_invertible.test
 test/sql/optimizer/not_conjunction_simplification.test
@@ -3496,6 +3537,8 @@ test/sql/optimizer/plan/test_unused_column_after_join.test
 test/sql/optimizer/power_zonemap_pruning.test
 test/sql/optimizer/predicate_factoring.test
 test/sql/optimizer/prefix_zonemap_pruning.test
+test/sql/optimizer/projection_placement/lift_through_left_join_filter.test
+test/sql/optimizer/projection_placement/lift_through_nested_joins.test
 test/sql/optimizer/pushdown/pushdown_safe_decimal_cast.test
 test/sql/optimizer/pushdown_extract_multiple_filters.test
 test/sql/optimizer/remove_unused_columns_nested_struct_cast.test
@@ -3523,6 +3566,7 @@ test/sql/optimizer/struct_segment_pruning.test
 test/sql/optimizer/substring_zonemap_pruning.test
 test/sql/optimizer/sum_aggregate_stats_propagation.test
 test/sql/optimizer/table_filters.test
+test/sql/optimizer/temporal_cast_dst.test
 test/sql/optimizer/temporal_cast_zonemap.test
 test/sql/optimizer/test_common_subplan_aggregate_columns.test
 test/sql/optimizer/test_common_subplan_cte_binding_order.test
@@ -3558,9 +3602,11 @@ test/sql/optimizer/test_rowid_vector_pruning_results.test
 test/sql/optimizer/test_window_join_pushdown.test
 test/sql/optimizer/test_window_self_join.test
 test/sql/optimizer/tests_no_pushdown_under_samples.test
+test/sql/optimizer/timestamp_tz_cast_zonemap_pruning.test
 test/sql/optimizer/timestamp_unit_cast_zonemap_pruning.test
 test/sql/optimizer/topn_window_elimination_argument_order.test
 test/sql/optimizer/topn_window_elimination_computed_filter.test
+test/sql/optimizer/topn_window_elimination_late_materialization.test
 test/sql/optimizer/topn_window_elimination_max_n.test
 test/sql/optimizer/topn_window_elimination_multiplicity.test
 test/sql/optimizer/topn_window_elimination_nullable_order.test
@@ -3848,6 +3894,7 @@ test/sql/prepared/prepared_rebind_macro_view.test
 test/sql/prepared/prepared_select.test
 test/sql/prepared/prepared_stale_statistics.test
 test/sql/prepared/prepared_statistics_optimization.test
+test/sql/prepared/prepared_time_zone.test
 test/sql/prepared/prepared_update.test
 test/sql/prepared/test_basic_prepare.test
 test/sql/prepared/test_issue_2079.test
@@ -3959,6 +4006,7 @@ test/sql/setops/union_single_dedup.test
 test/sql/setops/value_union.test
 test/sql/settings/access_mode.test
 test/sql/settings/allowed_configs.test
+test/sql/settings/allowed_configs_extensions.test
 test/sql/settings/allowed_directories.test
 test/sql/settings/allowed_directories_atomic_update.test
 test/sql/settings/allowed_directories_home_directory.test
@@ -3997,6 +4045,7 @@ test/sql/settings/setting_preserve_identifier_case.test
 test/sql/settings/setting_profiling_mode.test
 test/sql/settings/setting_threads.test
 test/sql/settings/setting_validation_and_reset.test
+test/sql/settings/settings_icu.test
 test/sql/settings/test_disabled_file_systems.test
 test/sql/settings/test_disabled_file_systems_whitespace.test
 test/sql/settings/test_disabled_local_filesystem_metadata.test
@@ -4012,6 +4061,7 @@ test/sql/show_select/describe_rowid.test
 test/sql/show_select/describe_subquery.test
 test/sql/show_select/show_quote_identifier.test
 test/sql/show_select/show_select_constraints.test
+test/sql/show_select/show_settings_extension.test
 test/sql/show_select/summarize_subquery.test
 test/sql/show_select/test_describe_all.test
 test/sql/show_select/test_describe_quoted.test
@@ -4817,6 +4867,7 @@ test/sql/table_function/external_resource_types.test
 test/sql/table_function/external_resources_type_pruning.test
 test/sql/table_function/external_resources_where_pruning.test
 test/sql/table_function/glob_prepared.test
+test/sql/table_function/icu_range_timestamptz_lateral_empty.test
 test/sql/table_function/information_schema.test
 test/sql/table_function/information_schema_fkey_constraint_names.test
 test/sql/table_function/information_schema_issue12867.test
@@ -4825,6 +4876,10 @@ test/sql/table_function/lateral_table_function.test
 test/sql/table_function/postgres_setof_compatibility.test
 test/sql/table_function/range_cardinality_extremes.test
 test/sql/table_function/range_function_different_iterators.test
+test/sql/table_function/range_function_lateral.test
+test/sql/table_function/range_lateral_parallel.test
+test/sql/table_function/range_lateral_threads.test
+test/sql/table_function/range_non_foldable.test
 test/sql/table_function/range_timestamp.test
 test/sql/table_function/range_timestamp_lateral_empty.test
 test/sql/table_function/register_external_resource.test
@@ -4836,6 +4891,16 @@ test/sql/table_function/test_range_function.test
 test/sql/table_function/test_repeat_function.test
 test/sql/table_function/test_repeat_row_function.test
 test/sql/table_function/test_table_function.test
+test/sql/timezone/disable_timestamptz_casts.test
+test/sql/timezone/test_icu_casts.test
+test/sql/timezone/test_icu_offset_seconds_roundtrip.test
+test/sql/timezone/test_icu_parse_time_zone_per_row.test
+test/sql/timezone/test_icu_timezone.test
+test/sql/timezone/test_icu_timezone_edge_cases.test
+test/sql/timezone/test_icu_timezone_far_future.test
+test/sql/timezone/test_icu_timezone_properties.test
+test/sql/timezone/timestamptz_ns_to_date.test
+test/sql/timezone/timestamptz_ns_to_timestamp.test
 test/sql/topn/test_top_n.test
 test/sql/topn/test_top_n_distinct_row_group_pruner.test
 test/sql/topn/test_top_n_lists.test
@@ -5380,14 +5445,17 @@ test/sql/types/time/test_time_2411.test
 test/sql/types/time/test_time_ns.test
 test/sql/types/time/test_time_tz.test
 test/sql/types/time/test_time_tz_collate.test
+test/sql/types/time/test_time_tz_icu.test
 test/sql/types/time/time_beyond_day.test
 test/sql/types/time/time_cast_trailing_text.test
+test/sql/types/time/time_cast_trailing_text_icu.test
 test/sql/types/time/time_limits.test
 test/sql/types/time/time_parsing.test
 test/sql/types/time/time_try_cast.test
 test/sql/types/time/timetz_minmax_order.test
 test/sql/types/timestamp/alternative_timestamp_casts.test
 test/sql/types/timestamp/bc_timestamp.test
+test/sql/types/timestamp/infinity_cast_coverage.test
 test/sql/types/timestamp/test_incorrect_timestamp.test
 test/sql/types/timestamp/test_infinite_time.test
 test/sql/types/timestamp/test_timestamp.test
@@ -5395,17 +5463,21 @@ test/sql/types/timestamp/test_timestamp_2411.test
 test/sql/types/timestamp/test_timestamp_auto_casting.test
 test/sql/types/timestamp/test_timestamp_ms.test
 test/sql/types/timestamp/test_timestamp_round_to_lower_precision_overflow.test
+test/sql/types/timestamp/test_timestamp_to_tz_cast.test
 test/sql/types/timestamp/test_timestamp_types.test
 test/sql/types/timestamp/test_timestamp_tz.test
 test/sql/types/timestamp/timestamp_limits.test
+test/sql/types/timestamp/timestamp_ms_timestamptz_mixing.test
 test/sql/types/timestamp/timestamp_ns_interval_add.test
 test/sql/types/timestamp/timestamp_ns_lower_bound.test
 test/sql/types/timestamp/timestamp_offset_boundaries.test
 test/sql/types/timestamp/timestamp_precision.test
 test/sql/types/timestamp/timestamp_round_out_of_range.test
 test/sql/types/timestamp/timestamp_time_of_day_overflow.test
+test/sql/types/timestamp/timestamp_timezone_cast.test
 test/sql/types/timestamp/timestamp_try_cast.test
 test/sql/types/timestamp/timestamptz_ns_casts.test
+test/sql/types/timestamp/utc_offset.test
 test/sql/types/type/test_make_get_type.test
 test/sql/types/type/test_type_storage.test
 test/sql/types/type_constructor_error_location.test
@@ -5470,11 +5542,13 @@ test/sql/types/variant/variant_cast_parent_path_order.test
 test/sql/types/variant/variant_cast_stats.test
 test/sql/types/variant/variant_cast_stats_json.test
 test/sql/types/variant/variant_cast_type_null.test
+test/sql/types/variant/variant_cast_tz_from_string.test
 test/sql/types/variant/variant_casts.test
 test/sql/types/variant/variant_decimal_arithmetic.test
 test/sql/types/variant/variant_distinct.test
 test/sql/types/variant/variant_extract_json_cast_shredded.test
 test/sql/types/variant/variant_extract_missing_key_shredded.test
+test/sql/types/variant/variant_icu_casts.test
 test/sql/types/variant/variant_map_to_variant_filter.test
 test/sql/types/variant/variant_object_key_order.test
 test/sql/types/variant/variant_object_key_order_json.test

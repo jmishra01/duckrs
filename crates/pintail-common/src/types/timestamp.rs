@@ -459,7 +459,8 @@ mod tests {
             p("1992-01-01 12:00:00 x").is_ok(),
             "non-UTC zones are ignored unless applied"
         );
-        assert!(p("1992-01-01 12:00:00 +").is_err());
+        // `CharacterIsTimeZone` takes `+`, `-` and `:` into a zone name
+        assert!(p("1992-01-01 12:00:00 +").is_ok());
         assert_eq!(
             Timestamp::parse_ns("2020-01-01 00:00:00.123456789").unwrap(),
             1_577_836_800_123_456_789
