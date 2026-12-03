@@ -209,7 +209,8 @@ The `Appender` keeps rows as `Vec<Value>`. On `flush` it builds `DataChunk`s of 
 which inserts them with `INSERT INTO t (...) SELECT * FROM __internal_appender_chunks()`.
 
 `record_batches` walks the `ColumnDataCollection` of a `QueryResult` in slices of `batch_rows`
-rows and builds one Arrow array per column with `arrow_array`, value by value, then a
+rows and builds one Arrow array per column with `chunk_batch`, from the typed vectors (nested
+types from their typed children; only the types Arrow gets as text go value by value), then a
 `RecordBatch` with `arrow_schema`.
 
 ## Status and gaps
@@ -217,13 +218,13 @@ rows and builds one Arrow array per column with `arrow_array`, value by value, t
 From `../../docs/REMAINING_WORK.md`, item 43 (Rust API) and item 41 (C API):
 
 - Done: `Appender`; Arrow `RecordBatch` export with C++'s default types (`query_arrow`,
-  `record_batches`); `Relation` (table, values, filter, project, aggregate, order, limit, distinct,
+  `record_batches`); Arrow batches read into chunks (`arrow_chunks`, for Flight SQL's ingest and
+  parameters); `Relation` (table, values, filter, project, aggregate, order, limit, distinct,
   joins, set operations), as SQL; results a chunk at a time (`stream` / `fetch`), from the
   materialized result.
 - Not done:
   - True streaming: results are not streamed while the query runs, because the executor
     materializes them. `stream` gives no memory saving over `query`.
-  - Appending Arrow batches (Arrow goes out, not in).
   - `Relation` from Rust closures, or with its own query plans rather than SQL text.
   - A C API: `pintail-capi`, implementing `duckdb.h` and passing `test/api/capi/*`, has no code yet
     (item 41).

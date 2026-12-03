@@ -1,7 +1,9 @@
 // Ported from duckdb/src/common/arrow/arrow_converter.cpp and arrow_appender.cpp @ rust-port-baseline
 //
 //! Results as Arrow record batches (`QueryResult::FetchArrowTable`), with the types C++ gives them by default:
-//! HUGEINT as DECIMAL(38, 0), VARCHAR as `Utf8`, UUID and the types Arrow has no equivalent of as their text.
+//! HUGEINT and UHUGEINT as DECIMAL(38, 0), TIME WITH TIME ZONE as its time of day, an ENUM as a dictionary, an
+//! ARRAY as a fixed-size list, a UNION as a sparse union, BIT as its stored bytes, VARCHAR as `Utf8`, UUID and
+//! the types Arrow has no equivalent of as their text.
 
 use crate::{DataChunk, LogicalType, LogicalTypeId, QueryResult, Value};
 use arrow::array::{
@@ -10,10 +12,15 @@ use arrow::array::{
     Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow::array::{ArrowPrimitiveType, BinaryBuilder, PrimitiveArray, StringBuilder};
+use arrow::array::{
+    ArrowPrimitiveType, BinaryBuilder, DictionaryArray, FixedSizeListArray, PrimitiveArray, StringBuilder, UnionArray,
+};
 use arrow::buffer::ScalarBuffer;
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field, Fields, IntervalMonthDayNano, Schema, TimeUnit};
+use arrow::datatypes::{
+    ArrowDictionaryKeyType, DataType, Field, FieldRef, Fields, IntervalMonthDayNano, Schema, Time64NanosecondType,
+    TimeUnit, UnionFields, UnionMode,
+};
 use arrow::datatypes::{
     Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
     IntervalMonthDayNanoType, SchemaRef, Time64MicrosecondType, TimestampMicrosecondType, TimestampMillisecondType,
@@ -39,7 +46,7 @@ pub fn arrow_type(ty: &LogicalType) -> DataType {
         USmallInt => DataType::UInt16,
         UInteger => DataType::UInt32,
         UBigInt => DataType::UInt64,
-        HugeInt => DataType::Decimal128(38, 0),
+        HugeInt | UHugeInt => DataType::Decimal128(38, 0),
         Float => DataType::Float32,
         Double => DataType::Float64,
         Decimal => {
@@ -47,19 +54,27 @@ pub fn arrow_type(ty: &LogicalType) -> DataType {
             DataType::Decimal128(width, scale as i8)
         }
         Date => DataType::Date32,
-        Time => DataType::Time64(TimeUnit::Microsecond),
+        Time | TimeTz => DataType::Time64(TimeUnit::Microsecond),
+        TimeNs => DataType::Time64(TimeUnit::Nanosecond),
         Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
         TimestampSec => DataType::Timestamp(TimeUnit::Second, None),
         TimestampMs => DataType::Timestamp(TimeUnit::Millisecond, None),
         TimestampNs => DataType::Timestamp(TimeUnit::Nanosecond, None),
         TimestampTz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        TimestampTzNs => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
         Interval => DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano),
-        Blob => DataType::Binary,
-        List | Array => DataType::List(Arc::new(Field::new(
-            "l",
-            arrow_type(ty.child_type().unwrap_or(&LogicalType::SQLNULL)),
-            true,
-        ))),
+        Blob | Bit => DataType::Binary,
+        List => DataType::List(list_field(ty)),
+        Array => DataType::FixedSizeList(list_field(ty), ty.array_size().unwrap_or(0) as i32),
+        Enum => {
+            let key = match ty.physical_type() {
+                PhysicalType::UInt8 => DataType::UInt8,
+                PhysicalType::UInt16 => DataType::UInt16,
+                _ => DataType::UInt32,
+            };
+            DataType::Dictionary(Box::new(key), Box::new(DataType::Utf8))
+        }
+        Union => DataType::Union(union_fields(ty), UnionMode::Sparse),
         Struct => DataType::Struct(struct_fields(ty)),
         Map => {
             let entry = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
@@ -76,6 +91,26 @@ pub fn arrow_type(ty: &LogicalType) -> DataType {
         SqlNull => DataType::Null,
         _ => DataType::Utf8,
     }
+}
+
+/// The item field of a LIST or ARRAY.
+fn list_field(ty: &LogicalType) -> FieldRef {
+    Arc::new(Field::new(
+        "l",
+        arrow_type(ty.child_type().unwrap_or(&LogicalType::SQLNULL)),
+        true,
+    ))
+}
+
+/// The members of a UNION, numbered by their tags (C++'s `+us:0,1,...`); the tag child is not one.
+fn union_fields(ty: &LogicalType) -> UnionFields {
+    let members = &ty.struct_children()[1..];
+    UnionFields::from_fields(
+        members
+            .iter()
+            .map(|(name, member)| Field::new(name, arrow_type(member), true))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn struct_fields(ty: &LogicalType) -> Fields {
@@ -130,6 +165,17 @@ fn float(value: &Value) -> Option<f64> {
 /// The values of one column as an array of `arrow_type(ty)` (`ArrowAppender`).
 pub fn arrow_array(ty: &LogicalType, values: &[&Value]) -> Result<ArrayRef> {
     use LogicalTypeId::*;
+    if matches!(
+        ty.id(),
+        UHugeInt | TimeTz | TimeNs | TimestampTzNs | Bit | Array | Enum | Union
+    ) {
+        // the types C++ appends only from vectors: the values are written into one first
+        let mut vector = Vector::new(ty.clone(), values.len());
+        for (row, value) in values.iter().enumerate() {
+            vector.set_value(row, value)?;
+        }
+        return column_array(&vector, ty, values.len());
+    }
     let ints = || values.iter().map(|v| integer(v)).collect::<Vec<_>>();
     Ok(match ty.id() {
         Boolean => Arc::new(BooleanArray::from(
@@ -219,7 +265,7 @@ pub fn arrow_array(ty: &LogicalType, values: &[&Value]) -> Result<ArrayRef> {
                 })
                 .collect::<Vec<_>>(),
         )),
-        List | Array => {
+        List => {
             let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
             let mut offsets = vec![0i32];
             let mut children: Vec<&Value> = Vec::new();
@@ -450,15 +496,38 @@ fn nested_array(column: &Vector, ty: &LogicalType, rows: usize) -> Result<Option
                 _ => unreachable!("a list or a map"),
             }
         }
+        // every row holds `size` items, a NULL one too, as the vector's child does (`ArrowFixedSizeListData`)
         Array => {
-            let size = ty.array_size().unwrap_or(0) as usize;
-            let (selection, offsets) = list_rows(column, rows, |row| (row * size, size));
-            let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
-            let child = child_array(column.array_child(), &child_type, selection)?;
-            let DataType::List(field) = arrow_type(ty) else {
-                unreachable!("a list")
+            let DataType::FixedSizeList(field, size) = arrow_type(ty) else {
+                unreachable!("a fixed-size list")
             };
-            Arc::new(ListArray::new(field, OffsetBuffer::new(offsets.into()), child, nulls))
+            let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
+            let child = column_array(column.array_child(), &child_type, rows * size as usize)?;
+            Arc::new(
+                FixedSizeListArray::try_new(field, size, child, nulls)
+                    .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))?,
+            )
+        }
+        // a sparse union: each member a full column, NULL but where the row's tag picks it; a NULL row has tag 0
+        // and every member NULL (`ArrowUnionData`)
+        Union => {
+            let children = column.struct_children();
+            let tags = column_array(&children[0], &LogicalType::UTINYINT, rows)?;
+            let tags = tags.as_any().downcast_ref::<UInt8Array>().expect("UTINYINT tags");
+            let type_ids: ScalarBuffer<i8> = (0..rows)
+                .map(|row| if column.is_valid(row) { tags.value(row) as i8 } else { 0 })
+                .collect();
+            let members = &ty.struct_children()[1..];
+            let mut columns = Vec::with_capacity(members.len());
+            for (index, (member, (_, member_type))) in children[1..].iter().zip(members).enumerate() {
+                let picked =
+                    NullBuffer::from_iter((0..rows).map(|row| column.is_valid(row) && type_ids[row] == index as i8));
+                columns.push(masked(column_array(member, member_type, rows)?, Some(&picked))?);
+            }
+            Arc::new(
+                UnionArray::try_new(union_fields(ty), type_ids, None, columns)
+                    .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))?,
+            )
         }
         Struct => {
             let fields = struct_fields(ty);
@@ -535,13 +604,33 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
             };
             Arc::new(unscaled(column, rows)?.with_precision_and_scale(width, scale).ok()?)
         }
+        // as C++ appends it: the bits of the unsigned value
+        UHugeInt => Arc::new(
+            primitive::<u128, Decimal128Type>(column, rows, |v| *v as i128)
+                .with_precision_and_scale(38, 0)
+                .ok()?,
+        ),
         Date => Arc::new(primitive::<crate::Date, Date32Type>(column, rows, |d| d.0)),
         Time => Arc::new(primitive::<crate::Time, Time64MicrosecondType>(column, rows, |t| t.0)),
+        // the time of day without its offset (`ArrowTimeTzConverter`)
+        TimeTz => Arc::new(primitive::<pintail_common::types::TimeTz, Time64MicrosecondType>(
+            column,
+            rows,
+            |t| t.time().0,
+        )),
+        TimeNs => copy::<i64, Time64NanosecondType>(column, rows),
         Timestamp => copy::<i64, TimestampMicrosecondType>(column, rows),
         TimestampSec => copy::<i64, TimestampSecondType>(column, rows),
         TimestampMs => copy::<i64, TimestampMillisecondType>(column, rows),
         TimestampNs => copy::<i64, TimestampNanosecondType>(column, rows),
         TimestampTz => Arc::new(copy_tz(column, rows)),
+        TimestampTzNs => Arc::new(primitive::<i64, TimestampNanosecondType>(column, rows, |t| *t).with_timezone("UTC")),
+        Enum => match column.physical_type() {
+            PhysicalType::UInt8 => enum_array::<u8, UInt8Type>(column, ty, rows)?,
+            PhysicalType::UInt16 => enum_array::<u16, UInt16Type>(column, ty, rows)?,
+            PhysicalType::UInt32 => enum_array::<u32, UInt32Type>(column, ty, rows)?,
+            _ => return None,
+        },
         Interval => Arc::new(primitive::<crate::Interval, IntervalMonthDayNanoType>(
             column,
             rows,
@@ -560,7 +649,7 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
             }
             Arc::new(builder.finish())
         }
-        Blob => {
+        Blob | Bit => {
             let mut builder = BinaryBuilder::with_capacity(rows, rows * 16);
             for row in 0..rows {
                 match column.str_at(row) {
@@ -576,6 +665,17 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
 
 fn copy_tz(column: &Vector, rows: usize) -> TimestampMicrosecondArray {
     primitive::<crate::Timestamp, TimestampMicrosecondType>(column, rows, |t| t.0).with_timezone("UTC")
+}
+
+/// An ENUM column as a dictionary of its values, keyed by the codes the vector holds (`ArrowEnumData`).
+fn enum_array<T, K>(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRef>
+where
+    T: NativeType + Copy,
+    K: ArrowDictionaryKeyType<Native = T>,
+{
+    let keys = primitive::<T, K>(column, rows, |v| *v);
+    let values: ArrayRef = Arc::new(StringArray::from_iter_values(ty.enum_values()));
+    Some(Arc::new(DictionaryArray::<K>::try_new(keys, values).ok()?))
 }
 
 #[cfg(test)]
@@ -685,6 +785,107 @@ mod tests {
                 field.name()
             );
         }
+    }
+
+    #[test]
+    fn types_cpp_gives_arrow_its_own_way() {
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::Time64NanosecondType;
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")
+            .unwrap();
+        let sql = "SELECT \
+            CASE WHEN i = 3 THEN NULL ELSE (['sad', 'ok', 'happy'])[i % 3 + 1]::mood END AS e, \
+            CASE WHEN i = 0 THEN 340282366920938463463374607431768211455::UHUGEINT ELSE i::UHUGEINT END AS uh, \
+            TIMETZ '12:34:56.5+02' AS ttz, \
+            CASE WHEN i = 3 THEN NULL ELSE [i, NULL, i + 2]::INTEGER[3] END AS a, \
+            CASE WHEN i = 3 THEN NULL WHEN i % 2 = 0 THEN union_value(num := i::INTEGER) \
+                ELSE union_value(str := 'x' || i) END::UNION(num INTEGER, str VARCHAR) AS u, \
+            '10110'::BIT AS bt \
+            FROM range(4) t(i)";
+        let batches = connection.query_arrow(sql, usize::MAX).unwrap();
+        let batch = &batches[0];
+        let schema = batch.schema();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8))
+        );
+        let moods = batch.column(0).as_dictionary::<UInt8Type>();
+        let words = moods.values().as_string::<i32>();
+        let mood = |row: usize| {
+            moods
+                .is_valid(row)
+                .then(|| words.value(moods.keys().value(row) as usize))
+        };
+        assert_eq!(
+            (0..4).map(mood).collect::<Vec<_>>(),
+            [Some("sad"), Some("ok"), Some("happy"), None]
+        );
+
+        let huge = batch.column(1).as_primitive::<Decimal128Type>();
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(38, 0));
+        assert_eq!(
+            (huge.value(0), huge.value(2)),
+            (-1, 2),
+            "the bits of the unsigned value, as C++ gives them"
+        );
+
+        assert_eq!(schema.field(2).data_type(), &DataType::Time64(TimeUnit::Microsecond));
+        let time = batch.column(2).as_primitive::<Time64MicrosecondType>();
+        assert_eq!(
+            time.value(0),
+            (12 * 3600 + 34 * 60 + 56) * 1_000_000 + 500_000,
+            "the time without its offset"
+        );
+
+        let DataType::FixedSizeList(_, 3) = schema.field(3).data_type() else {
+            panic!("{:?}", schema.field(3).data_type())
+        };
+        let arrays = batch.column(3).as_fixed_size_list();
+        assert!(arrays.is_null(3));
+        let items = arrays.value(1);
+        let items = items.as_primitive::<Int32Type>();
+        assert_eq!((items.value(0), items.is_null(1), items.value(2)), (1, true, 3));
+
+        let DataType::Union(fields, arrow::datatypes::UnionMode::Sparse) = schema.field(4).data_type() else {
+            panic!("{:?}", schema.field(4).data_type())
+        };
+        assert_eq!(
+            fields.iter().map(|(id, f)| (id, f.name().as_str())).collect::<Vec<_>>(),
+            [(0, "num"), (1, "str")]
+        );
+        let union = batch.column(4).as_union();
+        assert_eq!(union.type_ids().to_vec(), [0, 1, 0, 0]);
+        let numbers = union.child(0).as_primitive::<Int32Type>();
+        let strings = union.child(1).as_string::<i32>();
+        assert_eq!((numbers.value(0), numbers.value(2), strings.value(1)), (0, 2, "x1"));
+        assert!(
+            numbers.is_null(1) && strings.is_null(0),
+            "a member is NULL where another is picked"
+        );
+        assert!(
+            numbers.is_null(3) && strings.is_null(3),
+            "a NULL row has every member NULL"
+        );
+
+        assert_eq!(schema.field(5).data_type(), &DataType::Binary);
+        // the stored bytes, as C++'s string appender copies them: the count of padding bits, then the bits padded
+        // with ones
+        assert_eq!(batch.column(5).as_binary::<i32>().value(0), [3, 0b1111_0110]);
+
+        let ns = connection
+            .query_arrow("SELECT '01:02:03.000000004'::TIME_NS AS t", usize::MAX)
+            .unwrap();
+        assert_eq!(
+            ns[0].schema().field(0).data_type(),
+            &DataType::Time64(TimeUnit::Nanosecond)
+        );
+        assert_eq!(
+            ns[0].column(0).as_primitive::<Time64NanosecondType>().value(0),
+            3_723_000_000_004
+        );
     }
 
     #[test]
