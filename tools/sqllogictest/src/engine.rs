@@ -168,7 +168,7 @@ impl Connection for PintailConnection {
     fn load_extension(&mut self, name: &str) -> bool {
         // what pintail has compiled in; ICU changes the database once loaded, as `LOAD icu` does
         match name {
-            "parquet" | "json" | "tpch" | "tpcds" => true,
+            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" => true,
             "icu" => self.query("LOAD icu").is_ok(),
             _ => false,
         }
