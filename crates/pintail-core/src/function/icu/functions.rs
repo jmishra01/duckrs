@@ -589,6 +589,7 @@ pub fn icu_functions() -> Vec<crate::function::ScalarFunctionSet> {
             .push(std::sync::Arc::new(ScalarFunction::new(name, vec![], result, callback)));
         sets.push(set);
     }
+    sets.extend(super::collation::functions::collation_functions());
     sets
 }
 
