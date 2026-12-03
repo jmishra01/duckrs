@@ -18,7 +18,7 @@
 //! query is done, if it was made for it. A file is removed once nothing reads it.
 
 use crate::storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE;
-use crate::storage::buffer_pool::BufferPool;
+use crate::storage::buffer_pool::{BufferPool, Offloadable};
 use crate::storage::log_writer::serialize_chunk;
 use crate::storage::temporary_memory_manager::TemporaryMemoryState;
 use crate::storage::wal::deserialize_chunk;
@@ -265,16 +265,6 @@ pub struct Held {
 }
 
 impl Held {
-    /// `bytes` more if operators together stay within their part of the limit ([`QueryMemory::try_reserve`]),
-    /// which leaves the rest for the blocks that scans pin; false, with nothing taken, if not.
-    pub fn try_grow(&mut self, bytes: usize) -> bool {
-        if !self.memory.try_reserve(self.tag, bytes) {
-            return false;
-        }
-        self.bytes += bytes;
-        true
-    }
-
     /// `bytes` more, or the out-of-memory error ([`QueryMemory::reserve`]).
     pub fn grow(&mut self, bytes: usize) -> Result<()> {
         self.memory.reserve(self.tag, bytes)?;
@@ -290,30 +280,30 @@ impl Drop for Held {
 }
 
 /// What an operator that keeps rows in memory and cannot spill them (a materialized CTE, a UNION's or ORDER BY's
-/// buffer, a result) holds of the memory limit: C++ keeps those rows in blocks of the buffer manager, so the
-/// pool counts them, and a query that has no room for them fails. Taken as rows come in, given back with the
-/// operator, or when its rows are gone ([`Self::clear`]).
+/// buffer, a result) holds of the memory limit: C++ keeps those rows in blocks of the buffer manager, which the
+/// pool counts and can write to a temporary file. Here they are an [`Offloadable`]: counted while the pool has
+/// room for them, offloaded past that, and never the reason a query fails. Taken as rows come in, given back with
+/// the operator, or when its rows are gone ([`Self::clear`]).
 #[derive(Debug)]
 pub struct Buffered {
     tag: MemoryTag,
-    held: Mutex<Option<Held>>,
+    memory: Mutex<Option<Offloadable>>,
 }
 
 impl Buffered {
     pub fn new(tag: MemoryTag) -> Self {
         Self {
             tag,
-            held: Mutex::new(None),
+            memory: Mutex::new(None),
         }
     }
 
-    /// `bytes` more, while operators together stay within their part of the limit. C++ would write blocks of these
-    /// rows to a temporary file to make room, and fail only when it cannot; these rows cannot go to a file, so past
-    /// that part they are not counted, rather than take the room scans need to pin blocks and fail a query that
-    /// C++ runs.
+    /// `bytes` more.
     pub fn add(&self, bytes: usize) {
-        let mut held = self.held.lock();
-        held.get_or_insert_with(|| current().held(self.tag)).try_grow(bytes);
+        let mut memory = self.memory.lock();
+        let memory = memory.get_or_insert_with(|| Offloadable::new(current().pool().clone(), self.tag));
+        let limit = memory.operators_limit();
+        memory.set(memory.bytes() + bytes, limit);
     }
 
     /// [`Self::add`] what `chunk` takes.
@@ -323,12 +313,12 @@ impl Buffered {
 
     /// The rows are gone: what they held goes back.
     pub fn clear(&self) {
-        self.held.lock().take();
+        self.memory.lock().take();
     }
 
-    /// What it holds now.
+    /// What it holds now, in memory or offloaded.
     pub fn bytes(&self) -> usize {
-        self.held.lock().as_ref().map_or(0, |held| held.bytes)
+        self.memory.lock().as_ref().map_or(0, Offloadable::bytes)
     }
 }
 
@@ -857,11 +847,15 @@ mod tests {
         with_memory(memory.clone(), || {
             let buffered = Buffered::new(MemoryTag::ColumnData);
             buffered.add(600 << 10);
-            // past the operators' part of the limit: not counted, and no error, as C++ would write blocks to a
-            // file instead
+            // past the operators' part of the limit: offloaded, and no error, as C++ would write blocks to a file
             buffered.add(600 << 10);
-            assert_eq!(buffered.bytes(), 600 << 10);
-            assert_eq!(memory.pool().used_by(MemoryTag::ColumnData), 600 << 10);
+            assert_eq!(buffered.bytes(), 1200 << 10);
+            let in_memory = memory.pool().used_by(MemoryTag::ColumnData);
+            assert_eq!(in_memory, (1 << 20) * 9 / 10);
+            // and what has to be in memory takes the room from it
+            memory.reserve(MemoryTag::HashTable, 500 << 10).unwrap();
+            assert_eq!(memory.pool().used_by(MemoryTag::ColumnData), (1 << 20) - (500 << 10));
+            memory.release(MemoryTag::HashTable, 500 << 10);
             buffered.clear();
             assert_eq!(memory.pool().used_memory(), 0);
             buffered.add(100 << 10);

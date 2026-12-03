@@ -136,6 +136,8 @@ pub struct DatabaseInstance {
     /// `DBConfig::replacement_scans`: those the client registered on the database, which every connection to it
     /// consults after its own
     replacement_scans: RwLock<pintail_core::planner::binder::ReplacementScans>,
+    /// what the rows of its tables in memory take of `memory_limit` (IN_MEMORY_TABLE), as of the last statement
+    table_memory: Mutex<Option<storage::buffer_pool::Offloadable>>,
 }
 
 /// What `ATTACH` can say of a file.
@@ -333,6 +335,28 @@ struct OpenTransactions {
 }
 
 impl DatabaseInstance {
+    /// What the rows of its tables in memory take, and those of the databases attached to it, counted against
+    /// `memory_limit` as IN_MEMORY_TABLE (C++ keeps them in blocks of the buffer manager), within the part of the
+    /// limit that operators may hold. What doesn't fit, or what the pool needs room for later, counts as
+    /// offloaded, as C++ would write those blocks to a temporary file rather than fail.
+    fn count_table_memory(&self) {
+        let bytes = self.catalog.bytes_in_memory();
+        {
+            let mut memory = self.table_memory.lock();
+            let memory = memory.get_or_insert_with(|| {
+                storage::buffer_pool::Offloadable::new(
+                    self.buffer_pool.clone(),
+                    pintail_common::memory_tag::MemoryTag::InMemoryTable,
+                )
+            });
+            let limit = memory.operators_limit();
+            memory.set(bytes, limit);
+        }
+        for attached in self.attached.read().values() {
+            attached.count_table_memory();
+        }
+    }
+
     fn with_file_access(file_access: Option<FileAccess>) -> Self {
         pintail_common::types::set_keyword_check(pintail_parser::keywords::is_keyword);
         // `DBConfig::SetDefaultTempDirectory`: `.tmp` for a database in memory
@@ -366,6 +390,7 @@ impl DatabaseInstance {
             attach_options: Vec::new(),
             user_functions: Arc::default(),
             replacement_scans: RwLock::default(),
+            table_memory: Mutex::new(None),
         }
     }
 
@@ -1771,9 +1796,31 @@ pub struct MaterializedQueryResult {
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
     pub collection: ColumnDataCollection,
+    /// what the rows take of `memory_limit` (COLUMN_DATA) while the result is kept
+    memory: Option<storage::buffer_pool::Offloadable>,
 }
 
 impl MaterializedQueryResult {
+    /// Counts what the rows take in `pool`, as COLUMN_DATA, while the result is kept: C++ keeps a result in blocks
+    /// of the buffer manager, which it writes to a temporary file when the pool needs room
+    /// ([`storage::buffer_pool::Offloadable`]).
+    fn count_memory(&mut self, pool: &Arc<storage::buffer_pool::BufferPool>) {
+        let bytes: usize = self
+            .collection
+            .chunks()
+            .map(pintail_core::execution::temporary::estimated_bytes)
+            .sum();
+        // less than a block goes uncounted, as clients that stream a result (the CLI) keep no more than that
+        if bytes < storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE as usize {
+            return;
+        }
+        let mut memory =
+            storage::buffer_pool::Offloadable::new(pool.clone(), pintail_common::memory_tag::MemoryTag::ColumnData);
+        let limit = memory.operators_limit();
+        memory.set(bytes, limit);
+        self.memory = Some(memory);
+    }
+
     pub fn row_count(&self) -> usize {
         self.collection.len()
     }
@@ -2938,6 +2985,7 @@ impl ClientContext {
             Self::add_appended_cte(&mut statements, &alias)?;
         }
         let mut result = MaterializedQueryResult {
+            memory: None,
             names: Vec::new(),
             types: Vec::new(),
             collection: ColumnDataCollection::new(Vec::new()),
@@ -3931,13 +3979,19 @@ impl ClientContext {
             handle: Some(self.interrupt.clone()),
         };
         let zone = self.icu_zone();
-        let result = interrupt::with_state(state, || {
+        let mut result = interrupt::with_state(state, || {
             pintail_core::function::icu::with_zone(zone, || self.run_statement_inner(statement))
         });
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
         if result.is_err() {
             self.interrupt.clear();
         }
+        // what stays in memory after the statement counts against `memory_limit`: its result, while it is kept,
+        // and the rows of the tables in memory
+        if let Ok(result) = &mut result {
+            result.count_memory(&self.db.buffer_pool);
+        }
+        self.db.count_table_memory();
         result
     }
 
@@ -5345,6 +5399,7 @@ impl ClientContext {
         chunk.append_row(&[Value::varchar("sql"), Value::varchar(sql)])?;
         collection.append(&chunk);
         Ok(MaterializedQueryResult {
+            memory: None,
             names: vec!["explain_key".to_string(), "explain_value".to_string()],
             types,
             collection,
@@ -5629,6 +5684,7 @@ impl ClientContext {
         }
         collection.append(&chunk);
         Ok(MaterializedQueryResult {
+            memory: None,
             names,
             types,
             collection,
@@ -6616,6 +6672,7 @@ impl ClientContext {
             ColumnDataCollection::new(bound.types.clone())
         };
         Ok(MaterializedQueryResult {
+            memory: None,
             names: bound.names,
             types: bound.types,
             collection,
@@ -7290,6 +7347,7 @@ impl ClientContext {
     /// The empty result of a statement that returns nothing (`Success` column).
     fn success() -> MaterializedQueryResult {
         MaterializedQueryResult {
+            memory: None,
             names: vec!["Success".to_string()],
             types: vec![LogicalType::BOOLEAN],
             collection: ColumnDataCollection::new(vec![LogicalType::BOOLEAN]),
@@ -7363,6 +7421,38 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn tables_in_memory_and_kept_results_count_against_the_memory_limit() {
+        let mut c = ClientContext::new(DatabaseInstance::new());
+        run(&mut c, "SET memory_limit='500MB'");
+        run(
+            &mut c,
+            "CREATE TABLE t AS SELECT i, 'row ' || i AS s FROM range(1000000) r(i)",
+        );
+        let usage = |c: &mut ClientContext, tag: &str| -> u64 {
+            let sql = format!("SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = '{tag}'");
+            run(c, &sql)[0][0].parse().unwrap()
+        };
+        // a BIGINT and a string entry a row, and their validity
+        assert_eq!(usage(&mut c, "IN_MEMORY_TABLE"), 1_000_000 * 24 + 1_000_000 * 2 / 8);
+        let kept = c.query("SELECT * FROM t").unwrap();
+        assert!(usage(&mut c, "COLUMN_DATA") > 16 << 20);
+        drop(kept);
+        assert_eq!(usage(&mut c, "COLUMN_DATA"), 0);
+        // past the limit, the rows count as offloaded, as C++ writes their blocks to a file, and queries still run
+        run(&mut c, "SET memory_limit='1MB'");
+        run(&mut c, "SELECT count(*), max(s) FROM t");
+        assert!(usage(&mut c, "IN_MEMORY_TABLE") < 1 << 20);
+        let offloaded = run(
+            &mut c,
+            "SELECT temporary_storage_bytes FROM duckdb_memory() WHERE tag = 'IN_MEMORY_TABLE'",
+        );
+        assert!(offloaded[0][0].parse::<u64>().unwrap() > 20 << 20);
+        run(&mut c, "SET memory_limit='500MB'");
+        run(&mut c, "DROP TABLE t");
+        assert_eq!(usage(&mut c, "IN_MEMORY_TABLE"), 0);
     }
 
     #[test]
@@ -7456,7 +7546,9 @@ mod tests {
         ];
         let expected: Vec<_> = queries.iter().map(|q| run(&mut c, q)).collect();
         let directory = temp_directory(&mut c, "aggregate_spill");
-        run(&mut c, "SET memory_limit='1MB'");
+        // far less than the rows take; at 1MB what cannot spill (a build or groups below the size it pays to
+        // spill at) fails with the out-of-memory error, as in C++
+        run(&mut c, "SET memory_limit='4MB'");
         for threads in [1, 4] {
             run(&mut c, &format!("SET threads={threads}"));
             for (query, expected) in queries.iter().zip(&expected) {
@@ -7495,7 +7587,9 @@ mod tests {
         ];
         let expected: Vec<_> = queries.iter().map(|q| run(&mut c, q)).collect();
         let directory = temp_directory(&mut c, "join_spill");
-        run(&mut c, "SET memory_limit='1MB'");
+        // far less than the rows take, so builds spill; C++ needs about 32MB for these joins, and below 16MB
+        // what a join holds before it may spill fails here at times, as it does in C++
+        run(&mut c, "SET memory_limit='16MB'");
         for threads in [1, 4] {
             run(&mut c, &format!("SET threads={threads}"));
             for (query, expected) in queries.iter().zip(&expected) {

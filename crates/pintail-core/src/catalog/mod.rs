@@ -1124,6 +1124,23 @@ impl TableCatalogEntry {
         self.storage.read().len()
     }
 
+    /// Roughly what its rows in memory take, for `memory_limit` (C++ counts the blocks of an in-memory table as
+    /// IN_MEMORY_TABLE): a value of a fixed width per column, a string by its entry, a validity bit each.
+    pub fn bytes_in_memory(&self) -> usize {
+        use pintail_common::types::PhysicalType;
+        let width: usize = self
+            .columns
+            .iter()
+            .map(|column| match column.ty.physical_type() {
+                PhysicalType::Varchar => std::mem::size_of::<pintail_common::types::StringT>(),
+                PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => 64,
+                physical => physical.size().max(1),
+            })
+            .sum();
+        let rows = self.rows_in_memory();
+        rows * width + rows * self.columns.len() / 8
+    }
+
     /// The rows of the table in its source, without those appended after them in memory.
     pub fn source_rows(&self) -> usize {
         self.source.read().as_ref().map_or(0, |source| source.row_count())
@@ -3359,6 +3376,18 @@ impl Catalog {
             .into_iter()
             .filter(|nested| nested.parent_key().as_deref() == Some(parent.as_str()))
             .collect()
+    }
+
+    /// What the rows of its tables that are in memory take ([`TableCatalogEntry::bytes_in_memory`]).
+    pub fn bytes_in_memory(&self) -> usize {
+        self.schemas()
+            .iter()
+            .flat_map(|schema| schema.tables_and_views())
+            .map(|entry| match entry {
+                TableOrView::Table(table) => table.bytes_in_memory(),
+                TableOrView::View(_) => 0,
+            })
+            .sum()
     }
 
     /// All the schemas, by name.
