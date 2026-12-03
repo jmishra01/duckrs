@@ -88,7 +88,9 @@ fn join_filters_keep_the_rows_of_the_plan_without_them() {
         "SELECT count(*), sum(l.id) FROM l JOIN r ON l.b = r.b WHERE r.b < 0",
     ];
     for sql in queries {
-        connection.query("SET disabled_optimizers = 'join_filter_pushdown'").unwrap();
+        connection
+            .query("SET disabled_optimizers = 'join_filter_pushdown'")
+            .unwrap();
         let expected = rows(&mut connection, sql);
         connection.query("RESET disabled_optimizers").unwrap();
         assert_eq!(rows(&mut connection, sql), expected, "{sql}");

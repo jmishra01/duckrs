@@ -1120,7 +1120,7 @@ impl PhysicalTableScan {
                         for vector in fetched.iter_mut().flatten() {
                             vector.slice(&keep, kept.len());
                         }
-                        selection = narrowed(selection, kept, group_rows);
+                        selection = narrowed(&selection, kept);
                     }
                     if selection.is_empty() {
                         return Ok(());
@@ -1148,7 +1148,7 @@ impl PhysicalTableScan {
                     for vector in fetched.iter_mut().flatten() {
                         vector.slice(&keep, kept.len());
                     }
-                    selection = narrowed(selection, kept, group_rows);
+                    selection = narrowed(&selection, kept);
                 }
                 if selection.is_empty() {
                     return Ok(());
@@ -1175,7 +1175,7 @@ impl PhysicalTableScan {
                 for vector in fetched.iter_mut().flatten() {
                     vector.slice(&keep, kept.len());
                 }
-                selection = narrowed(selection, kept, group_rows);
+                selection = narrowed(&selection, kept);
             }
             if selection.is_empty() {
                 return Ok(());
@@ -1213,13 +1213,19 @@ impl PhysicalTableScan {
     }
 }
 
-/// The rows of a group that `kept` (positions in `selection`) are: `kept` itself while `selection` is all
-/// `group_rows` of the group in order.
-fn narrowed(selection: Arc<Vec<u32>>, kept: Arc<Vec<u32>>, group_rows: usize) -> Arc<Vec<u32>> {
-    if selection.len() == group_rows {
-        return kept;
+/// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
+/// one run of rows (a window of the group, none of its vectors skipped) each is its first row plus the position:
+/// `kept` itself from row 0, without a lookup per row otherwise.
+fn narrowed(selection: &[u32], kept: Arc<Vec<u32>>) -> Arc<Vec<u32>> {
+    match (selection.first(), selection.last()) {
+        (Some(&first), Some(&last)) if (last - first) as usize + 1 == selection.len() => {
+            if first == 0 {
+                return kept;
+            }
+            Arc::new(kept.iter().map(|&k| k + first).collect())
+        }
+        _ => Arc::new(kept.iter().map(|&k| selection[k as usize]).collect()),
     }
-    Arc::new(kept.iter().map(|&k| selection[k as usize]).collect())
 }
 
 /// The values of the column at `position` that `conjunct` keeps, as an inclusive range, if it is only comparisons
@@ -4824,8 +4830,19 @@ impl PhysicalAggregate {
         // the combination of each row, and the first row of each combination
         let mut codes = vec![0u32; count];
         for (sel, entries) in &dictionaries {
-            for (row, code) in codes.iter_mut().enumerate() {
-                *code = *code * *entries as u32 + sel.get(row) as u32;
+            let entries = *entries as u32;
+            match sel.indices() {
+                // the indices read as a slice, not matched on the kind of selection row by row
+                Some(indices) => {
+                    for (code, &index) in codes.iter_mut().zip(&indices[..count]) {
+                        *code = *code * entries + index;
+                    }
+                }
+                None => {
+                    for (row, code) in codes.iter_mut().enumerate() {
+                        *code = *code * entries + sel.get(row) as u32;
+                    }
+                }
             }
         }
         let mut first_row = vec![u32::MAX; combinations];

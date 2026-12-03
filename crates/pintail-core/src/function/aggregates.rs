@@ -1920,12 +1920,30 @@ fn to_aggregate_state(args: &pintail_common::vector::DataChunk, result: &mut Vec
 /// Groups up to this many have their sums of a chunk in arrays of their own, which go into their states at once.
 const LOCAL_SUM_GROUPS: usize = 1024;
 
-/// `ClusteredAggr`: the rows of a chunk in the order of their group, made once and read by every aggregate. The
-/// rows of group `g` are `order[bounds[g]..bounds[g + 1]]`, in their order in the chunk, so that an aggregate adds
-/// the values of a group together in registers, not each into the state of its row's group.
+/// Groups up to this many in a chunk are added together each in banks of its own, row by row (as C++'s scatter into
+/// the states of the rows' groups, there in registers' reach), without putting the rows in the order of their groups.
+const DIRECT_GROUPS: usize = 16;
+
+/// The banks of each group of [`direct_sums`], rows in turn: a row's addition waits for none of the rows just before.
+const DIRECT_BANKS: usize = 8;
+
+/// `ClusteredAggr`: the rows of a chunk by their group, made once and read by every aggregate, so that an aggregate
+/// adds the values of a group together, not each into the state of its row's group. Of up to [`DIRECT_GROUPS`]
+/// groups, the group of each row; of more, the rows of group `g` are `order[bounds[g]..bounds[g + 1]]`, in their
+/// order in the chunk.
 pub struct ClusteredRows {
-    order: Vec<u32>,
-    bounds: Vec<u32>,
+    /// how many rows each group has
+    counts: Vec<u32>,
+    layout: ClusteredLayout,
+}
+
+enum ClusteredLayout {
+    /// the group of each row
+    Direct(Vec<u8>),
+    Sorted {
+        order: Vec<u32>,
+        bounds: Vec<u32>,
+    },
 }
 
 impl ClusteredRows {
@@ -1952,13 +1970,23 @@ impl ClusteredRows {
         for &group in four.remainder() {
             banks[0][group] += 1;
         }
+        let counts: Vec<u32> = (0..groups)
+            .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+            .collect();
+        if groups <= DIRECT_GROUPS {
+            let ids = ids.iter().map(|&group| group as u8).collect();
+            return Some(Self {
+                counts,
+                layout: ClusteredLayout::Direct(ids),
+            });
+        }
         let mut bounds = Vec::with_capacity(groups + 1);
         let mut next = vec![0u32; groups];
         let mut start = 0u32;
         bounds.push(0);
         for group in 0..groups {
             next[group] = start;
-            start += banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group];
+            start += counts[group];
             bounds.push(start);
         }
         let mut order = vec![0u32; ids.len()];
@@ -1966,15 +1994,98 @@ impl ClusteredRows {
             order[next[group] as usize] = row as u32;
             next[group] += 1;
         }
-        Some(Self { order, bounds })
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Sorted { order, bounds },
+        })
     }
 
     fn groups(&self) -> usize {
-        self.bounds.len() - 1
+        self.counts.len()
     }
 
-    fn rows(&self, group: usize) -> &[u32] {
-        &self.order[self.bounds[group] as usize..self.bounds[group + 1] as usize]
+    fn rows_total(&self) -> usize {
+        match &self.layout {
+            ClusteredLayout::Direct(ids) => ids.len(),
+            ClusteredLayout::Sorted { order, .. } => order.len(),
+        }
+    }
+
+    /// The sum of the values of each group's rows, positions in `data` through `sel`.
+    fn sums<T: NativeType + Into<i64>>(&self, data: &[T], sel: &SelectionVector) -> Vec<i128> {
+        match &self.layout {
+            ClusteredLayout::Sorted { order, bounds } => (0..self.groups())
+                .map(|group| clustered_sum(data, sel, &order[bounds[group] as usize..bounds[group + 1] as usize]))
+                .collect(),
+            ClusteredLayout::Direct(ids) => direct_sums(data, sel, ids, self.groups()),
+        }
+    }
+}
+
+/// The sums of the values of rows `0..ids.len()` by their group `ids` (fewer than [`DIRECT_GROUPS`]), positions in
+/// `data` through `sel`: each row into one of [`DIRECT_BANKS`] banks of its group in turn, so that an addition doesn't wait for
+/// the one of the row before, in 64 bits where every value is small enough that they can't overflow it, and in 128
+/// otherwise.
+fn direct_sums<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, ids: &[u8], groups: usize) -> Vec<i128> {
+    let wide = || {
+        let mut sums = vec![0i128; groups];
+        for (row, &group) in ids.iter().enumerate() {
+            sums[group as usize] += i128::from(Into::<i64>::into(data[sel.get(row)]));
+        }
+        sums
+    };
+    if ids.len() > STANDARD_VECTOR_SIZE {
+        return wide();
+    }
+    let mut banks = [[0i64; DIRECT_BANKS]; DIRECT_GROUPS];
+    let mut bits = 0u64;
+    let mut add = |group: u8, bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        let slot = &mut banks[usize::from(group) % DIRECT_GROUPS][bank];
+        *slot = slot.wrapping_add(value);
+    };
+    let mut runs = ids.chunks_exact(DIRECT_BANKS);
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            for (n, groups) in runs.by_ref().enumerate() {
+                for bank in 0..DIRECT_BANKS {
+                    add(groups[bank], bank, data[n * DIRECT_BANKS + bank].into());
+                }
+            }
+            let base = ids.len() - runs.remainder().len();
+            for (i, &group) in runs.remainder().iter().enumerate() {
+                add(group, 0, data[base + i].into());
+            }
+        }
+        (_, Some(indices)) => {
+            for (n, groups) in runs.by_ref().enumerate() {
+                for bank in 0..DIRECT_BANKS {
+                    add(
+                        groups[bank],
+                        bank,
+                        data[indices[n * DIRECT_BANKS + bank] as usize].into(),
+                    );
+                }
+            }
+            let base = ids.len() - runs.remainder().len();
+            for (i, &group) in runs.remainder().iter().enumerate() {
+                add(group, 0, data[indices[base + i] as usize].into());
+            }
+        }
+        (sel, None) => {
+            for (row, &group) in ids.iter().enumerate() {
+                add(group, 0, data[sel.get(row)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        // sums of at most `STANDARD_VECTOR_SIZE` values each that fit: their total fits in 128 bits
+        banks[..groups]
+            .iter()
+            .map(|banks| banks.iter().map(|&sum| i128::from(sum)).sum())
+            .collect()
+    } else {
+        wide()
     }
 }
 
@@ -2026,6 +2137,59 @@ fn clustered_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, r
         rows.iter()
             .map(|&row| i128::from(Into::<i64>::into(data[sel.get(row as usize)])))
             .sum()
+    }
+}
+
+/// The sum of the values of rows `0..count`, positions in `data` through `sel`: as [`clustered_sum`], in 64 bits
+/// where every value is small enough that they can't overflow it, and in 128 otherwise.
+fn selected_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, count: usize) -> i128 {
+    let wide = || {
+        (0..count)
+            .map(|row| i128::from(Into::<i64>::into(data[sel.get(row)])))
+            .sum()
+    };
+    if count > STANDARD_VECTOR_SIZE {
+        return wide();
+    }
+    let mut sums = [0i64; 4];
+    let mut bits = 0u64;
+    let mut add = |bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        sums[bank] = sums[bank].wrapping_add(value);
+    };
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            let mut four = data[..count].chunks_exact(4);
+            for values in four.by_ref() {
+                for (bank, &value) in values.iter().enumerate() {
+                    add(bank, value.into());
+                }
+            }
+            for &value in four.remainder() {
+                add(0, value.into());
+            }
+        }
+        (_, Some(indices)) => {
+            let mut four = indices[..count].chunks_exact(4);
+            for indices in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[indices[bank] as usize].into());
+                }
+            }
+            for &index in four.remainder() {
+                add(0, data[index as usize].into());
+            }
+        }
+        (sel, None) => {
+            for row in 0..count {
+                add(0, data[sel.get(row)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        sums.iter().map(|&sum| i128::from(sum)).sum()
+    } else {
+        wide()
     }
 }
 
@@ -2309,11 +2473,8 @@ impl AggregateFunction {
                         let u = input.to_unified(count);
                         let data = u.data::<$t>();
                         let (added, rows) = match (&u.sel, u.validity.all_valid()) {
-                            (SelectionVector::Identity, true) => (
-                                data[..count].iter().map(|&v| i128::from(v)).sum::<i128>(),
-                                count as u64,
-                            ),
-                            (sel, _) => {
+                            (sel, true) => (selected_sum(data, sel, count), count as u64),
+                            (sel, false) => {
                                 let mut added = 0i128;
                                 let mut rows = 0u64;
                                 for row in 0..count {
@@ -2419,16 +2580,16 @@ impl AggregateFunction {
         states: &mut [AggregateState],
     ) -> Result<bool> {
         use AggregateKind::*;
-        if self.user.is_some() || states.len() != clustered.groups() || clustered.order.len() != count {
+        if self.user.is_some() || states.len() != clustered.groups() || clustered.rows_total() != count {
             return Ok(false);
         }
         let Some(input) = input else {
             if self.kind != CountStar {
                 return Ok(false);
             }
-            for (group, state) in states.iter_mut().enumerate() {
+            for (state, &rows) in states.iter_mut().zip(&clustered.counts) {
                 if let AggregateState::Count(n) = state {
-                    *n += clustered.rows(group).len() as i64;
+                    *n += i64::from(rows);
                 }
             }
             return Ok(true);
@@ -2440,20 +2601,23 @@ impl AggregateFunction {
             return Ok(false);
         }
         let u = input.to_unified(count);
-        if !u.validity.all_valid() {
+        if !u.validity.all_valid()
+            || !states
+                .iter()
+                .all(|state| matches!(state, AggregateState::Integer { .. }))
+        {
             return Ok(false);
         }
+        let added = match input.physical_type() {
+            PhysicalType::Int16 => clustered.sums(u.data::<i16>(), &u.sel),
+            PhysicalType::Int32 => clustered.sums(u.data::<i32>(), &u.sel),
+            PhysicalType::Int64 => clustered.sums(u.data::<i64>(), &u.sel),
+            _ => return Ok(false),
+        };
         let mut totals = Vec::with_capacity(states.len());
-        for (group, state) in states.iter().enumerate() {
+        for (state, added) in states.iter().zip(added) {
             let AggregateState::Integer { sum, .. } = state else {
                 return Ok(false);
-            };
-            let rows = clustered.rows(group);
-            let added = match input.physical_type() {
-                PhysicalType::Int16 => clustered_sum(u.data::<i16>(), &u.sel, rows),
-                PhysicalType::Int32 => clustered_sum(u.data::<i32>(), &u.sel, rows),
-                PhysicalType::Int64 => clustered_sum(u.data::<i64>(), &u.sel, rows),
-                _ => return Ok(false),
             };
             let Some(total) = sum.checked_add(added) else {
                 return Ok(false);
@@ -2464,10 +2628,10 @@ impl AggregateFunction {
             }
             totals.push(total);
         }
-        for (group, (state, total)) in states.iter_mut().zip(totals).enumerate() {
+        for ((state, total), &rows) in states.iter_mut().zip(totals).zip(&clustered.counts) {
             if let AggregateState::Integer { sum, count } = state {
                 *sum = total;
-                *count += clustered.rows(group).len() as u64;
+                *count += u64::from(rows);
             }
         }
         Ok(true)
