@@ -74,6 +74,7 @@ pub mod udf {
 }
 
 mod arrow_export;
+mod arrow_import;
 
 /// What [`Connection::query_arrow_stream`] gives: the result's schema, then its rows.
 #[derive(Debug)]
@@ -104,6 +105,7 @@ fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl 
     }
 }
 pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, record_batches};
+pub use arrow_import::{arrow_chunks, arrow_logical_type};
 mod relation;
 pub use relation::{JoinKind, Relation};
 

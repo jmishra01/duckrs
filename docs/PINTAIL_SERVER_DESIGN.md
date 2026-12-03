@@ -87,7 +87,9 @@ certificate):
   sessions at once and interrupts running ones.
 - **Prepared statements (phase 202):** `CreatePreparedStatement` gives a handle of the session and
   the result and parameter schemas; `DoPut` binds Arrow values (one row for a query, a row per run
-  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it.
+  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it. Since phase 210 the values are read
+  as ingest reads Arrow (`pintail::arrow_chunks`), so every type ingest takes binds, nested ones too, and a NULL
+  keeps its type.
 - **Metadata (phase 202):** `GetSqlInfo` (server name and version, read-only, no transactions or
   cancel), `GetCatalogs` (the session's databases), `GetDbSchemas`, `GetTables` (tables and
   views, each table's Arrow schema when asked, filtered by catalog, patterns and types) and
@@ -100,7 +102,18 @@ certificate):
 - **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
   runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
   cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
-- **Not yet:** bulk ingest (`CommandStatementIngest`), savepoints, keys and `GetXdbcTypeInfo`.
+- **Bulk ingest (phase 205):** `CommandStatementIngest` (ADBC's `adbc_ingest`) creates, appends to or replaces a
+  table (temporary if asked) from the Arrow stream of a `DoPut`. Batches are read into typed vectors as they arrive
+  (`pintail::arrow_chunks`, the types C++ gives Arrow's: a time-zoned timestamp as TIMESTAMPTZ, a dictionary as its
+  values) and inserted with the appender's query path, which casts to the table's columns. It is all or nothing:
+  in the session's transaction if it names one, else in its own. Nested types are read too (phase 208): a list
+  as a LIST, a fixed-size list as an ARRAY, a struct as a STRUCT and a map as a MAP, their children into typed
+  child vectors.
+- **Keys and types (phase 207):** `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys` and `GetCrossReference`
+  from `duckdb_constraints()`, one row per key column with its position, the referenced primary or unique key by
+  name, and `NO_ACTION` as the update and delete rule (DuckDB's foreign keys take no actions). `GetXdbcTypeInfo`
+  lists the engine's types as ODBC and JDBC drivers describe them (`SQLGetTypeInfo`, `getTypeInfo`).
+- **Not offered:** savepoints, which the engine does not have (C++ DuckDB has none either).
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -245,7 +258,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

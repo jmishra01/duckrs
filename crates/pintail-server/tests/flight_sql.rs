@@ -668,3 +668,494 @@ async fn cancel_flight_info_interrupts_the_running_query() {
     let (_, batches) = query(&mut client, "SELECT 7 AS x").await.unwrap();
     assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
 }
+
+/// A bulk ingest of `batches` into `table`, created or appended to as `if_missing` and `if_exists` say.
+async fn ingest(
+    client: &mut FlightSqlServiceClient<Channel>,
+    table: &str,
+    modes: (
+        arrow_flight::sql::TableNotExistOption,
+        arrow_flight::sql::TableExistsOption,
+    ),
+    temporary: bool,
+    transaction: Option<bytes::Bytes>,
+    batches: Vec<RecordBatch>,
+) -> Result<i64, String> {
+    use arrow_flight::sql::{CommandStatementIngest, TableDefinitionOptions};
+    let command = CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: modes.0 as i32,
+            if_exists: modes.1 as i32,
+        }),
+        table: table.into(),
+        schema: None,
+        catalog: None,
+        temporary,
+        transaction_id: transaction,
+        options: Default::default(),
+    };
+    client
+        .execute_ingest(command, futures::stream::iter(batches.into_iter().map(Ok)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `rows` rows of events: an id, a name (NULL every tenth), a time in UTC, an amount and a dictionary-encoded tag.
+fn events(first: i64, rows: i64) -> RecordBatch {
+    use pintail::arrow::array::{DictionaryArray, TimestampMicrosecondArray};
+    use pintail::arrow::datatypes::{Field, Int8Type, Schema, TimeUnit};
+    let ids = Int64Array::from((first..first + rows).collect::<Vec<_>>());
+    let names = StringArray::from(
+        (first..first + rows)
+            .map(|i| (i % 10 != 0).then(|| format!("event {i}")))
+            .collect::<Vec<_>>(),
+    );
+    let at = TimestampMicrosecondArray::from((first..first + rows).map(|i| i * 1_000_000).collect::<Vec<_>>())
+        .with_timezone("UTC");
+    let amounts = Decimal128Array::from((first..first + rows).map(i128::from).collect::<Vec<_>>())
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let tags: DictionaryArray<Int8Type> = (first..first + rows)
+        .map(|i| if i % 2 == 0 { "even" } else { "odd" })
+        .collect();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("amount", DataType::Decimal128(9, 2), true),
+        Field::new("tag", tags.data_type().clone(), true),
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(names),
+            Arc::new(at),
+            Arc::new(amounts),
+            Arc::new(tags),
+        ],
+    )
+    .unwrap()
+}
+
+/// The one value of `sql`, as text.
+async fn scalar(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> Result<String, String> {
+    let (_, batches) = query(client, sql).await?;
+    let column = batches[0].column(0);
+    Ok(pintail::arrow::util::display::array_value_to_string(column, 0).unwrap())
+}
+
+/// Bulk ingest: it creates, appends to and replaces tables from Arrow streams, typed as C++ reads Arrow, and it is
+/// all or nothing.
+#[tokio::test]
+async fn ingest_creates_appends_and_replaces_tables() {
+    use arrow_flight::sql::{TableExistsOption as Exists, TableNotExistOption as Missing};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    let create = (Missing::Create, Exists::Fail);
+    let append = (Missing::Fail, Exists::Append);
+
+    let inserted = ingest(
+        &mut client,
+        "events",
+        create,
+        false,
+        None,
+        vec![events(0, 3000), events(3000, 2)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted, 3002);
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'events'"
+        )
+        .await
+        .unwrap(),
+        "id BIGINT, name VARCHAR, at TIMESTAMP WITH TIME ZONE, amount DECIMAL(9,2), tag VARCHAR"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT count(*) || ' ' || count(name) || ' ' || sum(amount) || ' ' || max(events.at) || ' ' || \
+             count(*) FILTER (WHERE tag = 'odd') FROM events"
+        )
+        .await
+        .unwrap(),
+        "3002 2701 45045.01 1970-01-01 00:50:01+00 1501"
+    );
+    let error = ingest(&mut client, "events", create, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        ingest(&mut client, "events", append, false, None, vec![events(5000, 10)])
+            .await
+            .unwrap(),
+        10
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "3012");
+
+    // a batch the table refuses undoes the batches before it
+    client
+        .execute_update(
+            "CREATE TABLE keyed (id BIGINT PRIMARY KEY, name VARCHAR, \"at\" TIMESTAMPTZ, amount DECIMAL(9, 2), \
+             tag VARCHAR)"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = ingest(
+        &mut client,
+        "keyed",
+        append,
+        false,
+        None,
+        vec![events(0, 5), events(3, 5)],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("PRIMARY KEY") || error.contains("Duplicate key"),
+        "{error}"
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM keyed").await.unwrap(), "0");
+
+    let error = ingest(&mut client, "missing", append, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("does not exist"), "{error}");
+    assert_eq!(
+        ingest(
+            &mut client,
+            "events",
+            (Missing::Create, Exists::Replace),
+            false,
+            None,
+            vec![events(0, 4)]
+        )
+        .await
+        .unwrap(),
+        4
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "4");
+    // a stream with no rows still creates its table
+    assert_eq!(
+        ingest(&mut client, "empty", create, false, None, vec![events(0, 0)])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM empty").await.unwrap(), "0");
+
+    // a temporary table is the session's own
+    assert_eq!(
+        ingest(&mut client, "scratch", create, true, None, vec![events(0, 3)])
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(scalar(&mut client, "SELECT count(*) FROM scratch").await.unwrap(), "3");
+    assert!(scalar(&mut other, "SELECT count(*) FROM scratch").await.is_err());
+
+    // in a transaction it is the transaction's
+    let transaction = client.begin_transaction().await.unwrap();
+    assert_eq!(
+        ingest(
+            &mut client,
+            "later",
+            create,
+            false,
+            Some(transaction.clone()),
+            vec![events(0, 2)]
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    client
+        .end_transaction(transaction, arrow_flight::sql::EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert!(scalar(&mut other, "SELECT count(*) FROM later").await.is_err());
+
+    // nested types go in as LIST, STRUCT and MAP columns
+    let nested = {
+        use pintail::arrow::array::builder::Int32Builder;
+        use pintail::arrow::array::{ListArray, MapBuilder, StringBuilder, StructArray};
+        use pintail::arrow::datatypes::{Field, Int32Type, Schema};
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None]), None]);
+        let point = StructArray::from(vec![
+            (
+                Arc::new(Field::new("x", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![1, 2])) as pintail::arrow::array::ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ),
+        ]);
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        map.keys().append_value("k");
+        map.values().append_value(7);
+        map.append(true).unwrap();
+        map.append(false).unwrap();
+        let map = map.finish();
+        let schema = Schema::new(vec![
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("point", point.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list), Arc::new(point), Arc::new(map)]).unwrap()
+    };
+    assert_eq!(
+        ingest(&mut client, "nested", create, false, None, vec![nested])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'nested'"
+        )
+        .await
+        .unwrap(),
+        // `label` is a keyword, quoted as C++ quotes it
+        "l INTEGER[], point STRUCT(x BIGINT, \"label\" VARCHAR), m MAP(VARCHAR, INTEGER)"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(coalesce(l::VARCHAR, '-') || ' ' || point::VARCHAR || ' ' || coalesce(m::VARCHAR, '-'), \
+             '; ' ORDER BY point.x) FROM nested"
+        )
+        .await
+        .unwrap(),
+        "[1, NULL] {'x': 1, 'label': a} {k=7}; - {'x': 2, 'label': NULL} -"
+    );
+
+    // a type no column can have is refused, not guessed
+    let untyped = {
+        use pintail::arrow::array::NullArray;
+        use pintail::arrow::datatypes::{Field, Schema};
+        let schema = Schema::new(vec![Field::new("n", DataType::Null, true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(NullArray::new(1))]).unwrap()
+    };
+    let error = ingest(&mut client, "untyped", create, false, None, vec![untyped])
+        .await
+        .unwrap_err();
+    assert!(error.contains("can not be read yet"), "{error}");
+}
+
+/// The one batch a metadata FlightInfo's ticket gives.
+async fn metadata_batch(client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo) -> RecordBatch {
+    let schema = Arc::new(info.clone().try_decode_schema().unwrap());
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    // an answer of no rows comes as no batches
+    pintail::arrow::compute::concat_batches(&schema, &batches).unwrap()
+}
+
+/// The text of the rows of `batch`, a row per line, its columns separated by `|`.
+fn lines(batch: &RecordBatch) -> Vec<String> {
+    use pintail::arrow::util::display::array_value_to_string;
+    (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| array_value_to_string(column, row).unwrap())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// Keys and types: primary keys, the foreign keys of a table, those that reference it and those between two, and
+/// the types JDBC and ODBC drivers map.
+#[tokio::test]
+async fn metadata_gives_keys_and_types() {
+    use arrow_flight::sql::{
+        CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
+        CommandGetXdbcTypeInfo, XdbcDataType,
+    };
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER UNIQUE)",
+        "CREATE TABLE b (k INTEGER, j INTEGER, PRIMARY KEY (k, j))",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, ak INTEGER REFERENCES a(id), ax INTEGER REFERENCES a(x), \
+         bk INTEGER, bj INTEGER, FOREIGN KEY (bk, bj) REFERENCES b(k, j))",
+    ] {
+        client.execute_update(sql.into(), None).await.unwrap();
+    }
+    let primary = |table: &str| CommandGetPrimaryKeys {
+        catalog: None,
+        db_schema: None,
+        table: table.into(),
+    };
+    let info = client.get_primary_keys(primary("b")).await.unwrap();
+    assert_eq!(
+        info.clone().try_decode_schema().unwrap().field(5).name(),
+        "key_sequence"
+    );
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        ["memory|main|b|k|b_k_j_pkey|1", "memory|main|b|j|b_k_j_pkey|2"]
+    );
+    let info = client.get_primary_keys(primary("missing")).await.unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 0);
+
+    let info = client
+        .get_imported_keys(CommandGetImportedKeys {
+            catalog: Some("memory".into()),
+            db_schema: Some("main".into()),
+            table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        [
+            "memory|main|a|id|memory|main|c|ak|1|c_ak_id_fkey|a_id_pkey|3|3",
+            "memory|main|a|x|memory|main|c|ax|1|c_ax_x_fkey|a_x_key|3|3",
+            "memory|main|b|k|memory|main|c|bk|1|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+            "memory|main|b|j|memory|main|c|bj|2|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+        ]
+    );
+    let info = client
+        .get_exported_keys(CommandGetExportedKeys {
+            catalog: None,
+            db_schema: None,
+            table: "a".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 2);
+    let info = client
+        .get_cross_reference(CommandGetCrossReference {
+            pk_catalog: None,
+            pk_db_schema: None,
+            pk_table: "b".into(),
+            fk_catalog: None,
+            fk_db_schema: Some("main".into()),
+            fk_table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(batch.schema().field(12).name(), "delete_rule");
+
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo { data_type: None })
+        .await
+        .unwrap();
+    let types = metadata_batch(&mut client, info).await;
+    let names = column::<StringArray>(&types, 0);
+    assert!(names.iter().any(|name| name == Some("DECIMAL")));
+    assert!(names.iter().any(|name| name == Some("TIMESTAMP WITH TIME ZONE")));
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo {
+            data_type: Some(XdbcDataType::XdbcVarchar as i32),
+        })
+        .await
+        .unwrap();
+    let varchar = metadata_batch(&mut client, info).await;
+    assert_eq!(varchar.num_rows(), 1);
+    assert_eq!(column::<StringArray>(&varchar, 0).value(0), "VARCHAR");
+}
+
+/// Parameters are read as ingest reads Arrow: times, intervals, dates in milliseconds, lists, structs and typed
+/// NULLs bind as well as numbers and text.
+#[tokio::test]
+async fn prepared_statements_bind_every_arrow_type_ingest_reads() {
+    use pintail::arrow::array::{
+        ArrayRef, Date64Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StructArray, Time64MicrosecondArray,
+    };
+    use pintail::arrow::datatypes::{Field, Int32Type, IntervalMonthDayNano, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE q (t TIME, iv INTERVAL, d DATE, l INTEGER[], s STRUCT(a INTEGER, b VARCHAR))".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO q VALUES ($1, $2, $3, $4, $5)".into(), None)
+        .await
+        .unwrap();
+    let point = StructArray::from(vec![
+        (
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![Some("x"), Some("y")])) as ArrayRef,
+        ),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Time64MicrosecondArray::from(vec![Some(3_600_000_001), None])),
+        Arc::new(IntervalMonthDayNanoArray::from(vec![
+            IntervalMonthDayNano::new(1, 2, 3_000),
+            IntervalMonthDayNano::new(0, 0, 0),
+        ])),
+        Arc::new(Date64Array::from(vec![86_400_000 * 3, 0])),
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![]),
+        ])),
+        Arc::new(point),
+    ];
+    let fields: Vec<Field> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| Field::new((i + 1).to_string(), column.data_type().clone(), true))
+        .collect();
+    let values = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    insert.set_parameters(values).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 2);
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT string_agg(coalesce(t::VARCHAR, '-') || ' ' || iv::VARCHAR || ' ' || d::VARCHAR || ' ' || l::VARCHAR || ' ' \
+             || s::VARCHAR, '; ' \
+             ORDER BY d) FROM q"
+        )
+        .await
+        .unwrap(),
+        "- 00:00:00 1970-01-01 [] {'a': NULL, 'b': y}; 01:00:00.000001 1 month 2 days 00:00:00.000003 1970-01-04 [1, 2] \
+         {'a': 1, 'b': x}"
+    );
+
+    // a list parameter of a query
+    let mut select = client
+        .prepare("SELECT count(*) FROM q WHERE l = $1".into(), None)
+        .await
+        .unwrap();
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+    let bound = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("1", list.data_type().clone(), true)])),
+        vec![Arc::new(list)],
+    )
+    .unwrap();
+    select.set_parameters(bound).unwrap();
+    let info = select.execute().await.unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(column::<Int64Array>(&batch, 0).value(0), 1);
+}
