@@ -646,10 +646,11 @@ impl JoinBuild {
         }
     }
 
-    /// Copies the chunks that came in into `columns`, each column on a thread of its own when there are many rows
-    /// and `parallel`. Not while threads sink: a thread waiting for the copies may take up another sink's task,
-    /// which waits for the build this thread holds.
-    fn materialize(&mut self, parallel: bool) {
+    /// Copies the chunks that came in into `columns`. Once the build is `done`, into room for its rows only, each
+    /// column on a thread of its own when there are many rows. Not before: while threads sink, a thread waiting for
+    /// the copies may take up another sink's task, which waits for the build this thread holds; and more rows come,
+    /// so the columns get twice the room, not to be copied each time.
+    fn materialize(&mut self, done: bool) {
         let rows: usize = self
             .pending
             .first()
@@ -658,9 +659,10 @@ impl JoinBuild {
             return;
         }
         let count = self.count;
+        let room = if done { count } else { count.next_power_of_two() };
         let copy = |target: &mut Vector, sources: Vec<(Vector, usize, usize)>| {
             if target.capacity() < count {
-                target.resize(count.next_power_of_two());
+                target.resize(room);
             }
             // each chunk's rows in order: a flat chunk is copied as it is (`copy_range_from`), others row by row
             for (source, offset, len) in sources {
@@ -668,7 +670,7 @@ impl JoinBuild {
             }
         };
         let pending: Vec<_> = self.pending.iter_mut().map(std::mem::take).collect();
-        if !parallel || rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
+        if !done || rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
             for (target, sources) in self.columns.iter_mut().zip(pending) {
                 copy(target, sources);
             }
@@ -718,6 +720,8 @@ impl Partition {
         // the table, the usual case, finds an empty slot soon, which a table filled to hashbrown's 7/8 takes long to
         let mut partition = Self {
             table: hashbrown::HashTable::with_capacity(keys.len() * 2),
+            keys: Vec::with_capacity(keys.len()),
+            hashes: Vec::with_capacity(keys.len()),
             ..Self::default()
         };
         let mut group_of = Vec::with_capacity(keys.len());
@@ -740,6 +744,11 @@ impl Partition {
             sizes[group as usize] += 1;
             group_of.push(group);
             rows_in_order.push(row);
+        }
+        // room for every row's key was taken; most of it unused when keys repeat
+        if partition.keys.len() * 2 < partition.keys.capacity() {
+            partition.keys.shrink_to_fit();
+            partition.hashes.shrink_to_fit();
         }
         // the rows of each key together, in the order they came in
         let mut offsets = Vec::with_capacity(sizes.len() + 1);
