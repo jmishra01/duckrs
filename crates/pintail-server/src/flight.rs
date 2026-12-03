@@ -19,7 +19,7 @@
 //! the `FlightInfo` runs.
 //!
 //! Bulk ingest (`CommandStatementIngest`, ADBC's `adbc_ingest`) creates, appends to or replaces a table from the
-//! Arrow stream of a `DoPut`, its batches read into typed vectors ([`pintail::arrow_chunks`]) and inserted while
+//! Arrow stream of a `DoPut`, its batches, nested types too, read into typed vectors ([`pintail::arrow_chunks`]) and inserted while
 //! more arrive. It is all or nothing: in the session's transaction if it names one, else in one of its own.
 
 use crate::Server;

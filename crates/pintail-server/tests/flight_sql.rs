@@ -887,15 +887,71 @@ async fn ingest_creates_appends_and_replaces_tables() {
         .unwrap();
     assert!(scalar(&mut other, "SELECT count(*) FROM later").await.is_err());
 
-    // the types it can't read yet are refused, not guessed
+    // nested types go in as LIST, STRUCT and MAP columns
     let nested = {
-        use pintail::arrow::array::ListArray;
+        use pintail::arrow::array::builder::Int32Builder;
+        use pintail::arrow::array::{ListArray, MapBuilder, StringBuilder, StructArray};
         use pintail::arrow::datatypes::{Field, Int32Type, Schema};
-        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
-        let schema = Schema::new(vec![Field::new("l", list.data_type().clone(), true)]);
-        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list)]).unwrap()
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None]), None]);
+        let point = StructArray::from(vec![
+            (
+                Arc::new(Field::new("x", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![1, 2])) as pintail::arrow::array::ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ),
+        ]);
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        map.keys().append_value("k");
+        map.values().append_value(7);
+        map.append(true).unwrap();
+        map.append(false).unwrap();
+        let map = map.finish();
+        let schema = Schema::new(vec![
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("point", point.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list), Arc::new(point), Arc::new(map)]).unwrap()
     };
-    let error = ingest(&mut client, "nested", create, false, None, vec![nested])
+    assert_eq!(
+        ingest(&mut client, "nested", create, false, None, vec![nested])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'nested'"
+        )
+        .await
+        .unwrap(),
+        // `label` is a keyword, quoted as C++ quotes it
+        "l INTEGER[], point STRUCT(x BIGINT, \"label\" VARCHAR), m MAP(VARCHAR, INTEGER)"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(coalesce(l::VARCHAR, '-') || ' ' || point::VARCHAR || ' ' || coalesce(m::VARCHAR, '-'), \
+             '; ' ORDER BY point.x) FROM nested"
+        )
+        .await
+        .unwrap(),
+        "[1, NULL] {'x': 1, 'label': a} {k=7}; - {'x': 2, 'label': NULL} -"
+    );
+
+    // a type no column can have is refused, not guessed
+    let untyped = {
+        use pintail::arrow::array::NullArray;
+        use pintail::arrow::datatypes::{Field, Schema};
+        let schema = Schema::new(vec![Field::new("n", DataType::Null, true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(NullArray::new(1))]).unwrap()
+    };
+    let error = ingest(&mut client, "untyped", create, false, None, vec![untyped])
         .await
         .unwrap_err();
     assert!(error.contains("can not be read yet"), "{error}");
