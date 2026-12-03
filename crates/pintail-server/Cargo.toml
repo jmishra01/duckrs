@@ -1,0 +1,28 @@
+[package]
+name = "pintail-server"
+description = "PintailDB as a network service: the Postgres wire protocol on top of the pintail API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pintail-server"
+path = "src/main.rs"
+
+[dependencies]
+pintail.workspace = true
+pgwire = { version = "0.42", default-features = false, features = ["server-api-ring"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "sync", "signal", "time"] }
+futures = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+ring.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tokio-postgres = "0.7"
+
+[lints]
+workspace = true
