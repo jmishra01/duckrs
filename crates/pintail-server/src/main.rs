@@ -99,6 +99,31 @@ fn serve(path: &Path) -> Result<(), String> {
                 None => std::future::pending().await,
             }
         };
+        if let Some(backup) = &config.backup {
+            tracing::info!(
+                "backups every {} minutes to {}, the newest {} of each database kept",
+                backup.interval_minutes,
+                backup.dir.display(),
+                backup.keep
+            );
+            tokio::spawn(server.clone().run_backups());
+        }
+        let flight = match &config.flight {
+            Some(flight) => {
+                let listener = tokio::net::TcpListener::bind(flight.listen)
+                    .await
+                    .map_err(|error| format!("listening on {} (flight): {error}", flight.listen))?;
+                tracing::info!("Arrow Flight SQL on {}, {security}", flight.listen);
+                Some(listener)
+            }
+            None => None,
+        };
+        let flight = async {
+            match flight {
+                Some(listener) => pintail_server::flight::serve(server.clone(), listener).await,
+                None => std::future::pending().await,
+            }
+        };
         let serving = server.clone().serve(listener);
         let stopped = async {
             stop_signal().await?;
@@ -128,7 +153,7 @@ fn serve(path: &Path) -> Result<(), String> {
                 _ = stop_signal() => Err("stopped without waiting".to_string()),
             }
         };
-        tokio::pin!(serving, operations, stopped);
+        tokio::pin!(serving, operations, flight, stopped);
         let failure = tokio::select! {
             served = &mut serving => match served {
                 // `serve` ends without an error only once shutdown has started: let it finish
@@ -136,6 +161,7 @@ fn serve(path: &Path) -> Result<(), String> {
                 Err(error) => format!("listener: {error}"),
             },
             served = &mut operations => format!("http: {}", served.err().map_or("ended".into(), |e| e.to_string())),
+            served = &mut flight => served.err().unwrap_or_else(|| "flight: ended".into()),
             done = &mut stopped => return done,
         };
         // a listener failed: stop as a signal would, so the databases are still checkpointed

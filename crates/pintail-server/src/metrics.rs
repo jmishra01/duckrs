@@ -65,6 +65,8 @@ pub struct Metrics {
     duration_micros: AtomicU64,
     rows: AtomicU64,
     bytes: AtomicU64,
+    /// backups of one database written, then failed ([`crate::backup`])
+    backups: [AtomicU64; 2],
 }
 
 /// What [`Metrics::render`] needs from the server besides its counters.
@@ -150,6 +152,11 @@ impl Metrics {
     }
 
     /// Result rows sent, and the bytes of their values.
+    /// A backup of one database was written (`ok`) or failed.
+    pub fn backup(&self, ok: bool) {
+        self.backups[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn sent(&self, rows: usize, bytes: usize) {
         self.rows.fetch_add(rows as u64, Ordering::Relaxed);
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -292,6 +299,15 @@ impl Metrics {
             "counter",
             "Bytes of the result rows sent to clients, as the protocol encodes their values.",
             &one(load(&self.bytes).to_string()),
+        );
+        metric(
+            "pintail_backups_total",
+            "counter",
+            "Backups of one database each, by outcome ([backup]).",
+            &[
+                ("{outcome=\"ok\"}".into(), load(&self.backups[0]).to_string()),
+                ("{outcome=\"failed\"}".into(), load(&self.backups[1]).to_string()),
+            ],
         );
         metric(
             "pintail_databases_open",

@@ -199,6 +199,30 @@ impl ColumnDefinition {
 
 /// The rows of a table that stay in a database file: row groups that can be read one at a time,
 /// and only the columns that are needed.
+/// The rows of a row group a vector of each column at a time (`ColumnData::Scan` with a `ColumnScanState`), for a
+/// source that can decode them that way instead of the whole group at once.
+pub trait GroupVectors: Send + Sync {
+    /// The next vector of rows, `None` past the last.
+    fn next_chunk(&mut self) -> Result<Option<DataChunk>>;
+    /// The rows of the group.
+    fn rows(&self) -> usize;
+}
+
+/// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
+/// scan reads, a vector after another.
+pub trait ColumnVectors: Send {
+    /// Rows `rows` (ascending, of the group) of the rows `window` of the group, which come after those read before.
+    fn select(&mut self, window: std::ops::Range<usize>, rows: &[u32]) -> Result<Vector>;
+}
+
+impl std::fmt::Debug for dyn GroupVectors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupVectors")
+            .field("rows", &self.rows())
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// The source as what it is, for the checkpoint that wrote it.
     fn as_any(&self) -> &dyn std::any::Any;
@@ -211,6 +235,16 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     fn group_rows(&self, group: usize) -> usize;
     /// The rows of a group, with `columns` of the table in that order.
     fn read_group(&self, group: usize, columns: &[usize]) -> Result<DataChunk>;
+    /// The rows of a group with `columns` of the table in that order, a vector at a time, where the source can read
+    /// them so; `None` where it reads the group with [`Self::read_group`].
+    fn group_vectors(&self, _group: usize, _columns: &[usize]) -> Result<Option<Box<dyn GroupVectors>>> {
+        Ok(None)
+    }
+    /// A reader of `column` of a group a vector at a time, where the source can read it so; `None` where it reads
+    /// rows with [`Self::fetch_rows`].
+    fn column_vectors(&self, _group: usize, _column: usize) -> Result<Option<Box<dyn ColumnVectors>>> {
+        Ok(None)
+    }
     /// Rows `rows` (ascending) of `column` of a group (`ColumnData::Select`): what a scan reads once a
     /// filter has left only some rows. Unless the source can read rows on their own, the group's column
     /// is read and the rows taken from it.
@@ -398,6 +432,9 @@ pub struct TableCursor {
     first_chunk: usize,
     /// The rows of a row group of the table.
     group_rows: usize,
+    /// Of aligned groups that the source reads a vector at a time: the group being read, the chunk of it that
+    /// comes next, and its reader
+    vectors: Option<(usize, usize, Box<dyn GroupVectors>)>,
 }
 
 impl TableCursor {
@@ -413,6 +450,7 @@ impl TableCursor {
             aligned,
             buffer,
             first_chunk: 0,
+            vectors: None,
         }
     }
 
@@ -429,6 +467,31 @@ impl TableCursor {
     pub fn chunk(&mut self, index: usize) -> Result<DataChunk> {
         let chunks_per_group = (self.group_rows / STANDARD_VECTOR_SIZE).max(1);
         let group = index / chunks_per_group;
+        if self.aligned && !self.columns.is_empty() {
+            let local = index % chunks_per_group;
+            if self
+                .vectors
+                .as_ref()
+                .is_none_or(|(at, next, _)| *at != group || *next > local)
+            {
+                self.vectors = self
+                    .source
+                    .group_vectors(group, &self.columns)?
+                    .map(|reader| (group, 0, reader));
+            }
+            if let Some((_, next, reader)) = &mut self.vectors {
+                // the chunks of the group before this one that a scan skips are read and dropped
+                loop {
+                    let chunk = reader
+                        .next_chunk()?
+                        .ok_or_else(|| Error::new(ErrorKind::Internal, "a table scan ran past its rows"))?;
+                    *next += 1;
+                    if *next > local {
+                        return Ok(chunk);
+                    }
+                }
+            }
+        }
         if self.aligned && group >= self.next_group {
             self.buffer = ColumnDataCollection::new(self.types.clone());
             self.next_group = group;

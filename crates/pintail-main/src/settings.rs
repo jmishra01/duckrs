@@ -1360,6 +1360,23 @@ pub fn add_allowed_path(path: &str, global: &mut SettingValues) {
     global.0.insert(index, varchar_list(paths));
 }
 
+/// Lets one connection's session read and write `path` while `enable_external_access` is off: its own
+/// `allowed_paths` become the database's with `path` and the WAL files beside it added. Not reachable
+/// from SQL; for the program that embeds the database (no C++ counterpart).
+pub fn allow_session_path(path: &str, global: &SettingValues, session: &mut SettingValues) {
+    let Some((index, _)) = find_setting("allowed_paths") else {
+        return;
+    };
+    if !session.0.contains_key(&index)
+        && let Some(value) = global.0.get(&index)
+    {
+        session.0.insert(index, value.clone());
+    }
+    for suffix in ["", ".wal", ".wal.checkpoint", ".wal.recovery"] {
+        add_allowed_path(&format!("{path}{suffix}"), session);
+    }
+}
+
 /// The items of a LIST value; none for anything else.
 fn list_items(value: &Value) -> Vec<Value> {
     match value.data() {

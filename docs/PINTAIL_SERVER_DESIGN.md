@@ -1,6 +1,7 @@
 # pintail-server: design draft
 
-Status: draft, 2026-12-03. Not agreed yet. Nothing is built.
+Status, 2026-12-03: phases 0 and 1 are built (phases 167–198 of the work); phase 1 waits on the engine's
+memory accounting (§10 item 6, §11).
 
 ## 1. Goal
 
@@ -67,8 +68,52 @@ clients for free. Costs:
 - Catalog queries: BI tools query `pg_catalog` and `information_schema`. DuckDB already has a
   `pg_catalog` compatibility layer; check how much of it Pintail has before promising tool support.
 
-**Arrow Flight SQL** second: results are already columnar, and `pintail` already has
-`arrow_export.rs` / `Connection::query_arrow`, so batches go out with almost no conversion.
+**Arrow Flight SQL** second: results are already columnar. Phase 199 made `arrow_export.rs`
+convert a chunk's typed vectors to a record batch (`chunk_batch`; nested types still go value by
+value) and added `Connection::query_arrow_stream`, which gives a batch per chunk while the query
+runs.
+
+Flight SQL as built (phase 200, `[flight] listen`, `src/flight.rs`, on `tonic` with the `[tls]`
+certificate):
+- **Login:** the handshake takes HTTP Basic credentials of a `[[users]]` entry, checked against its
+  SCRAM salted password, and the database from a `database` header (or the user's only one). It
+  opens a session (a connection, one of `max_connections`) and answers with a bearer token, which
+  every later call sends. A session unused for `session_idle_secs` (600) is closed.
+- **Queries:** `GetFlightInfo(CommandStatementQuery)` prepares the statement for its schema and
+  gives a ticket holding the SQL; `DoGet` runs it under `max_running_queries` and streams a batch
+  per chunk. A client that stops reading interrupts the query.
+- **Updates:** `DoPut(CommandStatementUpdate)` returns the rows changed.
+- Statements are counted in `/metrics` and logged as the Postgres ones are; shutdown ends idle
+  sessions at once and interrupts running ones.
+- **Prepared statements (phase 202):** `CreatePreparedStatement` gives a handle of the session and
+  the result and parameter schemas; `DoPut` binds Arrow values (one row for a query, a row per run
+  for an update, as ADBC's bulk bind does); `ClosePreparedStatement` drops it. Since phase 210 the values are read
+  as ingest reads Arrow (`pintail::arrow_chunks`), so every type ingest takes binds, nested ones too, and a NULL
+  keeps its type.
+- **Metadata (phase 202):** `GetSqlInfo` (server name and version, read-only, no transactions or
+  cancel), `GetCatalogs` (the session's databases), `GetDbSchemas`, `GetTables` (tables and
+  views, each table's Arrow schema when asked, filtered by catalog, patterns and types) and
+  `GetTableTypes`, read from `duckdb_databases()`, `duckdb_schemas()`, `duckdb_tables()` and
+  `duckdb_views()`.
+- **Transactions (phase 204):** `BeginTransaction` and `EndTransaction` (commit or rollback), one at a time per
+  session as its connection has. While one is open, a statement (query, update or prepare) must name it, and one
+  that names none or another is refused, not run inside it; a prepared statement runs only in the transaction it
+  was prepared in. A failed commit leaves no transaction open. `GetSqlInfo` says transactions, no savepoints.
+- **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
+  runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
+  cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
+- **Bulk ingest (phase 205):** `CommandStatementIngest` (ADBC's `adbc_ingest`) creates, appends to or replaces a
+  table (temporary if asked) from the Arrow stream of a `DoPut`. Batches are read into typed vectors as they arrive
+  (`pintail::arrow_chunks`, the types C++ gives Arrow's: a time-zoned timestamp as TIMESTAMPTZ, a dictionary as its
+  values) and inserted with the appender's query path, which casts to the table's columns. It is all or nothing:
+  in the session's transaction if it names one, else in its own. Nested types are read too (phase 208): a list
+  as a LIST, a fixed-size list as an ARRAY, a struct as a STRUCT and a map as a MAP, their children into typed
+  child vectors.
+- **Keys and types (phase 207):** `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys` and `GetCrossReference`
+  from `duckdb_constraints()`, one row per key column with its position, the referenced primary or unique key by
+  name, and `NO_ACTION` as the update and delete rule (DuckDB's foreign keys take no actions). `GetXdbcTypeInfo`
+  lists the engine's types as ODBC and JDBC drivers describe them (`SQLGetTypeInfo`, `getTypeInfo`).
+- **Not offered:** savepoints, which the engine does not have (C++ DuckDB has none either).
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -168,7 +213,16 @@ Until then: cap result size with a setting, and return an error past it.
   the parameter values or the error message (they can hold personal data). Sessions log when
   they open and close; failed logins and refused clients log as warnings.
 - **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
-- **Backups:** `CHECKPOINT` + copy of the file, or `EXPORT DATABASE`, on a schedule.
+- **Backups:** `[backup]` with `dir`, `interval_minutes` (60) and `keep` (24). Each round, every
+  `<data_dir>/<name>.db` whose file or WAL changed since its last backup is copied to
+  `<dir>/<name>/<name>-<UTC start time>.db` by `ATTACH` + `COPY FROM DATABASE` on a connection of
+  the server's own: one statement, so a consistent snapshot while clients keep writing, and a file
+  that opens as it is. It is written as `.partial` and renamed when whole; the oldest beyond `keep`
+  are removed. With `enable_external_access` off only that connection may reach the file
+  (`pintail::Connection::allow_path`, which SQL cannot call), but while the copy runs the
+  database's own clients see it attached as `pintail_backup`. A round takes one query slot,
+  shutdown interrupts it, and `pintail_backups_total{outcome}` counts the backups. `dir` must be
+  outside `data_dir`, or a backup could be opened as a database.
 
 ## 9. Leaving room for later levels
 
@@ -204,7 +258,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
@@ -212,7 +266,7 @@ Each one goes on its own branch and is useful without the server:
 the same results as the CLI; Ctrl-C cancels a long query; 50 concurrent clients run without
 going over the memory limit; `cargo clippy --workspace --all-targets -- -D warnings` passes.
 
-**Phase 1 status (2026-12-03, phase 188).** Everything in the phase 1 row is built (phases 167–185).
+**Phase 1 status (2026-12-03, phases 188–198).** Everything in the phase 1 row is built (phases 167–185).
 `tools/server_acceptance/run.sh` checks the criteria above on a TPC-H SF1 file, with release builds:
 
 | Criterion | Result |
@@ -221,7 +275,7 @@ going over the memory limit; `cargo clippy --workspace --all-targets -- -D warni
 | Ctrl-C cancels a long query | Passes: psql sends the cancel and the query ends at once; the session goes on. |
 | 50 concurrent clients within the memory limit | Not yet. 50 clients over TLS get the right results in about 5 s, but the server holds about 0.9–1.1 GiB at its peak whether `memory_limit` is 500 MB or 4 GB, because the engine does not enforce the limit (§7, §10 item 6). |
 | clippy | Passes. |
-| Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 403 MB, 302 MB of it the binary with its line tables; stripping it is left for later. |
+| Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 159 MB (phase 198): the binary is 58 MB with function names but no line tables (`--build-arg DEBUG=line-tables-only` keeps them, for 403 MB). With `[backup]` on and a volume at `/var/backups/pintail`, it writes a backup each round, and copying one over `sales.db` while the container is stopped restores it. |
 
 Phase 1 is done once the engine enforces `memory_limit` and the third check passes.
 

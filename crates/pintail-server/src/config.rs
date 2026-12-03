@@ -41,6 +41,12 @@ pub struct Config {
     /// What the server logs, and how.
     #[serde(default)]
     pub log: Log,
+    /// The Arrow Flight SQL listener; none without the section.
+    #[serde(default)]
+    pub flight: Option<Flight>,
+    /// Backups of the database files on a schedule; none without the section.
+    #[serde(default)]
+    pub backup: Option<Backup>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -73,6 +79,45 @@ pub struct Http {
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9187))
+}
+
+/// The `[flight]` section: where Arrow Flight SQL clients connect, with the TLS of `[tls]` when there is one, and how
+/// long a session may go unused before it is closed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flight {
+    #[serde(default = "default_flight_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_session_idle_secs")]
+    pub session_idle_secs: u64,
+}
+
+fn default_flight_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 31337))
+}
+
+fn default_session_idle_secs() -> u64 {
+    600
+}
+
+/// The `[backup]` section: every `interval_minutes`, each database file changed since its last backup is copied,
+/// consistently, to `<dir>/<name>/<name>-<UTC time>.db`, and the newest `keep` of them are kept.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub dir: PathBuf,
+    #[serde(default = "default_backup_interval")]
+    pub interval_minutes: u64,
+    #[serde(default = "default_backup_keep")]
+    pub keep: usize,
+}
+
+fn default_backup_interval() -> u64 {
+    60
+}
+
+fn default_backup_keep() -> usize {
+    24
 }
 
 /// The `[log]` section. The server logs to standard error: its start and stop, sessions, refused clients and failed
@@ -185,6 +230,18 @@ impl Config {
             && (limit.is_empty() || !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' '))
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        if let Some(backup) = &self.backup {
+            let Some(data_dir) = &self.data_dir else {
+                return Err("[backup] needs data_dir: databases in memory have no file to back up".into());
+            };
+            if backup.interval_minutes == 0 || backup.keep == 0 {
+                return Err("backup.interval_minutes and backup.keep must be at least 1".into());
+            }
+            // a backup inside data_dir could be opened as a database of its own
+            if backup.dir.starts_with(data_dir) || data_dir.starts_with(&backup.dir) {
+                return Err("backup.dir must be outside data_dir, and data_dir outside it".into());
+            }
         }
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {

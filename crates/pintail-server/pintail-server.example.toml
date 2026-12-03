@@ -37,11 +37,26 @@ key = "/etc/pintail/server.key"
 [http]
 listen = "127.0.0.1:9187"
 
+# Arrow Flight SQL for data tools (ADBC, pyarrow, Polars): results as Arrow record batches over gRPC, with the TLS of
+# [tls] above. Clients log in with a [[users]] name and password, and say the database in a `database` header unless
+# the user has only one. Leave the section out to serve no Flight SQL.
+[flight]
+listen = "127.0.0.1:31337"
+# session_idle_secs = 600         # a session unused this long is closed; the client logs in again
+
 # Logs go to stderr: a line per statement (user, database, command, rows, duration, outcome; never the SQL or
 # its values), sessions opening and closing, failed logins. Each line shows the default.
 [log]
 # format = "text"                 # or "json": one JSON object per line
 # level = "info"                  # error, warn, info or debug
+
+# Backups: every interval_minutes, each database file changed since its last backup is copied, consistently, to
+# <dir>/<name>/<name>-<UTC time>.db, which opens as a database of its own; the newest `keep` of each are kept.
+# dir must be outside data_dir. Leave the section out to take none.
+# [backup]
+# dir = "/var/backups/pintail"
+# interval_minutes = 60
+# keep = 24
 
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales

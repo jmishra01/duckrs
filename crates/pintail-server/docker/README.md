@@ -24,6 +24,9 @@ docker run -d --name pintail \
   pintail-server
 ```
 
+For backups, uncomment `[backup]` in the configuration and add a volume for them, best on another disk than the
+data: `-v pintail-backups:/var/backups/pintail`.
+
 Then connect with any Postgres client:
 
 ```bash
@@ -40,3 +43,8 @@ What the image does:
   default) to end, interrupts what is left, checkpoints every database and exits. Docker waits 10 s before it
   kills, so keep the grace period below that, or raise `docker stop --time`.
 - Set `limits.memory_limit` below the container's memory limit: PintailDB's default is a share of the host's memory.
+- A backup is a database file of its own. To restore database `sales` from one: stop the container, copy the backup
+  over `/var/lib/pintail/sales.db` in the data volume, remove `sales.db.wal` beside it if there is one, and start the
+  container again.
+- The binary has no debug information beyond its function names (`--build-arg DEBUG=line-tables-only` keeps file
+  and line numbers in panics, for a larger image).

@@ -38,7 +38,7 @@ use super::physical::{
     LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered, check_buffered_rows,
     parallel_expression,
 };
-use super::temporary::{OperatorMemory, PartitionedSpill, SpillFile, estimated_bytes};
+use super::temporary::{Buffered, Held, OperatorMemory, PartitionedSpill, SpillFile, current, estimated_bytes};
 use crate::optimizer::range_joins::{range_order, reorder_conditions};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
@@ -68,6 +68,8 @@ pub struct PhysicalCrossProduct {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub right: Mutex<ColumnDataCollection>,
+    /// what the right rows take of the memory limit
+    buffered: Buffered,
 }
 
 /// `CrossProductExecutor`: walks one chunk row by row against the whole of the other one.
@@ -88,6 +90,7 @@ impl PhysicalCrossProduct {
             types,
             children,
             right: Mutex::new(right),
+            buffered: Buffered::new(MemoryTag::ColumnData),
         }
     }
 }
@@ -109,6 +112,7 @@ impl PhysicalOperator for PhysicalCrossProduct {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.buffered.add_chunk(chunk);
         let mut right = self.right.lock();
         right.append(chunk);
         check_buffered(&right)
@@ -170,6 +174,9 @@ pub struct PhysicalJoin {
     pub error_on_multiple_rows: bool,
     /// where the partitions of a hash join past the memory limit go
     spill: Option<JoinSpill>,
+    /// what the build side holds of the limit, among the operators that run at once: past its part of it only
+    /// while it cannot spill
+    memory: OperatorMemory,
     /// the comparisons a range join looks the build rows up by: one for a piecewise merge join,
     /// two for an IE join
     range: Vec<JoinCondition>,
@@ -310,8 +317,6 @@ impl SecondIndex {
 struct JoinSpill {
     build: PartitionedSpill,
     probe: PartitionedSpill,
-    /// what the build side may hold of the limit, among the operators that run at once
-    memory: OperatorMemory,
     /// the build rows of each spilled partition, once the build side is done
     build_files: Mutex<Vec<Option<SpillFile>>>,
 }
@@ -337,12 +342,13 @@ const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
-/// a word, which hashes and compares at once; a single VARCHAR key column is the bytes of its string; other keys are
+/// a word, which hashes and compares at once, and two such columns are a pair of words; a single VARCHAR key column is the bytes of its string; other keys are
 /// the bytes of [`create_row_keys`]. All keys of a join are of one kind, the one [`key_kind`] picks from the
 /// conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JoinKey {
     Word(u64),
+    Pair(u64, u64),
     Row(RowKey),
 }
 
@@ -353,6 +359,8 @@ enum KeyKind {
     /// at most 64 bits that are equal only when their bits are (not TIMETZ, which compares by instant, and not
     /// floats, whose -0.0 and NaNs are not)
     Word,
+    /// [`JoinKey::Pair`]s: two equalities that would each be [`KeyKind::Word`]
+    Pair,
     /// [`JoinKey::Row`]s of the bytes of the strings: one equality, not null-safe, of VARCHARs on both sides
     String,
     /// [`JoinKey::Row`]s of [`create_row_keys`]
@@ -360,19 +368,34 @@ enum KeyKind {
 }
 
 fn key_kind(conditions: &[JoinCondition]) -> KeyKind {
+    if let [first, second] = conditions
+        && word_condition(first)
+        && word_condition(second)
+    {
+        return KeyKind::Pair;
+    }
     let [condition] = conditions else {
         return KeyKind::Row;
     };
     let ty = &condition.left.return_type;
     if condition.null_safe() || *ty != condition.right.return_type {
         KeyKind::Row
-    } else if ty.id() != LogicalTypeId::TimeTz && word_type(ty.physical_type()) {
+    } else if word_condition(condition) {
         KeyKind::Word
     } else if ty.id() == LogicalTypeId::Varchar {
         KeyKind::String
     } else {
         KeyKind::Row
     }
+}
+
+/// An equality whose keys can be words: not null-safe, of one integer type on both sides.
+fn word_condition(condition: &JoinCondition) -> bool {
+    let ty = &condition.left.return_type;
+    !condition.null_safe()
+        && *ty == condition.right.return_type
+        && ty.id() != LogicalTypeId::TimeTz
+        && word_type(ty.physical_type())
 }
 
 fn word_type(physical: PhysicalType) -> bool {
@@ -392,6 +415,20 @@ fn word_type(physical: PhysicalType) -> bool {
 
 /// The [`JoinKey::Word`] of each row of `vector`, or `None` for a NULL.
 fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
+    words_of(vector, count).into_iter().map(|word| word.map(JoinKey::Word)).collect()
+}
+
+/// The [`JoinKey::Pair`] of each row of `first` and `second`, or `None` where either is NULL.
+fn pair_keys_of(first: &Vector, second: &Vector, count: usize) -> Vec<Option<JoinKey>> {
+    words_of(first, count)
+        .into_iter()
+        .zip(words_of(second, count))
+        .map(|(a, b)| Some(JoinKey::Pair(a?, b?)))
+        .collect()
+}
+
+/// The value of each row of an integer `vector` as a word, or `None` for a NULL.
+fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
     let format = vector.to_unified(count);
     macro_rules! words {
         ($t:ty) => {{
@@ -402,7 +439,7 @@ fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
                     format
                         .validity
                         .is_valid(index)
-                        .then(|| JoinKey::Word(data[index] as u64))
+                        .then(|| data[index] as u64)
                 })
                 .collect()
         }};
@@ -531,6 +568,7 @@ fn partition_of_hash(hash: u64) -> usize {
 fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
+        JoinKey::Pair(first, second) => hash_word(hash_word(*first) ^ *second),
         JoinKey::Row(key) => {
             let mut hasher = KeyHasher::default();
             key.hash(&mut hasher);
@@ -870,9 +908,10 @@ impl KeySegment {
 struct LocalBuild {
     chunks: Vec<DataChunk>,
     rows: usize,
-    /// for a join that can spill, what its rows take of the memory limit, counted here rather than while the
-    /// build is held
+    /// what its rows take of the memory limit
     bytes: usize,
+    /// of `bytes`, what the join took from the limit already, as the chunks came in
+    charged: usize,
     keys: Vec<Vec<(JoinKey, u32)>>,
     has_null_key: bool,
 }
@@ -883,15 +922,14 @@ impl LocalBuild {
             chunks: Vec::new(),
             rows: 0,
             bytes: 0,
+            charged: 0,
             keys: (0..PARTITIONS).map(|_| Vec::new()).collect(),
             has_null_key: false,
         }
     }
 
-    fn push(&mut self, chunk: &DataChunk, keys: Vec<BuildKey>, counted: bool) {
-        if counted {
-            self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
-        }
+    fn push(&mut self, chunk: &DataChunk, keys: Vec<BuildKey>) {
+        self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
         let first = self.rows;
         for (row, key) in keys.into_iter().enumerate() {
             match key {
@@ -959,6 +997,8 @@ struct ActivePartition {
     state: JoinProbeState,
     /// the next build row to look at for being unmatched
     next: usize,
+    /// what the build side takes of the memory limit
+    _memory: Held,
 }
 
 /// Where probing the current input chunk is.
@@ -1002,7 +1042,6 @@ impl PhysicalJoin {
         .then(|| JoinSpill {
             build: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
             probe: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
-            memory: OperatorMemory::new(MemoryTag::HashTable),
             build_files: Mutex::default(),
         });
         Self {
@@ -1015,6 +1054,7 @@ impl PhysicalJoin {
             finished: OnceLock::new(),
             error_on_multiple_rows: false,
             spill,
+            memory: OperatorMemory::new(MemoryTag::HashTable),
             range: Vec::new(),
             bounds: Vec::new(),
             operator_name: None,
@@ -1215,8 +1255,9 @@ impl PhysicalJoin {
             }
         }
         let Some(spill) = &self.spill else {
+            let bytes = estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
             Self::append_rows(build, chunk, keys);
-            return check_buffered_rows(self.children[1].types(), build.count);
+            return self.charge(build, bytes);
         };
         let mut kept = None;
         if build.spilled.iter().any(|&spilled| spilled) {
@@ -1243,10 +1284,30 @@ impl PhysicalJoin {
         let chunk = kept.as_ref().unwrap_or(chunk);
         let bytes = estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
         Self::append_rows(build, chunk, keys);
-        if spill.memory.try_grow(bytes) {
-            build.reserved += bytes;
-        } else if build.count >= MIN_SPILL_ROWS {
-            self.spill_partitions(build, spill)?;
+        self.charge(build, bytes)
+    }
+
+    /// The build rows in memory grew by `bytes`: they are taken from the limit, or partitions go to their files
+    /// when the join can spill and has enough rows for it to pay; otherwise the build holds them past its part of
+    /// the limit, or fails with the out-of-memory error when the pool has no room for them.
+    fn charge(&self, build: &mut JoinBuild, bytes: usize) -> Result<()> {
+        match &self.spill {
+            Some(_) if bytes == 0 => {}
+            Some(spill) => {
+                if self.memory.try_grow(bytes) {
+                    build.reserved += bytes;
+                } else if build.count >= MIN_SPILL_ROWS {
+                    self.spill_partitions(build, spill)?;
+                } else {
+                    self.memory.hold(bytes)?;
+                    build.reserved += bytes;
+                }
+            }
+            None => {
+                self.memory.grow(bytes)?;
+                build.reserved += bytes;
+                check_buffered_rows(self.children[1].types(), build.count)?;
+            }
         }
         Ok(())
     }
@@ -1256,13 +1317,16 @@ impl PhysicalJoin {
     /// went to files, its chunks go in one by one, for the rows of those partitions to follow them.
     fn hand_over(&self, build: &mut JoinBuild, local: LocalBuild) -> Result<()> {
         if build.spilled.iter().any(|&spilled| spilled) {
+            // the chunks are counted again as they go in
+            self.memory.release(local.charged);
             for (chunk, keys) in local.into_chunks(!self.conditions.is_empty()) {
                 self.append(build, &chunk, keys, true)?;
             }
             return Ok(());
         }
         let first = build.count as u32;
-        let bytes = local.bytes;
+        build.reserved += local.charged;
+        let bytes = local.bytes - local.charged;
         for chunk in local.chunks.iter().filter(|chunk| !chunk.is_empty()) {
             for (pending, source) in build.pending.iter_mut().zip(chunk.columns()) {
                 pending.push((source.clone(), build.count, chunk.len()));
@@ -1276,15 +1340,7 @@ impl PhysicalJoin {
             }
         }
         build.has_null_key |= local.has_null_key;
-        let Some(spill) = &self.spill else {
-            return check_buffered_rows(self.children[1].types(), build.count);
-        };
-        if spill.memory.try_grow(bytes) {
-            build.reserved += bytes;
-        } else if build.count >= MIN_SPILL_ROWS {
-            self.spill_partitions(build, spill)?;
-        }
-        Ok(())
+        self.charge(build, bytes)
     }
 
     /// Adds `chunk` to the build rows in memory, to be copied into the build columns later
@@ -1367,7 +1423,7 @@ impl PhysicalJoin {
             }
         }
         let keep = (build.reserved as u128 * live.len() as u128 / old_count.max(1) as u128) as usize;
-        spill.memory.release(build.reserved - keep);
+        self.memory.release(build.reserved - keep);
         build.reserved = keep;
         Ok(())
     }
@@ -1396,17 +1452,19 @@ impl PhysicalJoin {
     }
 
     /// The build side of a spilled partition, from its file.
-    fn load_partition(&self, file: SpillFile) -> Result<FinishedBuild> {
+    fn load_partition(&self, file: SpillFile) -> Result<(FinishedBuild, Held)> {
         let mut build = JoinBuild::new(self.children[1].types());
+        let mut memory = current().held(MemoryTag::HashTable);
         let mut reader = file.into_reader()?;
         while let Some(chunk) = reader.next_chunk()? {
+            memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY)?;
             let keys = self.build_keys(&chunk, false)?;
             Self::append_rows(&mut build, &chunk, keys);
         }
         let main = self.finished();
         let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
-        Ok(finished)
+        Ok((finished, memory))
     }
 
     /// The next build rows of `build` to emit after the probe from row `next` on: those nothing
@@ -1471,8 +1529,10 @@ impl PhysicalJoin {
                 if probe.is_none() && !self.emits_build_rows() {
                     continue;
                 }
+                let (build, memory) = self.load_partition(build)?;
                 source.active = Some(ActivePartition {
-                    build: self.load_partition(build)?,
+                    build,
+                    _memory: memory,
                     probe: probe.map(SpillFile::into_reader).transpose()?,
                     input: None,
                     state: JoinProbeState::default(),
@@ -1516,6 +1576,7 @@ impl PhysicalJoin {
             .collect::<Result<Vec<_>>>()?;
         match key_kind(&self.conditions) {
             KeyKind::Word => return Ok(word_keys_of(&vectors[0], chunk.len())),
+            KeyKind::Pair => return Ok(pair_keys_of(&vectors[0], &vectors[1], chunk.len())),
             KeyKind::String => return Ok(string_keys_of(&vectors[0], chunk.len())),
             KeyKind::Row => {}
         }
@@ -2134,9 +2195,22 @@ impl PhysicalOperator for PhysicalJoin {
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let keys = self.build_keys(chunk, true)?;
         let local: &mut LocalBuild = local.downcast_mut().expect("join local state");
-        local.push(chunk, keys, self.spill.is_some());
-        // a join that can spill counts its rows only once they are in, so they come in often
-        if self.spill.is_some() && local.chunks.len() >= LOCAL_BUILD_CHUNKS {
+        let before = local.bytes;
+        local.push(chunk, keys);
+        let bytes = local.bytes - before;
+        // the rows a thread holds count as they come in; a join that can spill hands them over once it may not
+        // hold more, for the build to spill, and every so often, for its partitions to be sized by all of them
+        let full = match &self.spill {
+            None => {
+                self.memory.grow(bytes)?;
+                false
+            }
+            Some(_) => !self.memory.try_grow(bytes),
+        };
+        if !full {
+            local.charged += bytes;
+        }
+        if self.spill.is_some() && (full || local.chunks.len() >= LOCAL_BUILD_CHUNKS) {
             let local = std::mem::replace(local, LocalBuild::new());
             self.hand_over(&mut self.build.lock(), local)?;
         }

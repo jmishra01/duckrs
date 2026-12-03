@@ -1,0 +1,1161 @@
+//! A real Arrow Flight SQL client (`arrow-flight`'s `FlightSqlServiceClient`) against an in-process `pintail-server`:
+//! login, updates, queries streamed as record batches, errors, sessions, TLS and the metrics.
+
+use arrow_flight::sql::client::FlightSqlServiceClient;
+use futures::TryStreamExt;
+use pintail::arrow::array::{Array, Date32Array, Decimal128Array, Int64Array, StringArray};
+use pintail::arrow::datatypes::DataType;
+use pintail::arrow::record_batch::RecordBatch;
+use pintail_server::config::{Config, Flight, Limits, Tls, User, to_hex};
+use pintail_server::{Server, hash_password};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+
+const PASSWORD: &str = "correct horse";
+
+fn config() -> Config {
+    let (salt, salted) = hash_password(PASSWORD);
+    Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        data_dir: None,
+        external_access: false,
+        tls: None,
+        plaintext: true,
+        limits: Limits::default(),
+        http: None,
+        shutdown_grace_ms: 5_000,
+        log: Default::default(),
+        backup: None,
+        flight: Some(Flight {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            session_idle_secs: 600,
+        }),
+        users: vec![
+            User {
+                name: "alice".into(),
+                salt: to_hex(&salt),
+                salted_password: to_hex(&salted),
+                databases: vec!["sales".into()],
+            },
+            User {
+                name: "bob".into(),
+                salt: to_hex(&salt),
+                salted_password: to_hex(&salted),
+                databases: vec!["sales".into(), "hr".into()],
+            },
+        ],
+    }
+}
+
+/// The server of `config` with its Flight SQL listener on a free port, and that port's address.
+async fn start(config: Config) -> (Arc<Server>, SocketAddr) {
+    config.check().unwrap();
+    let server = Server::new(config).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(pintail_server::flight::serve(server.clone(), listener));
+    (server, address)
+}
+
+async fn client(address: SocketAddr) -> FlightSqlServiceClient<Channel> {
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    FlightSqlServiceClient::new(channel)
+}
+
+async fn logged_in(address: SocketAddr) -> FlightSqlServiceClient<Channel> {
+    let mut client = client(address).await;
+    client.handshake("alice", PASSWORD).await.unwrap();
+    client
+}
+
+/// The batches of `sql`, and the schema its FlightInfo announced.
+async fn query(
+    client: &mut FlightSqlServiceClient<Channel>,
+    sql: &str,
+) -> Result<(pintail::arrow::datatypes::Schema, Vec<RecordBatch>), String> {
+    let info = client.execute(sql.into(), None).await.map_err(|e| e.to_string())?;
+    let schema = info.clone().try_decode_schema().map_err(|e| e.to_string())?;
+    let mut batches = Vec::new();
+    for endpoint in info.endpoint {
+        let ticket = endpoint.ticket.unwrap();
+        let stream = client.do_get(ticket).await.map_err(|e| e.to_string())?;
+        batches.extend(stream.try_collect::<Vec<_>>().await.map_err(|e| e.to_string())?);
+    }
+    Ok((schema, batches))
+}
+
+fn column<T: 'static>(batch: &RecordBatch, index: usize) -> &T {
+    batch.column(index).as_any().downcast_ref::<T>().unwrap()
+}
+
+#[tokio::test]
+async fn queries_stream_record_batches_and_updates_count_rows() {
+    let (server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE t (i BIGINT, s VARCHAR, d DATE, m DECIMAL(9, 2))".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let inserted = client
+        .execute_update(
+            "INSERT INTO t SELECT range, CASE WHEN range % 10 = 0 THEN NULL ELSE 'row ' || range END, \
+             DATE '2026-01-01' + (range % 30)::INTEGER, range / 4 FROM range(10000)"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, 10000);
+    assert_eq!(
+        client
+            .execute_update("DELETE FROM t WHERE i >= 9000".into(), None)
+            .await
+            .unwrap(),
+        1000
+    );
+
+    let (schema, batches) = query(&mut client, "SELECT i, s, d, m FROM t ORDER BY i").await.unwrap();
+    let types: Vec<&DataType> = schema.fields().iter().map(|field| field.data_type()).collect();
+    assert_eq!(
+        types,
+        [
+            &DataType::Int64,
+            &DataType::Utf8,
+            &DataType::Date32,
+            &DataType::Decimal128(9, 2)
+        ]
+    );
+    assert!(batches.len() > 1, "a batch per chunk, not one for everything");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 9000);
+    let first = &batches[0];
+    assert_eq!(first.schema().as_ref(), &schema);
+    assert_eq!(column::<Int64Array>(first, 0).value(3), 3);
+    assert!(column::<StringArray>(first, 1).is_null(0));
+    assert_eq!(column::<StringArray>(first, 1).value(3), "row 3");
+    assert_eq!(column::<Date32Array>(first, 2).value(1), 20454 + 1);
+    assert_eq!(column::<Decimal128Array>(first, 3).value(3), 75);
+    let sum: i64 = batches
+        .iter()
+        .map(|batch| column::<Int64Array>(batch, 0).values().iter().sum::<i64>())
+        .sum();
+    assert_eq!(sum, 8999 * 9000 / 2);
+
+    // an empty result still has its schema
+    let (schema, batches) = query(&mut client, "SELECT s FROM t WHERE false").await.unwrap();
+    assert_eq!(schema.field(0).name(), "s");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+    let error = query(&mut client, "SELECT * FROM nope").await.unwrap_err();
+    assert!(error.contains("nope"), "{error}");
+    let error = client
+        .execute_update("INSERT INTO t VALUES ('x')".into(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Conversion") || error.to_string().contains("column"),
+        "{error}"
+    );
+
+    let metrics = server.render_metrics();
+    assert!(
+        metrics.contains("pintail_queries_total{outcome=\"ok\"} 5\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("pintail_queries_total{outcome=\"error\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("pintail_result_rows_total 9000\n"), "{metrics}");
+    assert!(metrics.contains("pintail_sessions 1\n"), "{metrics}");
+}
+
+#[tokio::test]
+async fn logins_are_checked_and_sessions_are_their_own() {
+    let mut config = config();
+    config.flight.as_mut().unwrap().session_idle_secs = 1;
+    let (_server, address) = start(config).await;
+
+    let mut stranger = client(address).await;
+    assert!(stranger.handshake("alice", "wrong").await.is_err());
+    assert!(stranger.handshake("mallory", PASSWORD).await.is_err());
+    let error = query(&mut stranger, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("log in"), "{error}");
+
+    // bob may open two databases, so he must say which; never one he may not open
+    let mut bob = client(address).await;
+    assert!(bob.handshake("bob", PASSWORD).await.is_err());
+    bob.set_header("database", "payroll");
+    assert!(bob.handshake("bob", PASSWORD).await.is_err());
+    bob.set_header("database", "hr");
+    bob.handshake("bob", PASSWORD).await.unwrap();
+    bob.execute_update("CREATE TABLE salaries AS SELECT 1 AS x".into(), None)
+        .await
+        .unwrap();
+
+    // a session keeps its own state; the database is shared
+    let mut alice = logged_in(address).await;
+    alice
+        .execute_update("CREATE TEMP TABLE mine AS SELECT 1 AS x".into(), None)
+        .await
+        .unwrap();
+    alice
+        .execute_update("CREATE TABLE shared AS SELECT 2 AS y".into(), None)
+        .await
+        .unwrap();
+    let mut alice_too = logged_in(address).await;
+    assert!(query(&mut alice_too, "SELECT x FROM mine").await.is_err());
+    assert!(query(&mut alice_too, "SELECT y FROM shared").await.is_ok());
+    // bob's table is in hr, not in sales
+    assert!(query(&mut alice_too, "SELECT x FROM salaries").await.is_err());
+    assert!(query(&mut bob, "SELECT x FROM salaries").await.is_ok());
+
+    // unused past session_idle_secs, a session is closed
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let error = query(&mut alice, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("log in again"), "{error}");
+}
+
+#[tokio::test]
+async fn sessions_count_against_max_connections() {
+    let mut config = config();
+    config.limits.max_connections = 1;
+    let (_server, address) = start(config).await;
+    let _first = logged_in(address).await;
+    let error = client(address).await.handshake("alice", PASSWORD).await.unwrap_err();
+    assert!(error.to_string().contains("max_connections"), "{error}");
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls").join(name)
+}
+
+#[tokio::test]
+async fn flight_takes_the_tls_of_the_server() {
+    let mut config = config();
+    config.plaintext = false;
+    config.tls = Some(Tls {
+        cert: fixture("server.crt"),
+        key: fixture("server.key"),
+    });
+    let (_server, address) = start(config).await;
+    let ca = Certificate::from_pem(std::fs::read(fixture("ca.crt")).unwrap());
+    let channel = Endpoint::from_shared(format!("https://localhost:{}", address.port()))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(ca).domain_name("localhost"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("alice", PASSWORD).await.unwrap();
+    let (_, batches) = query(&mut client, "SELECT 42 AS answer").await.unwrap();
+    assert_eq!(batches[0].num_rows(), 1);
+    // without TLS, nothing gets through
+    let plain = Endpoint::from_shared(format!("http://127.0.0.1:{}", address.port()))
+        .unwrap()
+        .connect()
+        .await;
+    if let Ok(channel) = plain {
+        assert!(
+            FlightSqlServiceClient::new(channel)
+                .handshake("alice", PASSWORD)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// A client that stops reading a result stops its query: the session is free for the next one at once.
+#[tokio::test]
+async fn a_result_left_unread_stops_its_query() {
+    let (server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let info = client
+        .execute("SELECT range AS i FROM range(1000000000000)".into(), None)
+        .await
+        .unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let mut stream = client.do_get(ticket).await.unwrap();
+    assert!(stream.try_next().await.unwrap().is_some());
+    drop(stream);
+    let started = std::time::Instant::now();
+    let (_, batches) = tokio::time::timeout(Duration::from_secs(20), query(&mut client, "SELECT 7 AS x"))
+        .await
+        .expect("the session was let go")
+        .unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(
+        server
+            .render_metrics()
+            .contains("pintail_queries_total{outcome=\"interrupted\"} 1\n")
+    );
+}
+
+/// Prepared statements: the schemas they announce, parameters bound from Arrow, a query per binding and an update per
+/// row of values; and their handles are the session's own.
+#[tokio::test]
+async fn prepared_statements_bind_arrow_parameters() {
+    use pintail::arrow::array::{Float64Array, Int32Array, TimestampMicrosecondArray};
+    use pintail::arrow::datatypes::{Field, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE p (id INTEGER, name VARCHAR, score DOUBLE, seen TIMESTAMP)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut insert = client
+        .prepare("INSERT INTO p VALUES ($1, $2, $3, $4)".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(insert.parameter_schema().unwrap().fields().len(), 4);
+    let values = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("1", DataType::Int32, true),
+            Field::new("2", DataType::Utf8, true),
+            Field::new("3", DataType::Float64, true),
+            Field::new(
+                "4",
+                DataType::Timestamp(pintail::arrow::datatypes::TimeUnit::Microsecond, None),
+                true,
+            ),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![Some("ann"), None, Some("o'brien")])),
+            Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5])),
+            Arc::new(TimestampMicrosecondArray::from(vec![0, 86_400_000_000, 1_000_000])),
+        ],
+    )
+    .unwrap();
+    insert.set_parameters(values).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 3, "an update per row of values");
+
+    let mut select = client
+        .prepare("SELECT name, score FROM p WHERE id >= $1 ORDER BY id".into(), None)
+        .await
+        .unwrap();
+    let schema = select.dataset_schema().unwrap();
+    assert_eq!(schema.field(0).name(), "name");
+    assert_eq!(schema.field(1).data_type(), &DataType::Float64);
+    for (from, names) in [(2, vec![None, Some("o'brien")]), (3, vec![Some("o'brien")])] {
+        let bound = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("1", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![from]))],
+        )
+        .unwrap();
+        select.set_parameters(bound).unwrap();
+        let info = select.execute().await.unwrap();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+        let got: Vec<Option<&str>> = batches
+            .iter()
+            .flat_map(|batch| column::<StringArray>(batch, 0).iter())
+            .collect();
+        assert_eq!(got, names);
+    }
+    let (_, batches) = query(&mut client, "SELECT count(*), sum(epoch(seen)) FROM p")
+        .await
+        .unwrap();
+    assert_eq!(column::<Int64Array>(&batches[0], 0).value(0), 3);
+
+    // a statement of one session is not another's
+    let mut other = logged_in(address).await;
+    let info = select.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let error = match other.do_get(ticket).await {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err().to_string(),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("no such prepared statement"), "{error}");
+    let info = select.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    select.close().await.unwrap();
+    let closed = match client.do_get(ticket).await {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.is_err(),
+        Err(_) => true,
+    };
+    assert!(closed, "a closed statement runs no more");
+}
+
+/// The metadata ADBC asks for: the server, the databases, their schemas, tables and views, and the table types.
+#[tokio::test]
+async fn metadata_lists_the_session_database() {
+    use arrow_flight::sql::{CommandGetDbSchemas, CommandGetTables, SqlInfo};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE orders (id INTEGER, total DECIMAL(9, 2))".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE VIEW big AS SELECT * FROM orders WHERE total > 100".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE SCHEMA staging".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE TABLE staging.raw (line VARCHAR)".into(), None)
+        .await
+        .unwrap();
+
+    async fn fetch(client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo) -> Vec<RecordBatch> {
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        client.do_get(ticket).await.unwrap().try_collect().await.unwrap()
+    }
+    let strings = |batches: &[RecordBatch], index: usize| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                column::<StringArray>(batch, index)
+                    .iter()
+                    .map(|v| v.unwrap_or("").to_string())
+            })
+            .collect()
+    };
+
+    let info = client.get_sql_info(vec![SqlInfo::FlightSqlServerName]).await.unwrap();
+    let batches = fetch(&mut client, info).await;
+    assert_eq!(batches[0].num_rows(), 1);
+    assert!(format!("{:?}", batches[0].column(1)).contains("PintailDB"));
+
+    let info = client.get_catalogs().await.unwrap();
+    let catalogs = strings(&fetch(&mut client, info).await, 0);
+    assert_eq!(catalogs, ["memory"]);
+
+    let info = client
+        .get_db_schemas(CommandGetDbSchemas {
+            catalog: None,
+            db_schema_filter_pattern: None,
+        })
+        .await
+        .unwrap();
+    let schemas = strings(&fetch(&mut client, info).await, 1);
+    assert!(
+        schemas.contains(&"main".to_string()) && schemas.contains(&"staging".to_string()),
+        "{schemas:?}"
+    );
+    assert!(!schemas.contains(&"pg_catalog".to_string()), "{schemas:?}");
+
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: None,
+            db_schema_filter_pattern: None,
+            table_name_filter_pattern: None,
+            table_types: vec![],
+            include_schema: true,
+        })
+        .await
+        .unwrap();
+    let batches = fetch(&mut client, info).await;
+    let tables: Vec<(String, String, String)> = strings(&batches, 1)
+        .into_iter()
+        .zip(strings(&batches, 2))
+        .zip(strings(&batches, 3))
+        .map(|((schema, table), kind)| (schema, table, kind))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            ("main".to_string(), "big".to_string(), "VIEW".to_string()),
+            ("main".to_string(), "orders".to_string(), "TABLE".to_string()),
+            ("staging".to_string(), "raw".to_string(), "TABLE".to_string()),
+        ]
+    );
+    // each table's schema, as an IPC message
+    let ipc = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<pintail::arrow::array::BinaryArray>()
+        .unwrap();
+    let schema = arrow_ipc::convert::try_schema_from_ipc_buffer(ipc.value(1)).unwrap();
+    assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(9, 2));
+
+    // patterns and types filter
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: None,
+            db_schema_filter_pattern: Some("stag%".into()),
+            table_name_filter_pattern: None,
+            table_types: vec!["TABLE".into()],
+            include_schema: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(strings(&fetch(&mut client, info).await, 2), ["raw"]);
+
+    let info = client.get_table_types().await.unwrap();
+    assert_eq!(strings(&fetch(&mut client, info).await, 0), ["TABLE", "VIEW"]);
+}
+
+/// The rows of `SELECT count(*) FROM t` as the client sees it, in transaction `transaction` if one.
+async fn count(client: &mut FlightSqlServiceClient<Channel>, transaction: Option<bytes::Bytes>) -> Result<i64, String> {
+    let info = client
+        .execute("SELECT count(*) FROM t".into(), transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client
+        .do_get(ticket)
+        .await
+        .map_err(|e| e.to_string())?
+        .try_collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(column::<Int64Array>(&batches[0], 0).value(0))
+}
+
+/// Transactions: what they change is seen only inside them until they commit, a rollback undoes it, a session has one
+/// at a time, and while one is open a statement must name it.
+#[tokio::test]
+async fn transactions_commit_roll_back_and_guard_their_statements() {
+    use arrow_flight::sql::EndTransaction;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE t (i INTEGER)".into(), None)
+        .await
+        .unwrap();
+
+    let first = client.begin_transaction().await.unwrap();
+    let error = client.begin_transaction().await.unwrap_err().to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(
+        client
+            .execute_update("INSERT INTO t VALUES (1), (2)".into(), Some(first.clone()))
+            .await
+            .unwrap(),
+        2
+    );
+    let error = client
+        .execute_update("INSERT INTO t VALUES (3)".into(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    let error = count(&mut client, None).await.unwrap_err();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(count(&mut client, Some(first.clone())).await.unwrap(), 2);
+    // a statement of another session's transaction is not this one's
+    let error = count(&mut other, Some(first.clone())).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+    assert_eq!(
+        count(&mut other, None).await.unwrap(),
+        0,
+        "uncommitted rows are the transaction's own"
+    );
+    client
+        .end_transaction(first.clone(), EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert_eq!(count(&mut client, None).await.unwrap(), 0);
+    let error = client
+        .end_transaction(first.clone(), EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+    let error = count(&mut client, Some(first)).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a statement prepared in a transaction runs in it, and only while it is open
+    let second = client.begin_transaction().await.unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO t VALUES (10)".into(), Some(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    client.end_transaction(second, EndTransaction::Commit).await.unwrap();
+    assert_eq!(count(&mut other, None).await.unwrap(), 2);
+    let error = insert.execute_update().await.unwrap_err().to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a commit that fails leaves the session free for the next transaction
+    client
+        .execute_update("CREATE TABLE u (k INTEGER PRIMARY KEY)".into(), None)
+        .await
+        .unwrap();
+    let third = client.begin_transaction().await.unwrap();
+    client
+        .execute_update("INSERT INTO u VALUES (1)".into(), Some(third.clone()))
+        .await
+        .unwrap();
+    other
+        .execute_update("INSERT INTO u VALUES (1)".into(), None)
+        .await
+        .unwrap();
+    let error = client
+        .end_transaction(third, EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.is_empty());
+    assert_eq!(count(&mut client, None).await.unwrap(), 2);
+    let fourth = client.begin_transaction().await.unwrap();
+    client.end_transaction(fourth, EndTransaction::Rollback).await.unwrap();
+}
+
+/// `CancelFlightInfo` interrupts the query of the FlightInfo it names while the session runs it, and nothing else.
+#[tokio::test]
+async fn cancel_flight_info_interrupts_the_running_query() {
+    use arrow_flight::{Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus};
+    use prost::Message;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let cancel = |client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo| {
+        let mut client = client.clone();
+        async move {
+            let action = Action::new("CancelFlightInfo", CancelFlightInfoRequest::new(info).encode_to_vec());
+            let mut answers = client.do_action(action).await.unwrap();
+            let answer = answers.message().await.unwrap().unwrap();
+            CancelFlightInfoResult::decode(answer.body).unwrap().status()
+        }
+    };
+    let long = client
+        .execute("SELECT count(*) FROM range(1000000000000)".into(), None)
+        .await
+        .unwrap();
+    // a query that does not run is not cancelled
+    assert_eq!(cancel(&mut client, long.clone()).await, CancelStatus::NotCancellable);
+
+    let mut reader = client.clone();
+    let ticket = long.endpoint[0].ticket.clone().unwrap();
+    let running = tokio::spawn(async move {
+        match reader.do_get(ticket).await {
+            Ok(stream) => stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    let mut status = CancelStatus::NotCancellable;
+    for _ in 0..100 {
+        status = cancel(&mut client, long.clone()).await;
+        if status == CancelStatus::Cancelling {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, CancelStatus::Cancelling);
+    let error = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the query stopped")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("Interrupted"), "{error}");
+    assert_eq!(cancel(&mut client, long).await, CancelStatus::NotCancellable);
+    // the interruption ends with its query
+    let (_, batches) = query(&mut client, "SELECT 7 AS x").await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+}
+
+/// A bulk ingest of `batches` into `table`, created or appended to as `if_missing` and `if_exists` say.
+async fn ingest(
+    client: &mut FlightSqlServiceClient<Channel>,
+    table: &str,
+    modes: (
+        arrow_flight::sql::TableNotExistOption,
+        arrow_flight::sql::TableExistsOption,
+    ),
+    temporary: bool,
+    transaction: Option<bytes::Bytes>,
+    batches: Vec<RecordBatch>,
+) -> Result<i64, String> {
+    use arrow_flight::sql::{CommandStatementIngest, TableDefinitionOptions};
+    let command = CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: modes.0 as i32,
+            if_exists: modes.1 as i32,
+        }),
+        table: table.into(),
+        schema: None,
+        catalog: None,
+        temporary,
+        transaction_id: transaction,
+        options: Default::default(),
+    };
+    client
+        .execute_ingest(command, futures::stream::iter(batches.into_iter().map(Ok)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `rows` rows of events: an id, a name (NULL every tenth), a time in UTC, an amount and a dictionary-encoded tag.
+fn events(first: i64, rows: i64) -> RecordBatch {
+    use pintail::arrow::array::{DictionaryArray, TimestampMicrosecondArray};
+    use pintail::arrow::datatypes::{Field, Int8Type, Schema, TimeUnit};
+    let ids = Int64Array::from((first..first + rows).collect::<Vec<_>>());
+    let names = StringArray::from(
+        (first..first + rows)
+            .map(|i| (i % 10 != 0).then(|| format!("event {i}")))
+            .collect::<Vec<_>>(),
+    );
+    let at = TimestampMicrosecondArray::from((first..first + rows).map(|i| i * 1_000_000).collect::<Vec<_>>())
+        .with_timezone("UTC");
+    let amounts = Decimal128Array::from((first..first + rows).map(i128::from).collect::<Vec<_>>())
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+    let tags: DictionaryArray<Int8Type> = (first..first + rows)
+        .map(|i| if i % 2 == 0 { "even" } else { "odd" })
+        .collect();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("amount", DataType::Decimal128(9, 2), true),
+        Field::new("tag", tags.data_type().clone(), true),
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(names),
+            Arc::new(at),
+            Arc::new(amounts),
+            Arc::new(tags),
+        ],
+    )
+    .unwrap()
+}
+
+/// The one value of `sql`, as text.
+async fn scalar(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> Result<String, String> {
+    let (_, batches) = query(client, sql).await?;
+    let column = batches[0].column(0);
+    Ok(pintail::arrow::util::display::array_value_to_string(column, 0).unwrap())
+}
+
+/// Bulk ingest: it creates, appends to and replaces tables from Arrow streams, typed as C++ reads Arrow, and it is
+/// all or nothing.
+#[tokio::test]
+async fn ingest_creates_appends_and_replaces_tables() {
+    use arrow_flight::sql::{TableExistsOption as Exists, TableNotExistOption as Missing};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    let create = (Missing::Create, Exists::Fail);
+    let append = (Missing::Fail, Exists::Append);
+
+    let inserted = ingest(
+        &mut client,
+        "events",
+        create,
+        false,
+        None,
+        vec![events(0, 3000), events(3000, 2)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted, 3002);
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'events'"
+        )
+        .await
+        .unwrap(),
+        "id BIGINT, name VARCHAR, at TIMESTAMP WITH TIME ZONE, amount DECIMAL(9,2), tag VARCHAR"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT count(*) || ' ' || count(name) || ' ' || sum(amount) || ' ' || max(events.at) || ' ' || \
+             count(*) FILTER (WHERE tag = 'odd') FROM events"
+        )
+        .await
+        .unwrap(),
+        "3002 2701 45045.01 1970-01-01 00:50:01+00 1501"
+    );
+    let error = ingest(&mut client, "events", create, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        ingest(&mut client, "events", append, false, None, vec![events(5000, 10)])
+            .await
+            .unwrap(),
+        10
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "3012");
+
+    // a batch the table refuses undoes the batches before it
+    client
+        .execute_update(
+            "CREATE TABLE keyed (id BIGINT PRIMARY KEY, name VARCHAR, \"at\" TIMESTAMPTZ, amount DECIMAL(9, 2), \
+             tag VARCHAR)"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = ingest(
+        &mut client,
+        "keyed",
+        append,
+        false,
+        None,
+        vec![events(0, 5), events(3, 5)],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("PRIMARY KEY") || error.contains("Duplicate key"),
+        "{error}"
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM keyed").await.unwrap(), "0");
+
+    let error = ingest(&mut client, "missing", append, false, None, vec![events(0, 1)])
+        .await
+        .unwrap_err();
+    assert!(error.contains("does not exist"), "{error}");
+    assert_eq!(
+        ingest(
+            &mut client,
+            "events",
+            (Missing::Create, Exists::Replace),
+            false,
+            None,
+            vec![events(0, 4)]
+        )
+        .await
+        .unwrap(),
+        4
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM events").await.unwrap(), "4");
+    // a stream with no rows still creates its table
+    assert_eq!(
+        ingest(&mut client, "empty", create, false, None, vec![events(0, 0)])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(scalar(&mut other, "SELECT count(*) FROM empty").await.unwrap(), "0");
+
+    // a temporary table is the session's own
+    assert_eq!(
+        ingest(&mut client, "scratch", create, true, None, vec![events(0, 3)])
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(scalar(&mut client, "SELECT count(*) FROM scratch").await.unwrap(), "3");
+    assert!(scalar(&mut other, "SELECT count(*) FROM scratch").await.is_err());
+
+    // in a transaction it is the transaction's
+    let transaction = client.begin_transaction().await.unwrap();
+    assert_eq!(
+        ingest(
+            &mut client,
+            "later",
+            create,
+            false,
+            Some(transaction.clone()),
+            vec![events(0, 2)]
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    client
+        .end_transaction(transaction, arrow_flight::sql::EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert!(scalar(&mut other, "SELECT count(*) FROM later").await.is_err());
+
+    // nested types go in as LIST, STRUCT and MAP columns
+    let nested = {
+        use pintail::arrow::array::builder::Int32Builder;
+        use pintail::arrow::array::{ListArray, MapBuilder, StringBuilder, StructArray};
+        use pintail::arrow::datatypes::{Field, Int32Type, Schema};
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None]), None]);
+        let point = StructArray::from(vec![
+            (
+                Arc::new(Field::new("x", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![1, 2])) as pintail::arrow::array::ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ),
+        ]);
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        map.keys().append_value("k");
+        map.values().append_value(7);
+        map.append(true).unwrap();
+        map.append(false).unwrap();
+        let map = map.finish();
+        let schema = Schema::new(vec![
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("point", point.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list), Arc::new(point), Arc::new(map)]).unwrap()
+    };
+    assert_eq!(
+        ingest(&mut client, "nested", create, false, None, vec![nested])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY ordinal_position) \
+             FROM information_schema.columns WHERE table_name = 'nested'"
+        )
+        .await
+        .unwrap(),
+        // `label` is a keyword, quoted as C++ quotes it
+        "l INTEGER[], point STRUCT(x BIGINT, \"label\" VARCHAR), m MAP(VARCHAR, INTEGER)"
+    );
+    assert_eq!(
+        scalar(
+            &mut other,
+            "SELECT string_agg(coalesce(l::VARCHAR, '-') || ' ' || point::VARCHAR || ' ' || coalesce(m::VARCHAR, '-'), \
+             '; ' ORDER BY point.x) FROM nested"
+        )
+        .await
+        .unwrap(),
+        "[1, NULL] {'x': 1, 'label': a} {k=7}; - {'x': 2, 'label': NULL} -"
+    );
+
+    // a type no column can have is refused, not guessed
+    let untyped = {
+        use pintail::arrow::array::NullArray;
+        use pintail::arrow::datatypes::{Field, Schema};
+        let schema = Schema::new(vec![Field::new("n", DataType::Null, true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(NullArray::new(1))]).unwrap()
+    };
+    let error = ingest(&mut client, "untyped", create, false, None, vec![untyped])
+        .await
+        .unwrap_err();
+    assert!(error.contains("can not be read yet"), "{error}");
+}
+
+/// The one batch a metadata FlightInfo's ticket gives.
+async fn metadata_batch(client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo) -> RecordBatch {
+    let schema = Arc::new(info.clone().try_decode_schema().unwrap());
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    // an answer of no rows comes as no batches
+    pintail::arrow::compute::concat_batches(&schema, &batches).unwrap()
+}
+
+/// The text of the rows of `batch`, a row per line, its columns separated by `|`.
+fn lines(batch: &RecordBatch) -> Vec<String> {
+    use pintail::arrow::util::display::array_value_to_string;
+    (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| array_value_to_string(column, row).unwrap())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// Keys and types: primary keys, the foreign keys of a table, those that reference it and those between two, and
+/// the types JDBC and ODBC drivers map.
+#[tokio::test]
+async fn metadata_gives_keys_and_types() {
+    use arrow_flight::sql::{
+        CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
+        CommandGetXdbcTypeInfo, XdbcDataType,
+    };
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER UNIQUE)",
+        "CREATE TABLE b (k INTEGER, j INTEGER, PRIMARY KEY (k, j))",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, ak INTEGER REFERENCES a(id), ax INTEGER REFERENCES a(x), \
+         bk INTEGER, bj INTEGER, FOREIGN KEY (bk, bj) REFERENCES b(k, j))",
+    ] {
+        client.execute_update(sql.into(), None).await.unwrap();
+    }
+    let primary = |table: &str| CommandGetPrimaryKeys {
+        catalog: None,
+        db_schema: None,
+        table: table.into(),
+    };
+    let info = client.get_primary_keys(primary("b")).await.unwrap();
+    assert_eq!(
+        info.clone().try_decode_schema().unwrap().field(5).name(),
+        "key_sequence"
+    );
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        ["memory|main|b|k|b_k_j_pkey|1", "memory|main|b|j|b_k_j_pkey|2"]
+    );
+    let info = client.get_primary_keys(primary("missing")).await.unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 0);
+
+    let info = client
+        .get_imported_keys(CommandGetImportedKeys {
+            catalog: Some("memory".into()),
+            db_schema: Some("main".into()),
+            table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(
+        lines(&batch),
+        [
+            "memory|main|a|id|memory|main|c|ak|1|c_ak_id_fkey|a_id_pkey|3|3",
+            "memory|main|a|x|memory|main|c|ax|1|c_ax_x_fkey|a_x_key|3|3",
+            "memory|main|b|k|memory|main|c|bk|1|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+            "memory|main|b|j|memory|main|c|bj|2|c_bk_bj_k_j_fkey|b_k_j_pkey|3|3",
+        ]
+    );
+    let info = client
+        .get_exported_keys(CommandGetExportedKeys {
+            catalog: None,
+            db_schema: None,
+            table: "a".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(metadata_batch(&mut client, info).await.num_rows(), 2);
+    let info = client
+        .get_cross_reference(CommandGetCrossReference {
+            pk_catalog: None,
+            pk_db_schema: None,
+            pk_table: "b".into(),
+            fk_catalog: None,
+            fk_db_schema: Some("main".into()),
+            fk_table: "c".into(),
+        })
+        .await
+        .unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(batch.schema().field(12).name(), "delete_rule");
+
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo { data_type: None })
+        .await
+        .unwrap();
+    let types = metadata_batch(&mut client, info).await;
+    let names = column::<StringArray>(&types, 0);
+    assert!(names.iter().any(|name| name == Some("DECIMAL")));
+    assert!(names.iter().any(|name| name == Some("TIMESTAMP WITH TIME ZONE")));
+    let info = client
+        .get_xdbc_type_info(CommandGetXdbcTypeInfo {
+            data_type: Some(XdbcDataType::XdbcVarchar as i32),
+        })
+        .await
+        .unwrap();
+    let varchar = metadata_batch(&mut client, info).await;
+    assert_eq!(varchar.num_rows(), 1);
+    assert_eq!(column::<StringArray>(&varchar, 0).value(0), "VARCHAR");
+}
+
+/// Parameters are read as ingest reads Arrow: times, intervals, dates in milliseconds, lists, structs and typed
+/// NULLs bind as well as numbers and text.
+#[tokio::test]
+async fn prepared_statements_bind_every_arrow_type_ingest_reads() {
+    use pintail::arrow::array::{
+        ArrayRef, Date64Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StructArray, Time64MicrosecondArray,
+    };
+    use pintail::arrow::datatypes::{Field, Int32Type, IntervalMonthDayNano, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE q (t TIME, iv INTERVAL, d DATE, l INTEGER[], s STRUCT(a INTEGER, b VARCHAR))".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO q VALUES ($1, $2, $3, $4, $5)".into(), None)
+        .await
+        .unwrap();
+    let point = StructArray::from(vec![
+        (
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![Some("x"), Some("y")])) as ArrayRef,
+        ),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Time64MicrosecondArray::from(vec![Some(3_600_000_001), None])),
+        Arc::new(IntervalMonthDayNanoArray::from(vec![
+            IntervalMonthDayNano::new(1, 2, 3_000),
+            IntervalMonthDayNano::new(0, 0, 0),
+        ])),
+        Arc::new(Date64Array::from(vec![86_400_000 * 3, 0])),
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![]),
+        ])),
+        Arc::new(point),
+    ];
+    let fields: Vec<Field> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| Field::new((i + 1).to_string(), column.data_type().clone(), true))
+        .collect();
+    let values = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    insert.set_parameters(values).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 2);
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT string_agg(coalesce(t::VARCHAR, '-') || ' ' || iv::VARCHAR || ' ' || d::VARCHAR || ' ' || l::VARCHAR || ' ' \
+             || s::VARCHAR, '; ' \
+             ORDER BY d) FROM q"
+        )
+        .await
+        .unwrap(),
+        "- 00:00:00 1970-01-01 [] {'a': NULL, 'b': y}; 01:00:00.000001 1 month 2 days 00:00:00.000003 1970-01-04 [1, 2] \
+         {'a': 1, 'b': x}"
+    );
+
+    // a list parameter of a query
+    let mut select = client
+        .prepare("SELECT count(*) FROM q WHERE l = $1".into(), None)
+        .await
+        .unwrap();
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+    let bound = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("1", list.data_type().clone(), true)])),
+        vec![Arc::new(list)],
+    )
+    .unwrap();
+    select.set_parameters(bound).unwrap();
+    let info = select.execute().await.unwrap();
+    let batch = metadata_batch(&mut client, info).await;
+    assert_eq!(column::<Int64Array>(&batch, 0).value(0), 1);
+}

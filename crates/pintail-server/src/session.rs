@@ -38,17 +38,17 @@ pub struct Session {
 
 /// Whose a session is, for its log lines.
 #[derive(Debug)]
-struct Who {
+pub(crate) struct Who {
     /// the session's process id, as clients see it (`pg_backend_pid` in Postgres)
-    session: i32,
-    user: String,
-    database: String,
-    client: String,
+    pub(crate) session: i32,
+    pub(crate) user: String,
+    pub(crate) database: String,
+    pub(crate) client: String,
 }
 
 /// Logs a statement that ended: who ran it, its command tag, rows, duration and outcome. Never its text or parameter
 /// values, which can hold personal data; nor the error's message, which can quote them: its SQLSTATE says what kind.
-fn log_statement(who: &Who, command: &str, started: Instant, rows: u64, error: Option<ErrorKind>) {
+pub(crate) fn log_statement(who: &Who, command: &str, started: Instant, rows: u64, error: Option<ErrorKind>) {
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     let outcome = QueryOutcome::of(error).label();
     match error {
@@ -235,7 +235,7 @@ enum Outcome {
 }
 
 /// The command tag of a statement: its first keyword, or its first two for one that creates, drops or alters.
-fn command(sql: &str) -> String {
+pub(crate) fn command(sql: &str) -> String {
     let mut words = sql
         .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
         .filter(|word| !word.is_empty())
