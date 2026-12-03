@@ -1718,14 +1718,21 @@ impl ViewCatalogEntry {
             .any(|(s, n)| s.eq_ignore_ascii_case(schema) && n.eq_ignore_ascii_case(name))
     }
 
-    /// `ViewCatalogEntry::ToSQL`.
+    /// `ViewCatalogEntry::ToSQL` of a view of a database's catalog: a view of the temporary schema
+    /// is `TEMP`, its schema left out.
     pub fn to_sql(&self) -> String {
-        let mut sql = String::from(if self.secure {
-            "CREATE SECURE VIEW "
-        } else {
-            "CREATE VIEW "
-        });
-        if !self.schema.eq_ignore_ascii_case(DEFAULT_SCHEMA) {
+        self.create_sql(self.schema == TEMP_SCHEMA)
+    }
+
+    /// `CreateViewInfo::ToString`: `CREATE [TEMP] [SECURE] VIEW`, then the name with its schema
+    /// unless that is `main` (`HIDE_DEFAULT_SCHEMA`) or the temporary one.
+    pub fn create_sql(&self, temporary: bool) -> String {
+        let mut sql = String::from("CREATE ");
+        if temporary {
+            sql += "TEMP ";
+        }
+        sql += if self.secure { "SECURE VIEW " } else { "VIEW " };
+        if !self.schema.eq_ignore_ascii_case(DEFAULT_SCHEMA) && self.schema != TEMP_SCHEMA {
             sql += &sql_identifier(&self.schema);
             sql.push('.');
         }

@@ -1230,6 +1230,16 @@ impl Binder<'_> {
                     .with_database(&database.name, &mut |catalog| add(&database.name, oid, catalog, false));
             }
         }
+        // the schemas of the system catalog, which `duckdb_databases()` lists with oid 2
+        for schema in crate::catalog::defaults::system_schemas() {
+            result.push(ListedSchema {
+                database: "system".into(),
+                database_oid: 2,
+                display: schema.name.clone(),
+                schema: schema.clone(),
+                oid: 0,
+            });
+        }
         result.sort_by(|a, b| (&a.database, &a.display).cmp(&(&b.database, &b.display)));
         for (index, listed) in result.iter_mut().enumerate() {
             listed.oid = index as i64 + 1;
@@ -2062,16 +2072,36 @@ impl Binder<'_> {
                         })
                         .collect()
                 };
-                let mut entries: Vec<Entry> = builtins("system", 2, 0);
+                let schemas = self.listed_schemas();
+                let system_main = schemas
+                    .iter()
+                    .find(|s| s.database == "system" && s.display == "main")
+                    .map_or(0, |s| s.oid);
+                let mut entries: Vec<Entry> = builtins("system", 2, system_main);
                 let mut oid = 3000;
                 // the types a client registered (`duckdb_register_logical_type`): internal entries of the system
                 // catalog
                 for (name, ty) in self.user_types() {
                     oid += 1;
-                    entries.push(("system".into(), 2, "main".into(), 0, oid, name, ty, true, USER, None));
+                    entries.push((
+                        "system".into(),
+                        2,
+                        "main".into(),
+                        system_main,
+                        oid,
+                        name,
+                        ty,
+                        true,
+                        USER,
+                        None,
+                    ));
                 }
-                // the schemas of every database (`GetAllSchemas`)
-                for (schema_oid, listed) in self.listed_schemas().iter().enumerate() {
+                // the schemas of every database (`GetAllSchemas`); those of the system catalog have only the
+                // types above
+                for (schema_oid, listed) in schemas.iter().enumerate() {
+                    if listed.database == "system" {
+                        continue;
+                    }
                     let schema = &listed.schema;
                     let database = listed.database.as_str();
                     let database_oid = listed.database_oid;
@@ -2734,6 +2764,7 @@ impl Binder<'_> {
                         // `DuckCatalog::Initialize` makes the default schema of each catalog internal
                         Value::boolean(
                             listed.database == "temp"
+                                || listed.database == "system"
                                 || (schema.path.len() <= 1 && listed.display.eq_ignore_ascii_case("main")),
                         ),
                         null_text(),
@@ -2929,36 +2960,72 @@ impl Binder<'_> {
                 )
             }
             "duckdb_constraints" => self.constraint_rows()?,
+            // `DuckDBViewsFunction` over `SystemCatalogScanner::GetEntries`: the views of every schema of
+            // `GetAllSchemas`, those of the system catalog included, which `CatalogSet::Scan` makes
+            // (`CreateDefaultEntries`) as internal temporary views that are not bound yet
             "duckdb_views" => {
-                let mut rows = Vec::new();
-                for listed in self.listed_entries() {
+                let schemas = self.listed_schemas();
+                let listed = self.listed_entries();
+                let mut oid = 1000 + listed.len() as i64;
+                // (position of the schema in `schemas`, row)
+                let mut keyed: Vec<(usize, Vec<Value>)> = Vec::new();
+                let position = |database: &str, schema: &str| {
+                    schemas
+                        .iter()
+                        .position(|s| s.database == database && s.display == schema)
+                        .unwrap_or(usize::MAX)
+                };
+                for listed in &listed {
                     let TableOrView::View(view) = &listed.entry else {
                         continue;
                     };
                     let temporary = listed.schema.name.eq_ignore_ascii_case(TEMP_SCHEMA);
-                    // a view that doesn't bind is still listed, without columns
-                    let (names, types) = self.view_columns(view).unwrap_or_default();
-                    rows.push(vec![
-                        text(&listed.database),
-                        Value::bigint(listed.database_oid),
-                        text(if temporary { "main" } else { &listed.schema.name }),
-                        Value::bigint(listed.schema_oid),
-                        text(&view.name),
-                        Value::bigint(listed.oid),
-                        view.comment.as_deref().map_or_else(null_text, text),
-                        Value::null(tags.clone()),
-                        Value::boolean(false),
-                        Value::boolean(temporary),
-                        Value::bigint(names.len() as i64),
-                        Value::list(LogicalType::VARCHAR, names.into_iter().map(Value::varchar).collect())?,
-                        Value::list(
-                            LogicalType::VARCHAR,
-                            types.iter().map(|t| Value::varchar(t.to_string())).collect(),
-                        )?,
-                        text(&view.to_sql()),
-                    ]);
+                    let schema = if temporary { "main" } else { listed.schema.name.as_str() };
+                    // `GetColumnInfo`: a view made by CREATE VIEW is bound; one that doesn't bind is not
+                    let columns = self.view_columns(view).ok().map(|(names, _)| names.len() as i64);
+                    keyed.push((
+                        position(&listed.database, schema),
+                        vec![
+                            text(&listed.database),
+                            Value::bigint(listed.database_oid),
+                            text(schema),
+                            Value::bigint(listed.schema_oid),
+                            text(&view.name),
+                            Value::bigint(listed.oid),
+                            view.comment.as_deref().map_or_else(null_text, text),
+                            Value::null(tags.clone()),
+                            Value::boolean(false),
+                            Value::boolean(temporary),
+                            columns.map_or_else(|| Value::null(bigint.clone()), Value::bigint),
+                            text(&view.to_sql()),
+                            Value::boolean(columns.is_some()),
+                        ],
+                    ));
                 }
-                let list = LogicalType::list(LogicalType::VARCHAR);
+                for view in crate::catalog::defaults::default_view_entries() {
+                    oid += 1;
+                    let at = position("system", &view.schema);
+                    let schema_oid = schemas.get(at).map_or(0, |s| s.oid);
+                    keyed.push((
+                        at,
+                        vec![
+                            text("system"),
+                            Value::bigint(2),
+                            text(&view.schema),
+                            Value::bigint(schema_oid),
+                            text(&view.name),
+                            Value::bigint(oid),
+                            null_text(),
+                            Value::null(tags.clone()),
+                            Value::boolean(true),
+                            Value::boolean(true),
+                            Value::null(bigint.clone()),
+                            text(&view.create_sql(true)),
+                            Value::boolean(false),
+                        ],
+                    ));
+                }
+                keyed.sort_by_key(|(at, _)| *at);
                 (
                     vec![
                         ("database_name", varchar.clone()),
@@ -2972,11 +3039,10 @@ impl Binder<'_> {
                         ("internal", boolean.clone()),
                         ("temporary", boolean.clone()),
                         ("column_count", bigint.clone()),
-                        ("column_names", list.clone()),
-                        ("column_types", list),
                         ("sql", varchar.clone()),
+                        ("is_bound", boolean.clone()),
                     ],
-                    rows,
+                    keyed.into_iter().map(|(_, row)| row).collect(),
                 )
             }
             _ => {
