@@ -140,6 +140,11 @@ Until then: cap result size with a setting, and return an error past it.
   and Flight's cancel both set it.
 - **Memory:** `memory_limit` is per database in the engine. The server sets it per database file
   and keeps the sum below the machine's RAM. Spilling goes to a per-database temp directory.
+  **Gap (found 2026-12-03, phase 188):** the engine accepts `memory_limit` but tracks nothing
+  against it: `duckdb_memory()` and `pragma_database_size()` report 0 bytes in use (and the limit
+  as `Unlimited`), and a query's memory is the same at 100 MB and 4 GB. C++ DuckDB tracks its hash
+  tables and buffers in the buffer manager and keeps to the limit (TPC-H Q9 at SF1 peaks at 117 MiB
+  with `memory_limit = '100MB'`, 167 MiB at 4 GB). See §10 item 6.
 - **Concurrency:** a server-wide limit on running queries (a semaphore). Further queries wait in a
   queue with a timeout, so a burst of queries doesn't start 200 × `threads` workers.
 - **Max result size:** until streaming lands (§5).
@@ -181,6 +186,10 @@ Each one goes on its own branch and is useful without the server:
    and finish what is missing.
 4. **Check the `pg_catalog` / `information_schema` coverage** that BI tools need.
 5. Later: the **`FileSystem` trait** (§9).
+6. **Memory accounting:** track query memory (hash tables, aggregate states, sort runs, cached
+   blocks) in the buffer manager as C++ does, so `memory_limit` holds, `duckdb_memory()` and
+   `pragma_database_size()` report it, and queries spill or fail with an out-of-memory error at the
+   limit. Phase 1's memory criterion depends on it.
 
 ## 11. Phases
 
@@ -195,6 +204,19 @@ Each one goes on its own branch and is useful without the server:
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets
 the same results as the CLI; Ctrl-C cancels a long query; 50 concurrent clients run without
 going over the memory limit; `cargo clippy --workspace --all-targets -- -D warnings` passes.
+
+**Phase 1 status (2026-12-03, phase 188).** Everything in the phase 1 row is built (phases 167–185).
+`tools/server_acceptance/run.sh` checks the criteria above on a TPC-H SF1 file, with release builds:
+
+| Criterion | Result |
+|---|---|
+| psql over TLS runs Q1–Q22 like the CLI | Passes: TLS 1.3 with `sslmode=verify-full`; all 22 results byte-for-byte the CLI's. A client without TLS is refused. |
+| Ctrl-C cancels a long query | Passes: psql sends the cancel and the query ends at once; the session goes on. |
+| 50 concurrent clients within the memory limit | Not yet. 50 clients over TLS get the right results in about 5 s, but the server holds about 0.9–1.1 GiB at its peak whether `memory_limit` is 500 MB or 4 GB, because the engine does not enforce the limit (§7, §10 item 6). |
+| clippy | Passes. |
+| Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 403 MB, 302 MB of it the binary with its line tables; stripping it is left for later. |
+
+Phase 1 is done once the engine enforces `memory_limit` and the third check passes.
 
 ## 12. Open questions
 
