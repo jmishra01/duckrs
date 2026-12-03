@@ -922,6 +922,7 @@ test/sql/aggregate/aggregates/histogram_exact.test
 test/sql/aggregate/aggregates/histogram_table_function.test
 test/sql/aggregate/aggregates/max_n_all_types_grouped.test
 test/sql/aggregate/aggregates/minmax_n_fallible.test
+test/sql/aggregate/aggregates/mode_rewrite.test
 test/sql/aggregate/aggregates/mode_rewrite_memory.test
 test/sql/aggregate/aggregates/quantile_fallible.test
 test/sql/aggregate/aggregates/quantile_fallible_decimal_param.test
