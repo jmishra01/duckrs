@@ -38,7 +38,7 @@ use super::physical::{
     LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered, check_buffered_rows,
     parallel_expression,
 };
-use super::temporary::{Held, OperatorMemory, PartitionedSpill, SpillFile, current, estimated_bytes};
+use super::temporary::{Buffered, Held, OperatorMemory, PartitionedSpill, SpillFile, current, estimated_bytes};
 use crate::optimizer::range_joins::{range_order, reorder_conditions};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
@@ -68,6 +68,8 @@ pub struct PhysicalCrossProduct {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub right: Mutex<ColumnDataCollection>,
+    /// what the right rows take of the memory limit
+    buffered: Buffered,
 }
 
 /// `CrossProductExecutor`: walks one chunk row by row against the whole of the other one.
@@ -88,6 +90,7 @@ impl PhysicalCrossProduct {
             types,
             children,
             right: Mutex::new(right),
+            buffered: Buffered::new(MemoryTag::ColumnData),
         }
     }
 }
@@ -109,6 +112,7 @@ impl PhysicalOperator for PhysicalCrossProduct {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.buffered.add_chunk(chunk);
         let mut right = self.right.lock();
         right.append(chunk);
         check_buffered(&right)

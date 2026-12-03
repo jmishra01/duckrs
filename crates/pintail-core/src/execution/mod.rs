@@ -620,6 +620,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 offset,
                 children,
                 data,
+                buffered: temporary::Buffered::new(pintail_common::memory_tag::MemoryTag::ColumnData),
             })
         }
         LogicalOperatorKind::Sample { options } => {

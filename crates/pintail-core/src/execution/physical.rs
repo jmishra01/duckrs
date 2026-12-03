@@ -21,7 +21,7 @@ use crate::execution::external_sort::SortSpill;
 use crate::execution::group_table::GroupTable;
 use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
-use crate::execution::temporary::{self, PartitionedSpill, SpillFile};
+use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
 use crate::function::aggregates::{AggregateState, ClusteredRows, combine_states, value_keys};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
@@ -2795,6 +2795,8 @@ impl PhysicalOperator for PhysicalRecursiveCte {
 /// runs, whose CTE scans read them; its own rows are those of the second child.
 #[derive(Debug)]
 pub struct PhysicalMaterializedCte {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub name: String,
@@ -2823,6 +2825,7 @@ impl PhysicalMaterializedCte {
         let definition = Mutex::new(ColumnDataCollection::new(children[0].types().to_vec()));
         let output = Mutex::new(ColumnDataCollection::new(types.clone()));
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             types,
             children,
             name,
@@ -2879,6 +2882,7 @@ impl PhysicalOperator for PhysicalMaterializedCte {
     }
     fn sink_input(&self, input: usize, chunk: &DataChunk) -> Result<()> {
         self.take_batches(input);
+        self.buffered.add_chunk(chunk);
         let mut data = self.target(input).lock();
         data.append(chunk);
         check_buffered(&data)
@@ -2905,6 +2909,7 @@ impl PhysicalOperator for PhysicalMaterializedCte {
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.children[input].types().to_vec())));
         }
+        self.buffered.add_chunk(chunk);
         local.last_mut().expect("just pushed").1.append(chunk);
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(self.children[input].types(), rows)
@@ -3089,6 +3094,8 @@ impl PhysicalOperator for PhysicalLateralJoin {
 /// `PhysicalUnion`: collects the rows of its children, and emits them in that order.
 #[derive(Debug)]
 pub struct PhysicalUnion {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     data: Mutex<ColumnDataCollection>,
@@ -3097,7 +3104,12 @@ pub struct PhysicalUnion {
 impl PhysicalUnion {
     pub fn new(types: Vec<LogicalType>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
         let data = Mutex::new(ColumnDataCollection::new(types.clone()));
-        Self { types, children, data }
+        Self {
+            types,
+            children,
+            data,
+            buffered: Buffered::new(MemoryTag::ColumnData),
+        }
     }
 }
 
@@ -3118,6 +3130,7 @@ impl PhysicalOperator for PhysicalUnion {
         (0..self.children.len()).collect()
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.buffered.add_chunk(chunk);
         let mut data = self.data.lock();
         data.append(chunk);
         check_buffered(&data)
@@ -3136,6 +3149,8 @@ impl PhysicalOperator for PhysicalUnion {
 /// EXCEPT and INTERSECT: C++ plans them as joins, with a window for the `ALL` forms.
 #[derive(Debug)]
 pub struct PhysicalExceptIntersect {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     except: bool,
@@ -3158,6 +3173,7 @@ impl PhysicalExceptIntersect {
     ) -> Self {
         let data = Mutex::new(ColumnDataCollection::new(types.clone()));
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             types,
             children,
             except,
@@ -3205,6 +3221,7 @@ impl PhysicalOperator for PhysicalExceptIntersect {
     }
     fn sink_input(&self, input: usize, chunk: &DataChunk) -> Result<()> {
         if input == 0 {
+            self.buffered.add_chunk(chunk);
             let mut data = self.data.lock();
             data.append(chunk);
             return check_buffered(&data);
@@ -3367,6 +3384,8 @@ pub(super) fn scan_collection(collection: &Mutex<ColumnDataCollection>, state: &
 /// `PhysicalOrder`: gathers its input (sink), sorts it, and emits it in order (source).
 #[derive(Debug)]
 pub struct PhysicalOrder {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub orders: Vec<(usize, OrderModifiers)>,
     /// `PhysicalTopN`: the limit and the offset of the rows it gives
@@ -3413,6 +3432,7 @@ impl PhysicalOrder {
     pub fn new(orders: Vec<BoundOrderByNode>, top: Option<(u64, u64)>, child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
         Self {
+            buffered: Buffered::new(MemoryTag::OrderBy),
             orders: orders.iter().map(|o| (reference_index(&o.expr), o.modifiers)).collect(),
             top,
             data: Mutex::new(ColumnDataCollection::new(types.clone())),
@@ -3455,6 +3475,7 @@ impl PhysicalOperator for PhysicalOrder {
             if let Some(spill) = &self.spill {
                 return spill.lock().sink(&mut data, chunk, &self.orders);
             }
+            self.buffered.add_chunk(chunk);
             return check_buffered(&data);
         };
         let keep = limit.saturating_add(offset);
@@ -3536,6 +3557,8 @@ impl PhysicalOperator for PhysicalOrder {
 /// `PhysicalLimitPercent`: the first part of its input, once it knows how long that is.
 #[derive(Debug)]
 pub struct PhysicalLimitPercent {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub percent: f64,
     pub offset: u64,
@@ -3557,6 +3580,7 @@ impl PhysicalOperator for PhysicalLimitPercent {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.buffered.add_chunk(chunk);
         let mut data = self.data.lock();
         data.append(chunk);
         check_buffered(&data)
@@ -3604,6 +3628,8 @@ impl PhysicalOperator for PhysicalLimitPercent {
 /// not the one C++ gives: its random engine is not ported. Rows come out in their input order.
 #[derive(Debug)]
 pub struct PhysicalSample {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub options: SampleOptions,
     /// of a SYSTEM sample of rows, the fraction of rows it keeps
@@ -3616,6 +3642,7 @@ impl PhysicalSample {
     pub fn new(options: SampleOptions, child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             options,
             rate: 1.0,
             data: Mutex::new(ColumnDataCollection::new(types.clone())),
@@ -3651,6 +3678,7 @@ impl PhysicalOperator for PhysicalSample {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.buffered.add_chunk(chunk);
         let mut data = self.data.lock();
         data.append(chunk);
         check_buffered(&data)
@@ -3786,6 +3814,8 @@ impl PhysicalOperator for PhysicalLimit {
 /// of the targets.
 #[derive(Debug)]
 pub struct PhysicalDistinct {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub targets: Vec<usize>,
     /// DISTINCT ON keeps the first row of each group in this order (`first(x ORDER BY ...)`); without
@@ -3800,6 +3830,7 @@ impl PhysicalDistinct {
     pub fn new(targets: &[BoundExpr], orders: &[BoundOrderByNode], child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             targets: targets.iter().map(reference_index).collect(),
             orders: orders.iter().map(|o| (reference_index(&o.expr), o.modifiers)).collect(),
             seen: Mutex::default(),
@@ -3826,6 +3857,7 @@ impl PhysicalOperator for PhysicalDistinct {
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         // in an order, the rows are sorted before the first of each group is kept
         if !self.orders.is_empty() {
+            self.buffered.add_chunk(chunk);
             let mut data = self.data.lock();
             data.append(chunk);
             return check_buffered(&data);
@@ -3842,6 +3874,7 @@ impl PhysicalOperator for PhysicalDistinct {
             let mut rows = chunk.clone();
             let count = new_rows.len();
             rows.slice(&SelectionVector::from_vec(new_rows), count);
+            self.buffered.add_chunk(&rows);
             let mut data = self.data.lock();
             data.append(&rows);
             check_buffered(&data)?;
@@ -6600,6 +6633,8 @@ impl PhysicalOperator for PhysicalCreateTable {
 /// of the morsels, which is the order one thread would have given them.
 #[derive(Debug)]
 pub struct PhysicalResultCollector {
+    /// what its rows take of the memory limit
+    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub result: Mutex<ColumnDataCollection>,
@@ -6653,6 +6688,7 @@ impl PhysicalResultCollector {
     pub fn new(child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             result: Mutex::new(ColumnDataCollection::new(types.clone())),
             types,
             children: vec![child],
@@ -6666,6 +6702,7 @@ impl PhysicalResultCollector {
     /// (`PhysicalBufferedCollector`).
     pub fn streaming(child: Box<dyn PhysicalOperator>, sender: ResultSender) -> Self {
         Self {
+            buffered: Buffered::new(MemoryTag::ColumnData),
             stream: Some(StreamTarget {
                 sender,
                 order: Mutex::default(),
@@ -6697,6 +6734,7 @@ impl PhysicalOperator for PhysicalResultCollector {
         if let Some(stream) = &self.stream {
             return stream.send(flat_copy(chunk));
         }
+        self.buffered.add_chunk(chunk);
         let mut result = self.result.lock();
         result.append(chunk);
         check_buffered(&result)
@@ -6723,6 +6761,7 @@ impl PhysicalOperator for PhysicalResultCollector {
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.types.clone())));
         }
+        self.buffered.add_chunk(chunk);
         local.last_mut().expect("just pushed").1.append(chunk);
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(&self.types, rows)

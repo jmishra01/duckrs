@@ -10,7 +10,9 @@
 //! all queries of all connections share, so `memory_limit` bounds them together. The bytes are an
 //! estimate ([`estimated_bytes`]). An operator that cannot spill (or has too few rows for it to pay) takes
 //! what it holds past its part of the limit, or fails with C++'s out-of-memory error when the pool has no room
-//! ([`OperatorMemory::grow`]); the query result is not counted yet.
+//! ([`OperatorMemory::grow`]). Rows that operators keep without spilling (a materialized CTE, a result) count
+//! while the pool has room for them ([`Buffered`]); in-memory tables and results once a query is done are not
+//! counted yet.
 //!
 //! The files go to `temp_directory`, which is made when the first one is and removed when the
 //! query is done, if it was made for it. A file is removed once nothing reads it.
@@ -263,6 +265,16 @@ pub struct Held {
 }
 
 impl Held {
+    /// `bytes` more if operators together stay within their part of the limit ([`QueryMemory::try_reserve`]),
+    /// which leaves the rest for the blocks that scans pin; false, with nothing taken, if not.
+    pub fn try_grow(&mut self, bytes: usize) -> bool {
+        if !self.memory.try_reserve(self.tag, bytes) {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
     /// `bytes` more, or the out-of-memory error ([`QueryMemory::reserve`]).
     pub fn grow(&mut self, bytes: usize) -> Result<()> {
         self.memory.reserve(self.tag, bytes)?;
@@ -274,6 +286,49 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.memory.release(self.tag, self.bytes);
+    }
+}
+
+/// What an operator that keeps rows in memory and cannot spill them (a materialized CTE, a UNION's or ORDER BY's
+/// buffer, a result) holds of the memory limit: C++ keeps those rows in blocks of the buffer manager, so the
+/// pool counts them, and a query that has no room for them fails. Taken as rows come in, given back with the
+/// operator, or when its rows are gone ([`Self::clear`]).
+#[derive(Debug)]
+pub struct Buffered {
+    tag: MemoryTag,
+    held: Mutex<Option<Held>>,
+}
+
+impl Buffered {
+    pub fn new(tag: MemoryTag) -> Self {
+        Self {
+            tag,
+            held: Mutex::new(None),
+        }
+    }
+
+    /// `bytes` more, while operators together stay within their part of the limit. C++ would write blocks of these
+    /// rows to a temporary file to make room, and fail only when it cannot; these rows cannot go to a file, so past
+    /// that part they are not counted, rather than take the room scans need to pin blocks and fail a query that
+    /// C++ runs.
+    pub fn add(&self, bytes: usize) {
+        let mut held = self.held.lock();
+        held.get_or_insert_with(|| current().held(self.tag)).try_grow(bytes);
+    }
+
+    /// [`Self::add`] what `chunk` takes.
+    pub fn add_chunk(&self, chunk: &DataChunk) {
+        self.add(estimated_bytes(chunk));
+    }
+
+    /// The rows are gone: what they held goes back.
+    pub fn clear(&self) {
+        self.held.lock().take();
+    }
+
+    /// What it holds now.
+    pub fn bytes(&self) -> usize {
+        self.held.lock().as_ref().map_or(0, |held| held.bytes)
     }
 }
 
@@ -792,6 +847,25 @@ mod tests {
             }
             assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 900 << 10);
             operator.finish();
+        });
+        assert_eq!(memory.pool().used_memory(), 0);
+    }
+
+    #[test]
+    fn buffered_rows_count_while_the_pool_has_room_and_go_back_with_them() {
+        let memory = QueryMemory::new(BufferPool::new(1 << 20), None, None);
+        with_memory(memory.clone(), || {
+            let buffered = Buffered::new(MemoryTag::ColumnData);
+            buffered.add(600 << 10);
+            // past the operators' part of the limit: not counted, and no error, as C++ would write blocks to a
+            // file instead
+            buffered.add(600 << 10);
+            assert_eq!(buffered.bytes(), 600 << 10);
+            assert_eq!(memory.pool().used_by(MemoryTag::ColumnData), 600 << 10);
+            buffered.clear();
+            assert_eq!(memory.pool().used_memory(), 0);
+            buffered.add(100 << 10);
+            drop(buffered);
         });
         assert_eq!(memory.pool().used_memory(), 0);
     }
