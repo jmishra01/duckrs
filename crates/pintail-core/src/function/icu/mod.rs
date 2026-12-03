@@ -4,6 +4,7 @@
 //! The zones themselves are in [`pintail_common::timezone`].
 
 pub mod casts;
+pub mod collation;
 pub mod functions;
 
 pub use pintail_common::timezone::*;

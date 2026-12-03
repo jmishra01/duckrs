@@ -25,6 +25,8 @@ fn test_config() -> Config {
         limits: Limits::default(),
         http: None,
         shutdown_grace_ms: 5_000,
+        log: Default::default(),
+        backup: None,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),
@@ -1183,4 +1185,271 @@ async fn catalog_queries_of_postgres_clients_run() {
         .await,
         [[some("t"), some("\"Mixed\"")]]
     );
+}
+
+/// The server binary with `[log] format = "json"`: one line per statement with its session, user, database, command,
+/// rows, duration and outcome; the session's opening and close; failed logins. Never the SQL or its values.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_log_has_a_line_per_statement_and_no_sql() {
+    let dir = TempDir::new("log");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (salt, salted) = hash_password(PASSWORD);
+    let config = format!(
+        "listen = \"127.0.0.1:{port}\"\nplaintext = true\nshutdown_grace_ms = 200\n[log]\nformat = \"json\"\n\
+         [[users]]\nname = \"alice\"\nsalt = \"{}\"\nsalted_password = \"{}\"\ndatabases = [\"sales\"]\n",
+        to_hex(&salt),
+        to_hex(&salted)
+    );
+    let config_path = dir.0.join("server.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pintail-server"))
+        .args(["serve", "--config"])
+        .arg(&config_path)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let started = Instant::now();
+    let client = loop {
+        match connect_as(address, "alice", PASSWORD, "sales").await {
+            Ok(client) => break client,
+            Err(_) if started.elapsed() < Duration::from_secs(20) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("the server did not start: {error}"),
+        }
+    };
+    assert!(connect_as(address, "alice", "wrong password", "sales").await.is_err());
+    client
+        .batch_execute("CREATE TABLE people (email VARCHAR); INSERT INTO people VALUES ('secret@example.com')")
+        .await
+        .unwrap();
+    assert_eq!(
+        simple_rows(&client, "SELECT * FROM people WHERE email = 'secret@example.com'")
+            .await
+            .len(),
+        1
+    );
+    let statement = client
+        .prepare("SELECT email FROM people WHERE email = $1")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.query(&statement, &[&"secret@example.com"]).await.unwrap().len(),
+        1
+    );
+    assert!(
+        client
+            .simple_query("SELECT CAST('secret@example.com' AS INTEGER)")
+            .await
+            .is_err()
+    );
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pid = child.id().unwrap().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the server stops")
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(!log.contains("secret@example.com"), "a value reached the log:\n{log}");
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    let messages =
+        |message: &str| -> Vec<&serde_json::Value> { lines.iter().filter(|line| line["message"] == message).collect() };
+    let statements = messages("statement");
+    let commands: Vec<(&str, u64, &str)> = statements
+        .iter()
+        .map(|line| {
+            assert_eq!(line["user"], "alice", "{line}");
+            assert_eq!(line["database"], "sales", "{line}");
+            assert!(line["duration_ms"].as_f64().unwrap() >= 0.0, "{line}");
+            assert!(line["session"].as_i64().is_some(), "{line}");
+            (
+                line["command"].as_str().unwrap(),
+                line["rows"].as_u64().unwrap(),
+                line["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            ("CREATE TABLE", 0, "ok"),
+            ("INSERT", 1, "ok"),
+            ("SELECT", 1, "ok"),
+            ("SELECT", 1, "ok"),
+            ("SELECT", 0, "error")
+        ],
+        "{log}"
+    );
+    assert_eq!(statements[4]["sqlstate"], "22P02", "{log}");
+    assert_eq!(messages("session opened").len(), 1, "{log}");
+    let closed = messages("session closed");
+    assert_eq!(closed.len(), 1, "{log}");
+    assert_eq!(closed[0]["statements"], 5, "{log}");
+    let failed = messages("login failed");
+    assert_eq!(failed.len(), 1, "{log}");
+    assert_eq!(failed[0]["user"], "alice", "{log}");
+    assert_eq!(messages("checkpointed and closed sales").len(), 1, "{log}");
+}
+
+/// `/metrics` has the memory of each open database; a scrape while a long query runs answers all the same.
+#[tokio::test]
+async fn metrics_have_the_memory_of_each_database() {
+    let mut config = test_config();
+    config.limits.memory_limit = Some("300MB".into());
+    let (server, address) = start_server(config).await;
+    let http_address = start_http(&server).await;
+    let (_, metrics) = http(http_address, "GET", "/metrics").await;
+    assert!(
+        !metrics.contains("pintail_memory_used_bytes{"),
+        "no database is open yet:\n{metrics}"
+    );
+    let client = connect(address).await;
+    simple_rows(&client, "CREATE TABLE t AS SELECT range AS i FROM range(1000000)").await;
+    simple_rows(&client, "SELECT sum(i) FROM t").await;
+    let (status, metrics) = http(http_address, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    // present; what it reads depends on what the buffer pool accounts for, which is not table data yet
+    assert!(
+        sample(&metrics, "pintail_memory_used_bytes{database=\"sales\"}") >= 0.0,
+        "{metrics}"
+    );
+    // the engine prints the limit rounded ("286.1 MiB"), so it comes back within a tenth of a MiB
+    let limit = sample(&metrics, "pintail_memory_limit_bytes{database=\"sales\"}");
+    assert!((limit - 300_000_000.0).abs() < 110_000.0, "{limit}");
+    assert_eq!(
+        sample(&metrics, "pintail_temporary_storage_bytes{database=\"sales\"}"),
+        0.0
+    );
+    // a query that runs on every thread does not hold up the scrape
+    let cancel = client.cancel_token();
+    let long = tokio::spawn(async move {
+        client
+            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
+            .await
+            .is_err()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let (status, metrics) = http(http_address, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(metrics.contains("pintail_queries_running 1"), "{metrics}");
+    cancel.cancel_query(NoTls).await.unwrap();
+    assert!(long.await.unwrap());
+}
+
+/// `[backup]`: a round copies each changed database to a file of its own that opens with what was committed, skips
+/// one that has not changed, keeps the newest `keep`, and gives the clients no path to the backups.
+#[tokio::test]
+async fn backups_hold_the_data_and_only_the_newest_are_kept() {
+    let data = TempDir::new("backup-data");
+    let backups = TempDir::new("backup-files");
+    let mut config = test_config();
+    config.data_dir = Some(data.0.clone());
+    config.backup = Some(pintail_server::config::Backup {
+        dir: backups.0.clone(),
+        interval_minutes: 60,
+        keep: 2,
+    });
+    let (server, address) = start_server(config).await;
+    let http_address = start_http(&server).await;
+    let client = connect(address).await;
+    simple_rows(&client, "CREATE TABLE t AS SELECT range AS i FROM range(1000)").await;
+    let round = || {
+        let server = server.clone();
+        async move {
+            // a backup is named by its second, and a file written in that second counts as changed
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            tokio::task::spawn_blocking(move || server.back_up()).await.unwrap()
+        }
+    };
+    let first = round().await;
+    assert!(first.failed.is_empty(), "{first:?}");
+    assert_eq!(first.written.len(), 1, "{first:?}");
+    let (name, file) = &first.written[0];
+    assert_eq!(name, "sales");
+    assert_eq!(file.parent().unwrap(), backups.0.join("sales"));
+    assert_eq!(rows_in_file(file, "SELECT count(*) FROM t"), ["1000"]);
+    // the backup was attached for the copy only
+    assert_eq!(
+        simple_rows(
+            &client,
+            "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'pintail_backup'"
+        )
+        .await,
+        [[Some("0".to_string())]]
+    );
+    // nor can a client reach it by its path
+    let attach = format!("ATTACH '{}' AS stolen", file.display());
+    assert!(client.simple_query(&attach).await.is_err());
+
+    let unchanged = round().await;
+    assert!(unchanged.written.is_empty(), "{unchanged:?}");
+    assert_eq!(unchanged.unchanged, ["sales"]);
+
+    for rows in [10, 20] {
+        simple_rows(&client, &format!("INSERT INTO t SELECT range FROM range({rows})")).await;
+        let report = round().await;
+        assert_eq!(report.written.len(), 1, "{report:?}");
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(backups.0.join("sales"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter()
+            .all(|name| name.starts_with("sales-") && name.ends_with(".db")),
+        "{kept:?}"
+    );
+    let newest = backups.0.join("sales").join(&kept[1]);
+    assert_eq!(rows_in_file(&newest, "SELECT count(*) FROM t"), ["1030"]);
+    let (_, metrics) = http(http_address, "GET", "/metrics").await;
+    assert!(
+        metrics.contains("pintail_backups_total{outcome=\"ok\"} 3\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("pintail_backups_total{outcome=\"failed\"} 0\n"),
+        "{metrics}"
+    );
+}
+
+/// `[backup]` is refused without a data directory, or inside it.
+#[test]
+fn backup_needs_its_own_directory_outside_the_data() {
+    let backup = |dir: &str| {
+        Some(pintail_server::config::Backup {
+            dir: dir.into(),
+            interval_minutes: 60,
+            keep: 2,
+        })
+    };
+    let mut config = test_config();
+    config.backup = backup("/var/backups/pintail");
+    assert!(config.check().unwrap_err().contains("data_dir"));
+    config.data_dir = Some("/var/lib/pintail".into());
+    assert!(config.check().is_ok());
+    config.backup = backup("/var/lib/pintail/backups");
+    assert!(config.check().unwrap_err().contains("outside"));
 }

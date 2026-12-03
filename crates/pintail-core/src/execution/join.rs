@@ -337,12 +337,13 @@ const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
-/// a word, which hashes and compares at once; a single VARCHAR key column is the bytes of its string; other keys are
+/// a word, which hashes and compares at once, and two such columns are a pair of words; a single VARCHAR key column is the bytes of its string; other keys are
 /// the bytes of [`create_row_keys`]. All keys of a join are of one kind, the one [`key_kind`] picks from the
 /// conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JoinKey {
     Word(u64),
+    Pair(u64, u64),
     Row(RowKey),
 }
 
@@ -353,6 +354,8 @@ enum KeyKind {
     /// at most 64 bits that are equal only when their bits are (not TIMETZ, which compares by instant, and not
     /// floats, whose -0.0 and NaNs are not)
     Word,
+    /// [`JoinKey::Pair`]s: two equalities that would each be [`KeyKind::Word`]
+    Pair,
     /// [`JoinKey::Row`]s of the bytes of the strings: one equality, not null-safe, of VARCHARs on both sides
     String,
     /// [`JoinKey::Row`]s of [`create_row_keys`]
@@ -360,19 +363,34 @@ enum KeyKind {
 }
 
 fn key_kind(conditions: &[JoinCondition]) -> KeyKind {
+    if let [first, second] = conditions
+        && word_condition(first)
+        && word_condition(second)
+    {
+        return KeyKind::Pair;
+    }
     let [condition] = conditions else {
         return KeyKind::Row;
     };
     let ty = &condition.left.return_type;
     if condition.null_safe() || *ty != condition.right.return_type {
         KeyKind::Row
-    } else if ty.id() != LogicalTypeId::TimeTz && word_type(ty.physical_type()) {
+    } else if word_condition(condition) {
         KeyKind::Word
     } else if ty.id() == LogicalTypeId::Varchar {
         KeyKind::String
     } else {
         KeyKind::Row
     }
+}
+
+/// An equality whose keys can be words: not null-safe, of one integer type on both sides.
+fn word_condition(condition: &JoinCondition) -> bool {
+    let ty = &condition.left.return_type;
+    !condition.null_safe()
+        && *ty == condition.right.return_type
+        && ty.id() != LogicalTypeId::TimeTz
+        && word_type(ty.physical_type())
 }
 
 fn word_type(physical: PhysicalType) -> bool {
@@ -392,6 +410,20 @@ fn word_type(physical: PhysicalType) -> bool {
 
 /// The [`JoinKey::Word`] of each row of `vector`, or `None` for a NULL.
 fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
+    words_of(vector, count).into_iter().map(|word| word.map(JoinKey::Word)).collect()
+}
+
+/// The [`JoinKey::Pair`] of each row of `first` and `second`, or `None` where either is NULL.
+fn pair_keys_of(first: &Vector, second: &Vector, count: usize) -> Vec<Option<JoinKey>> {
+    words_of(first, count)
+        .into_iter()
+        .zip(words_of(second, count))
+        .map(|(a, b)| Some(JoinKey::Pair(a?, b?)))
+        .collect()
+}
+
+/// The value of each row of an integer `vector` as a word, or `None` for a NULL.
+fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
     let format = vector.to_unified(count);
     macro_rules! words {
         ($t:ty) => {{
@@ -402,7 +434,7 @@ fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
                     format
                         .validity
                         .is_valid(index)
-                        .then(|| JoinKey::Word(data[index] as u64))
+                        .then(|| data[index] as u64)
                 })
                 .collect()
         }};
@@ -531,6 +563,7 @@ fn partition_of_hash(hash: u64) -> usize {
 fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
+        JoinKey::Pair(first, second) => hash_word(hash_word(*first) ^ *second),
         JoinKey::Row(key) => {
             let mut hasher = KeyHasher::default();
             key.hash(&mut hasher);
@@ -1516,6 +1549,7 @@ impl PhysicalJoin {
             .collect::<Result<Vec<_>>>()?;
         match key_kind(&self.conditions) {
             KeyKind::Word => return Ok(word_keys_of(&vectors[0], chunk.len())),
+            KeyKind::Pair => return Ok(pair_keys_of(&vectors[0], &vectors[1], chunk.len())),
             KeyKind::String => return Ok(string_keys_of(&vectors[0], chunk.len())),
             KeyKind::Row => {}
         }

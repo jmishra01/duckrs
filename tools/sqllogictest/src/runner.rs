@@ -613,6 +613,8 @@ struct FileRunner<'a> {
     storage_version: Option<String>,
     con: Option<Box<dyn Connection>>,
     named: HashMap<String, Box<dyn Connection>>,
+    /// the extensions `require` loaded, loaded again on every database opened later (`CreateDatabase`)
+    extensions: Vec<String>,
 }
 
 impl<'a> FileRunner<'a> {
@@ -641,7 +643,12 @@ impl<'a> FileRunner<'a> {
                 .to_string_lossy()
                 .into_owned(),
         });
-        self.con = Some(db.connect()?);
+        let mut con = db.connect()?;
+        // load any previously loaded extensions again
+        for extension in &self.extensions {
+            con.load_extension(extension);
+        }
+        self.con = Some(con);
         self.db = Some(db);
         self.default_in_memory_temp_directory();
         Ok(())
@@ -1002,11 +1009,17 @@ impl<'a> FileRunner<'a> {
                 .is_some_and(|v| self.config.vector_size == v),
             // Resource checks (ram, disk_space, block_size, ...) are assumed satisfied for now.
             "ram" | "disk_space" | "block_size" | "vacuum_rebuild_indexes" => true,
-            extension => self
-                .con
-                .as_deref_mut()
-                .expect("database is open")
-                .load_extension(extension),
+            extension => {
+                let loaded = self
+                    .con
+                    .as_deref_mut()
+                    .expect("database is open")
+                    .load_extension(extension);
+                if loaded && !self.extensions.iter().any(|e| e == extension) {
+                    self.extensions.push(extension.to_string());
+                }
+                loaded
+            }
         };
         if present {
             Flow::Next
@@ -1300,6 +1313,7 @@ pub fn run_file(config: &RunConfig, engine: &dyn Engine, name: &str, file_index:
         storage_version: None,
         con: None,
         named: HashMap::new(),
+        extensions: Vec::new(),
     };
     if let Err(e) = runner.open() {
         return report(

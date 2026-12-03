@@ -321,6 +321,13 @@ impl Connection {
             }));
     }
 
+    /// Lets this connection, and no other, read and write the file `path` (and its WAL files) while
+    /// `enable_external_access` is off, even with `lock_configuration` on. For the program's own work, such as a
+    /// backup through `ATTACH`; SQL cannot reach it, and other connections keep the database's `allowed_paths`.
+    pub fn allow_path(&mut self, path: &str) {
+        self.context.allow_path(path);
+    }
+
     /// The current value of setting `name` for this connection (`current_setting`), or `None` for no such setting.
     pub fn setting(&self, name: &str) -> Option<Value> {
         self.context.setting(name)

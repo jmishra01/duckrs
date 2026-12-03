@@ -38,6 +38,12 @@ pub struct Config {
     /// The HTTP listener of health checks and metrics; none without the section.
     #[serde(default)]
     pub http: Option<Http>,
+    /// What the server logs, and how.
+    #[serde(default)]
+    pub log: Log,
+    /// Backups of the database files on a schedule; none without the section.
+    #[serde(default)]
+    pub backup: Option<Backup>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -70,6 +76,58 @@ pub struct Http {
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9187))
+}
+
+/// The `[backup]` section: every `interval_minutes`, each database file changed since its last backup is copied,
+/// consistently, to `<dir>/<name>/<name>-<UTC time>.db`, and the newest `keep` of them are kept.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub dir: PathBuf,
+    #[serde(default = "default_backup_interval")]
+    pub interval_minutes: u64,
+    #[serde(default = "default_backup_keep")]
+    pub keep: usize,
+}
+
+fn default_backup_interval() -> u64 {
+    60
+}
+
+fn default_backup_keep() -> usize {
+    24
+}
+
+/// The `[log]` section. The server logs to standard error: its start and stop, sessions, refused clients and failed
+/// logins, and one line per statement with its session, user, database, command, rows, duration and outcome. Never
+/// the SQL text or its parameter values, which can hold personal data.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Log {
+    pub format: LogFormat,
+    pub level: LogLevel,
+}
+
+/// How a log line looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// one line of text per event, for people
+    #[default]
+    Text,
+    /// one JSON object per line, for log collectors
+    Json,
+}
+
+/// The least severe events logged: `info` has the statements, `warn` only refusals and failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
 }
 
 /// The limits of the `[limits]` section.
@@ -150,6 +208,18 @@ impl Config {
             && (limit.is_empty() || !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' '))
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        if let Some(backup) = &self.backup {
+            let Some(data_dir) = &self.data_dir else {
+                return Err("[backup] needs data_dir: databases in memory have no file to back up".into());
+            };
+            if backup.interval_minutes == 0 || backup.keep == 0 {
+                return Err("backup.interval_minutes and backup.keep must be at least 1".into());
+            }
+            // a backup inside data_dir could be opened as a database of its own
+            if backup.dir.starts_with(data_dir) || data_dir.starts_with(&backup.dir) {
+                return Err("backup.dir must be outside data_dir, and data_dir outside it".into());
+            }
         }
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {

@@ -2680,6 +2680,7 @@ impl Binder<'_> {
             "pragma_collations" => (
                 vec![("collname", varchar.clone())],
                 crate::planner::collation::collation_names()
+                    .into_iter()
                     .map(|name| vec![text(name)])
                     .collect(),
             ),

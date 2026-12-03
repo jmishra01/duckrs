@@ -2,8 +2,9 @@
 // duckdb/src/function/function.cpp (`AddCollation`) @ rust-port-baseline
 //
 //! Collations: a VARCHAR compares, groups and sorts by what its collation functions make of it.
-//! `nocase` lowers it and `noaccent` strips its accents (both combinable), `nfc` normalizes it.
-//! The ICU collations are not here: naming one fails as an unknown collation.
+//! `nocase` lowers it and `noaccent` strips its accents (both combinable), `nfc` normalizes it. Once ICU is loaded
+//! its collations join them: each orders a VARCHAR by its sort key, and none combines with another of them or with
+//! `nfc`.
 
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, LambdaKind};
 use pintail_common::types::{LogicalType, LogicalTypeId};
@@ -16,9 +17,27 @@ const COLLATIONS: [(&str, &str, bool); 3] = [
     ("nfc", "nfc_normalize", false),
 ];
 
+/// Whether ICU is loaded, so that its collations are in the catalog.
+fn icu_loaded() -> bool {
+    crate::function::icu::current().is_some()
+}
+
 /// The names of the collations in the catalog (`PragmaCollateInit`).
-pub fn collation_names() -> impl Iterator<Item = &'static str> {
-    COLLATIONS.iter().map(|(name, ..)| *name)
+pub fn collation_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = COLLATIONS.iter().map(|(name, ..)| *name).collect();
+    if icu_loaded() {
+        names.extend(crate::function::icu::collation::functions::collation_names());
+    }
+    names
+}
+
+/// `CollateCatalogEntry` of a collation by name: its function and whether it combines with others.
+fn find_collation(name: &str) -> Option<(String, bool)> {
+    if let Some((_, function, combinable)) = COLLATIONS.iter().find(|(n, ..)| *n == name) {
+        return Some((function.to_string(), *combinable));
+    }
+    use crate::function::icu::collation::functions as icu;
+    (icu_loaded() && icu::is_collation(name)).then(|| (icu::collation_function(name), false))
 }
 
 /// Which collations to apply (`CollationType`).
@@ -31,15 +50,15 @@ pub enum CollationType {
 
 /// `GetVarcharCollationFunctions`: the functions the collation of `ty` (or the default
 /// collation) applies, in order. Binary collations apply none.
-pub fn collation_functions(ty: &LogicalType, default: &str, kind: CollationType) -> Result<Vec<&'static str>> {
+pub fn collation_functions(ty: &LogicalType, default: &str, kind: CollationType) -> Result<Vec<String>> {
     // `GetTimeTZCollationFunctions`, `GetBitStringCollationFunctions` and
     // `GetIntervalCollationFunctions`: these compare by what they stand for
     match ty.id() {
-        LogicalTypeId::TimeTz => return Ok(vec!["timetz_byte_comparable"]),
-        LogicalTypeId::Bit => return Ok(vec!["bitstring_byte_comparable"]),
-        LogicalTypeId::Interval => return Ok(vec!["normalized_interval"]),
+        LogicalTypeId::TimeTz => return Ok(vec!["timetz_byte_comparable".to_string()]),
+        LogicalTypeId::Bit => return Ok(vec!["bitstring_byte_comparable".to_string()]),
+        LogicalTypeId::Interval => return Ok(vec!["normalized_interval".to_string()]),
         // `GetVariantCollationFunctions`
-        LogicalTypeId::Variant => return Ok(vec!["variant_comparator"]),
+        LogicalTypeId::Variant => return Ok(vec!["variant_comparator".to_string()]),
         _ => {}
     }
     if ty.id() != LogicalTypeId::Varchar || ty.alias().is_some() {
@@ -49,18 +68,19 @@ pub fn collation_functions(ty: &LogicalType, default: &str, kind: CollationType)
     if collation.is_empty() || matches!(collation.as_str(), "binary" | "c" | "posix") {
         return Ok(Vec::new());
     }
-    let mut entries: Vec<(&str, &str, bool)> = Vec::new();
+    let mut entries: Vec<(&str, String, bool)> = Vec::new();
     let mut seen = Vec::new();
     for name in collation.split('.') {
         if seen.contains(&name) {
             continue;
         }
-        let Some(&entry) = COLLATIONS.iter().find(|(n, ..)| *n == name) else {
+        let Some((function, combinable)) = find_collation(name) else {
             return Err(Error::new(
                 ErrorKind::Catalog,
                 format!("Collation with name {name} does not exist!"),
             ));
         };
+        let entry = (name, function, combinable);
         if entry.2 {
             entries.insert(0, entry);
         } else {
@@ -128,7 +148,7 @@ pub fn push_collation(
     }
     let mut result = source;
     for function in functions {
-        result = apply(function, result)?;
+        result = apply(&function, result)?;
     }
     Ok((result, true))
 }

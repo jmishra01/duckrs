@@ -1,6 +1,7 @@
 # pintail-server: design draft
 
-Status: draft, 2026-12-03. Not agreed yet. Nothing is built.
+Status, 2026-12-03: phases 0 and 1 are built (phases 167–198 of the work); phase 1 waits on the engine's
+memory accounting (§10 item 6, §11).
 
 ## 1. Goal
 
@@ -157,11 +158,27 @@ Until then: cap result size with a setting, and return an error past it.
   left, then `CHECKPOINT` each database and close it.
 - **Health:** HTTP `/healthz` (process up) and `/readyz` (databases open).
 - **Metrics:** Prometheus `/metrics`: sessions, running and queued queries, query latency, bytes
-  sent, memory used, spill bytes.
-- **Logs:** structured (`tracing`), one line per query with user, database, duration and rows,
-  never the parameter values (they can hold personal data).
+  sent, memory used, spill bytes. Per open database, `pintail_memory_used_bytes`,
+  `pintail_memory_limit_bytes` and `pintail_temporary_storage_bytes` come from `duckdb_memory()`
+  and `current_setting('memory_limit')`, read on a blocking thread at each scrape; a scrape that
+  waits more than 5 s for them answers without them. Used memory reads what the buffer pool
+  accounts for, which is not yet the table data (§10 item 6).
+- **Logs:** structured (`tracing`) on stderr, as text or JSON lines (`[log] format`, `level`).
+  One line per statement (target `pintail_server::statement`) with session, user, database,
+  command tag, rows, duration and outcome, and the SQLSTATE when it failed; never the SQL text,
+  the parameter values or the error message (they can hold personal data). Sessions log when
+  they open and close; failed logins and refused clients log as warnings.
 - **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
-- **Backups:** `CHECKPOINT` + copy of the file, or `EXPORT DATABASE`, on a schedule.
+- **Backups:** `[backup]` with `dir`, `interval_minutes` (60) and `keep` (24). Each round, every
+  `<data_dir>/<name>.db` whose file or WAL changed since its last backup is copied to
+  `<dir>/<name>/<name>-<UTC start time>.db` by `ATTACH` + `COPY FROM DATABASE` on a connection of
+  the server's own: one statement, so a consistent snapshot while clients keep writing, and a file
+  that opens as it is. It is written as `.partial` and renamed when whole; the oldest beyond `keep`
+  are removed. With `enable_external_access` off only that connection may reach the file
+  (`pintail::Connection::allow_path`, which SQL cannot call), but while the copy runs the
+  database's own clients see it attached as `pintail_backup`. A round takes one query slot,
+  shutdown interrupts it, and `pintail_backups_total{outcome}` counts the backups. `dir` must be
+  outside `data_dir`, or a backup could be opened as a database.
 
 ## 9. Leaving room for later levels
 
@@ -205,7 +222,7 @@ Each one goes on its own branch and is useful without the server:
 the same results as the CLI; Ctrl-C cancels a long query; 50 concurrent clients run without
 going over the memory limit; `cargo clippy --workspace --all-targets -- -D warnings` passes.
 
-**Phase 1 status (2026-12-03, phase 188).** Everything in the phase 1 row is built (phases 167–185).
+**Phase 1 status (2026-12-03, phases 188–198).** Everything in the phase 1 row is built (phases 167–185).
 `tools/server_acceptance/run.sh` checks the criteria above on a TPC-H SF1 file, with release builds:
 
 | Criterion | Result |
@@ -214,7 +231,7 @@ going over the memory limit; `cargo clippy --workspace --all-targets -- -D warni
 | Ctrl-C cancels a long query | Passes: psql sends the cancel and the query ends at once; the session goes on. |
 | 50 concurrent clients within the memory limit | Not yet. 50 clients over TLS get the right results in about 5 s, but the server holds about 0.9–1.1 GiB at its peak whether `memory_limit` is 500 MB or 4 GB, because the engine does not enforce the limit (§7, §10 item 6). |
 | clippy | Passes. |
-| Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 403 MB, 302 MB of it the binary with its line tables; stripping it is left for later. |
+| Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 159 MB (phase 198): the binary is 58 MB with function names but no line tables (`--build-arg DEBUG=line-tables-only` keeps them, for 403 MB). With `[backup]` on and a volume at `/var/backups/pintail`, it writes a backup each round, and copying one over `sales.db` while the container is stopped restores it. |
 
 Phase 1 is done once the engine enforces `memory_limit` and the third check passes.
 

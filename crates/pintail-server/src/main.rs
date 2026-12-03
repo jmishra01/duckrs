@@ -1,6 +1,7 @@
 //! `pintail-server`: serves PintailDB databases over the Postgres wire protocol.
 
 use clap::{Parser, Subcommand};
+use pintail_server::config::{LogFormat, LogLevel};
 use pintail_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -61,6 +62,7 @@ fn main() {
 
 fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
+    init_logging(&config.log);
     if config.users.is_empty() {
         return Err(format!("{}: no [[users]], so nobody could log in", path.display()));
     }
@@ -79,16 +81,13 @@ fn serve(path: &Path) -> Result<(), String> {
         } else {
             "with TLS"
         };
-        eprintln!("pintail-server: listening on {}, {security}", config.listen);
+        tracing::info!("listening on {}, {security}", config.listen);
         let http = match &config.http {
             Some(http) => {
                 let listener = tokio::net::TcpListener::bind(http.listen)
                     .await
                     .map_err(|error| format!("listening on {} (http): {error}", http.listen))?;
-                eprintln!(
-                    "pintail-server: /healthz, /readyz and /metrics on http://{}",
-                    http.listen
-                );
+                tracing::info!("/healthz, /readyz and /metrics on http://{}", http.listen);
                 Some(listener)
             }
             None => None,
@@ -100,28 +99,37 @@ fn serve(path: &Path) -> Result<(), String> {
                 None => std::future::pending().await,
             }
         };
+        if let Some(backup) = &config.backup {
+            tracing::info!(
+                "backups every {} minutes to {}, the newest {} of each database kept",
+                backup.interval_minutes,
+                backup.dir.display(),
+                backup.keep
+            );
+            tokio::spawn(server.clone().run_backups());
+        }
         let serving = server.clone().serve(listener);
         let stopped = async {
             stop_signal().await?;
             let grace = Duration::from_millis(config.shutdown_grace_ms);
-            eprintln!(
-                "pintail-server: stopping; {} sessions have {} ms to end",
+            tracing::info!(
+                "stopping; {} sessions have {} ms to end",
                 server.session_count(),
                 grace.as_millis()
             );
             tokio::select! {
                 report = server.shutdown(grace) => {
                     if report.sessions_closed > 0 {
-                        eprintln!("pintail-server: closed {} sessions", report.sessions_closed);
+                        tracing::info!("closed {} sessions", report.sessions_closed);
                     }
                     if !report.queries_ended {
-                        eprintln!("pintail-server: some interrupted queries had not ended by the checkpoint");
+                        tracing::warn!("some interrupted queries had not ended by the checkpoint");
                     }
                     if !report.databases.is_empty() {
-                        eprintln!("pintail-server: checkpointed and closed {}", report.databases.join(", "));
+                        tracing::info!("checkpointed and closed {}", report.databases.join(", "));
                     }
                     for (name, error) in &report.errors {
-                        eprintln!("pintail-server: checkpoint of {name} failed: {error}");
+                        tracing::error!("checkpoint of {name} failed: {error}");
                     }
                     if report.errors.is_empty() { Ok(()) } else { Err("stopped with errors".to_string()) }
                 }
@@ -140,13 +148,31 @@ fn serve(path: &Path) -> Result<(), String> {
             done = &mut stopped => return done,
         };
         // a listener failed: stop as a signal would, so the databases are still checkpointed
-        eprintln!("pintail-server: {failure}; stopping");
+        tracing::error!("{failure}; stopping");
         let report = server.shutdown(Duration::from_millis(config.shutdown_grace_ms)).await;
         for (name, error) in &report.errors {
-            eprintln!("pintail-server: checkpoint of {name} failed: {error}");
+            tracing::error!("checkpoint of {name} failed: {error}");
         }
         Err(failure)
     })
+}
+
+/// Logs to standard error as `[log]` says: text or JSON lines, from `level` up.
+fn init_logging(log: &config::Log) {
+    let level = match log.level {
+        LogLevel::Error => tracing::Level::ERROR,
+        LogLevel::Warn => tracing::Level::WARN,
+        LogLevel::Info => tracing::Level::INFO,
+        LogLevel::Debug => tracing::Level::DEBUG,
+    };
+    let lines = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(level)
+        .with_ansi(false);
+    match log.format {
+        LogFormat::Text => lines.init(),
+        LogFormat::Json => lines.json().flatten_event(true).init(),
+    }
 }
 
 /// SIGTERM (what `docker stop` and Kubernetes send) or SIGINT (Ctrl-C).
