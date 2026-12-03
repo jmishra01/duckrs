@@ -301,3 +301,370 @@ async fn a_result_left_unread_stops_its_query() {
             .contains("pintail_queries_total{outcome=\"interrupted\"} 1\n")
     );
 }
+
+/// Prepared statements: the schemas they announce, parameters bound from Arrow, a query per binding and an update per
+/// row of values; and their handles are the session's own.
+#[tokio::test]
+async fn prepared_statements_bind_arrow_parameters() {
+    use pintail::arrow::array::{Float64Array, Int32Array, TimestampMicrosecondArray};
+    use pintail::arrow::datatypes::{Field, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE p (id INTEGER, name VARCHAR, score DOUBLE, seen TIMESTAMP)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut insert = client
+        .prepare("INSERT INTO p VALUES ($1, $2, $3, $4)".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(insert.parameter_schema().unwrap().fields().len(), 4);
+    let values = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("1", DataType::Int32, true),
+            Field::new("2", DataType::Utf8, true),
+            Field::new("3", DataType::Float64, true),
+            Field::new(
+                "4",
+                DataType::Timestamp(pintail::arrow::datatypes::TimeUnit::Microsecond, None),
+                true,
+            ),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![Some("ann"), None, Some("o'brien")])),
+            Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5])),
+            Arc::new(TimestampMicrosecondArray::from(vec![0, 86_400_000_000, 1_000_000])),
+        ],
+    )
+    .unwrap();
+    insert.set_parameters(values).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 3, "an update per row of values");
+
+    let mut select = client
+        .prepare("SELECT name, score FROM p WHERE id >= $1 ORDER BY id".into(), None)
+        .await
+        .unwrap();
+    let schema = select.dataset_schema().unwrap();
+    assert_eq!(schema.field(0).name(), "name");
+    assert_eq!(schema.field(1).data_type(), &DataType::Float64);
+    for (from, names) in [(2, vec![None, Some("o'brien")]), (3, vec![Some("o'brien")])] {
+        let bound = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("1", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![from]))],
+        )
+        .unwrap();
+        select.set_parameters(bound).unwrap();
+        let info = select.execute().await.unwrap();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+        let got: Vec<Option<&str>> = batches
+            .iter()
+            .flat_map(|batch| column::<StringArray>(batch, 0).iter())
+            .collect();
+        assert_eq!(got, names);
+    }
+    let (_, batches) = query(&mut client, "SELECT count(*), sum(epoch(seen)) FROM p")
+        .await
+        .unwrap();
+    assert_eq!(column::<Int64Array>(&batches[0], 0).value(0), 3);
+
+    // a statement of one session is not another's
+    let mut other = logged_in(address).await;
+    let info = select.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let error = match other.do_get(ticket).await {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err().to_string(),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("no such prepared statement"), "{error}");
+    let info = select.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    select.close().await.unwrap();
+    let closed = match client.do_get(ticket).await {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.is_err(),
+        Err(_) => true,
+    };
+    assert!(closed, "a closed statement runs no more");
+}
+
+/// The metadata ADBC asks for: the server, the databases, their schemas, tables and views, and the table types.
+#[tokio::test]
+async fn metadata_lists_the_session_database() {
+    use arrow_flight::sql::{CommandGetDbSchemas, CommandGetTables, SqlInfo};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE orders (id INTEGER, total DECIMAL(9, 2))".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE VIEW big AS SELECT * FROM orders WHERE total > 100".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE SCHEMA staging".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE TABLE staging.raw (line VARCHAR)".into(), None)
+        .await
+        .unwrap();
+
+    async fn fetch(client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo) -> Vec<RecordBatch> {
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        client.do_get(ticket).await.unwrap().try_collect().await.unwrap()
+    }
+    let strings = |batches: &[RecordBatch], index: usize| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                column::<StringArray>(batch, index)
+                    .iter()
+                    .map(|v| v.unwrap_or("").to_string())
+            })
+            .collect()
+    };
+
+    let info = client.get_sql_info(vec![SqlInfo::FlightSqlServerName]).await.unwrap();
+    let batches = fetch(&mut client, info).await;
+    assert_eq!(batches[0].num_rows(), 1);
+    assert!(format!("{:?}", batches[0].column(1)).contains("PintailDB"));
+
+    let info = client.get_catalogs().await.unwrap();
+    let catalogs = strings(&fetch(&mut client, info).await, 0);
+    assert_eq!(catalogs, ["memory"]);
+
+    let info = client
+        .get_db_schemas(CommandGetDbSchemas {
+            catalog: None,
+            db_schema_filter_pattern: None,
+        })
+        .await
+        .unwrap();
+    let schemas = strings(&fetch(&mut client, info).await, 1);
+    assert!(
+        schemas.contains(&"main".to_string()) && schemas.contains(&"staging".to_string()),
+        "{schemas:?}"
+    );
+    assert!(!schemas.contains(&"pg_catalog".to_string()), "{schemas:?}");
+
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: None,
+            db_schema_filter_pattern: None,
+            table_name_filter_pattern: None,
+            table_types: vec![],
+            include_schema: true,
+        })
+        .await
+        .unwrap();
+    let batches = fetch(&mut client, info).await;
+    let tables: Vec<(String, String, String)> = strings(&batches, 1)
+        .into_iter()
+        .zip(strings(&batches, 2))
+        .zip(strings(&batches, 3))
+        .map(|((schema, table), kind)| (schema, table, kind))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            ("main".to_string(), "big".to_string(), "VIEW".to_string()),
+            ("main".to_string(), "orders".to_string(), "TABLE".to_string()),
+            ("staging".to_string(), "raw".to_string(), "TABLE".to_string()),
+        ]
+    );
+    // each table's schema, as an IPC message
+    let ipc = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<pintail::arrow::array::BinaryArray>()
+        .unwrap();
+    let schema = arrow_ipc::convert::try_schema_from_ipc_buffer(ipc.value(1)).unwrap();
+    assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(9, 2));
+
+    // patterns and types filter
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: None,
+            db_schema_filter_pattern: Some("stag%".into()),
+            table_name_filter_pattern: None,
+            table_types: vec!["TABLE".into()],
+            include_schema: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(strings(&fetch(&mut client, info).await, 2), ["raw"]);
+
+    let info = client.get_table_types().await.unwrap();
+    assert_eq!(strings(&fetch(&mut client, info).await, 0), ["TABLE", "VIEW"]);
+}
+
+/// The rows of `SELECT count(*) FROM t` as the client sees it, in transaction `transaction` if one.
+async fn count(client: &mut FlightSqlServiceClient<Channel>, transaction: Option<bytes::Bytes>) -> Result<i64, String> {
+    let info = client
+        .execute("SELECT count(*) FROM t".into(), transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client
+        .do_get(ticket)
+        .await
+        .map_err(|e| e.to_string())?
+        .try_collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(column::<Int64Array>(&batches[0], 0).value(0))
+}
+
+/// Transactions: what they change is seen only inside them until they commit, a rollback undoes it, a session has one
+/// at a time, and while one is open a statement must name it.
+#[tokio::test]
+async fn transactions_commit_roll_back_and_guard_their_statements() {
+    use arrow_flight::sql::EndTransaction;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let mut other = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE t (i INTEGER)".into(), None)
+        .await
+        .unwrap();
+
+    let first = client.begin_transaction().await.unwrap();
+    let error = client.begin_transaction().await.unwrap_err().to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(
+        client
+            .execute_update("INSERT INTO t VALUES (1), (2)".into(), Some(first.clone()))
+            .await
+            .unwrap(),
+        2
+    );
+    let error = client
+        .execute_update("INSERT INTO t VALUES (3)".into(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("transaction open"), "{error}");
+    let error = count(&mut client, None).await.unwrap_err();
+    assert!(error.contains("transaction open"), "{error}");
+    assert_eq!(count(&mut client, Some(first.clone())).await.unwrap(), 2);
+    // a statement of another session's transaction is not this one's
+    let error = count(&mut other, Some(first.clone())).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+    assert_eq!(
+        count(&mut other, None).await.unwrap(),
+        0,
+        "uncommitted rows are the transaction's own"
+    );
+    client
+        .end_transaction(first.clone(), EndTransaction::Rollback)
+        .await
+        .unwrap();
+    assert_eq!(count(&mut client, None).await.unwrap(), 0);
+    let error = client
+        .end_transaction(first.clone(), EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+    let error = count(&mut client, Some(first)).await.unwrap_err();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a statement prepared in a transaction runs in it, and only while it is open
+    let second = client.begin_transaction().await.unwrap();
+    let mut insert = client
+        .prepare("INSERT INTO t VALUES (10)".into(), Some(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    client.end_transaction(second, EndTransaction::Commit).await.unwrap();
+    assert_eq!(count(&mut other, None).await.unwrap(), 2);
+    let error = insert.execute_update().await.unwrap_err().to_string();
+    assert!(error.contains("no such transaction"), "{error}");
+
+    // a commit that fails leaves the session free for the next transaction
+    client
+        .execute_update("CREATE TABLE u (k INTEGER PRIMARY KEY)".into(), None)
+        .await
+        .unwrap();
+    let third = client.begin_transaction().await.unwrap();
+    client
+        .execute_update("INSERT INTO u VALUES (1)".into(), Some(third.clone()))
+        .await
+        .unwrap();
+    other
+        .execute_update("INSERT INTO u VALUES (1)".into(), None)
+        .await
+        .unwrap();
+    let error = client
+        .end_transaction(third, EndTransaction::Commit)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.is_empty());
+    assert_eq!(count(&mut client, None).await.unwrap(), 2);
+    let fourth = client.begin_transaction().await.unwrap();
+    client.end_transaction(fourth, EndTransaction::Rollback).await.unwrap();
+}
+
+/// `CancelFlightInfo` interrupts the query of the FlightInfo it names while the session runs it, and nothing else.
+#[tokio::test]
+async fn cancel_flight_info_interrupts_the_running_query() {
+    use arrow_flight::{Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus};
+    use prost::Message;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let cancel = |client: &mut FlightSqlServiceClient<Channel>, info: arrow_flight::FlightInfo| {
+        let mut client = client.clone();
+        async move {
+            let action = Action::new("CancelFlightInfo", CancelFlightInfoRequest::new(info).encode_to_vec());
+            let mut answers = client.do_action(action).await.unwrap();
+            let answer = answers.message().await.unwrap().unwrap();
+            CancelFlightInfoResult::decode(answer.body).unwrap().status()
+        }
+    };
+    let long = client
+        .execute("SELECT count(*) FROM range(1000000000000)".into(), None)
+        .await
+        .unwrap();
+    // a query that does not run is not cancelled
+    assert_eq!(cancel(&mut client, long.clone()).await, CancelStatus::NotCancellable);
+
+    let mut reader = client.clone();
+    let ticket = long.endpoint[0].ticket.clone().unwrap();
+    let running = tokio::spawn(async move {
+        match reader.do_get(ticket).await {
+            Ok(stream) => stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    let mut status = CancelStatus::NotCancellable;
+    for _ in 0..100 {
+        status = cancel(&mut client, long.clone()).await;
+        if status == CancelStatus::Cancelling {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, CancelStatus::Cancelling);
+    let error = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the query stopped")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("Interrupted"), "{error}");
+    assert_eq!(cancel(&mut client, long).await, CancelStatus::NotCancellable);
+    // the interruption ends with its query
+    let (_, batches) = query(&mut client, "SELECT 7 AS x").await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+}
