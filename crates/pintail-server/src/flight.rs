@@ -9,7 +9,8 @@
 //! It serves queries (`CommandStatementQuery`, its rows streamed by `DoGet` while the query runs), updates
 //! (`CommandStatementUpdate`), prepared statements with parameters (a row of values for a query, a row per run for an
 //! update), and the metadata ADBC and BI clients ask for: `GetSqlInfo`, `GetCatalogs` (the databases),
-//! `GetDbSchemas`, `GetTables` (with each table's schema when asked) and `GetTableTypes`. Queries take their turn
+//! `GetDbSchemas`, `GetTables` (with each table's schema when asked), `GetTableTypes`, the keys (`GetPrimaryKeys`,
+//! `GetImportedKeys`, `GetExportedKeys`, `GetCrossReference`) and `GetXdbcTypeInfo`. Queries take their turn
 //! under `limits.max_running_queries` as the Postgres ones do, and are counted and logged the same way.
 //!
 //! A session has at most one transaction (`BeginTransaction`, `EndTransaction`), as its one connection does. While
@@ -22,13 +23,14 @@
 //! more arrive. It is all or nothing: in the session's transaction if it names one, else in one of its own.
 
 use crate::Server;
+use crate::flight_catalog::{self, KeySide};
 use crate::metrics::{QueryOutcome, Refusal};
 use crate::session::{Who, command, log_statement};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
-use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder};
+use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
     ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionCancelQueryRequest, ActionCancelQueryResult,
@@ -36,6 +38,10 @@ use arrow_flight::sql::{
     ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
     CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
     SqlSupportedTransaction,
+};
+use arrow_flight::sql::{
+    CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
+    CommandGetXdbcTypeInfo,
 };
 use arrow_flight::sql::{CommandStatementIngest, EndTransaction, TableExistsOption, TableNotExistOption};
 use arrow_flight::sql::{
@@ -175,6 +181,8 @@ pub struct Flight {
     next_session: Arc<AtomicI32>,
     /// what `GetSqlInfo` answers
     sql_info: Arc<SqlInfoData>,
+    /// what `GetXdbcTypeInfo` answers
+    xdbc_types: Arc<XdbcTypeInfoData>,
 }
 
 /// Serves Flight SQL on `listener` until the task is dropped: with TLS when the server has `[tls]`.
@@ -192,6 +200,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
         sql_info: Arc::new(sql_info()?),
+        xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
         .add_service(FlightServiceServer::new(flight))
@@ -419,6 +428,25 @@ impl Flight {
             .query(QueryOutcome::of(kind), Some(started.elapsed()));
         log_statement(&session.who, &command(sql), started, 0, kind);
         result.map_err(|error| status(&error))
+    }
+
+    /// A key metadata query of the session's connection, as one batch of the command's `schema`.
+    async fn key_batch(
+        &self,
+        session: Arc<FlightSession>,
+        sql: String,
+        schema: SchemaRef,
+    ) -> Result<Response<DoGetStream>, Status> {
+        let batches = run(self.server.clone(), session, move |connection| {
+            connection
+                .query(&sql)
+                .and_then(|result| pintail::record_batches(&result, usize::MAX))
+        })
+        .await?
+        .map_err(|error| status(&error))?;
+        let batch = pintail::arrow::compute::concat_batches(&batches[0].schema(), &batches).map_err(arrow_status)?;
+        let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).map_err(arrow_status)?;
+        Ok(one_batch(batch))
     }
 
     /// The rows of a catalog query, as text, run on the session's connection.
@@ -1227,6 +1255,140 @@ impl FlightSqlService for Flight {
             builder.append(table_type);
         }
         Ok(one_batch(builder.build().map_err(arrow_status)?))
+    }
+
+    async fn get_flight_info_primary_keys(
+        &self,
+        query: CommandGetPrimaryKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(request.metadata())?;
+        info(
+            &query.as_any(),
+            &flight_catalog::primary_keys_schema(),
+            request.into_inner(),
+        )
+    }
+
+    async fn do_get_primary_keys(
+        &self,
+        query: CommandGetPrimaryKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let session = self.session(request.metadata())?;
+        let sql = flight_catalog::primary_keys(query.catalog.as_deref(), query.db_schema.as_deref(), &query.table);
+        self.key_batch(session, sql, flight_catalog::primary_keys_schema())
+            .await
+    }
+
+    async fn get_flight_info_imported_keys(
+        &self,
+        query: CommandGetImportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(request.metadata())?;
+        info(
+            &query.as_any(),
+            &flight_catalog::foreign_keys_schema(),
+            request.into_inner(),
+        )
+    }
+
+    async fn do_get_imported_keys(
+        &self,
+        query: CommandGetImportedKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let session = self.session(request.metadata())?;
+        let sql = flight_catalog::foreign_keys(KeySide::Imported {
+            catalog: query.catalog.as_deref(),
+            schema: query.db_schema.as_deref(),
+            table: &query.table,
+        });
+        self.key_batch(session, sql, flight_catalog::foreign_keys_schema())
+            .await
+    }
+
+    async fn get_flight_info_exported_keys(
+        &self,
+        query: CommandGetExportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(request.metadata())?;
+        info(
+            &query.as_any(),
+            &flight_catalog::foreign_keys_schema(),
+            request.into_inner(),
+        )
+    }
+
+    async fn do_get_exported_keys(
+        &self,
+        query: CommandGetExportedKeys,
+        request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let session = self.session(request.metadata())?;
+        let sql = flight_catalog::foreign_keys(KeySide::Exported {
+            catalog: query.catalog.as_deref(),
+            schema: query.db_schema.as_deref(),
+            table: &query.table,
+        });
+        self.key_batch(session, sql, flight_catalog::foreign_keys_schema())
+            .await
+    }
+
+    async fn get_flight_info_cross_reference(
+        &self,
+        query: CommandGetCrossReference,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(request.metadata())?;
+        info(
+            &query.as_any(),
+            &flight_catalog::foreign_keys_schema(),
+            request.into_inner(),
+        )
+    }
+
+    async fn do_get_cross_reference(
+        &self,
+        query: CommandGetCrossReference,
+        request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        let session = self.session(request.metadata())?;
+        let sql = flight_catalog::foreign_keys(KeySide::Cross {
+            pk: (
+                query.pk_catalog.as_deref(),
+                query.pk_db_schema.as_deref(),
+                &query.pk_table,
+            ),
+            fk: (
+                query.fk_catalog.as_deref(),
+                query.fk_db_schema.as_deref(),
+                &query.fk_table,
+            ),
+        });
+        self.key_batch(session, sql, flight_catalog::foreign_keys_schema())
+            .await
+    }
+
+    async fn get_flight_info_xdbc_type_info(
+        &self,
+        query: CommandGetXdbcTypeInfo,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.session(request.metadata())?;
+        info(&query.as_any(), &self.xdbc_types.schema(), request.into_inner())
+    }
+
+    async fn do_get_xdbc_type_info(
+        &self,
+        query: CommandGetXdbcTypeInfo,
+        request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        self.session(request.metadata())?;
+        let batch = query.into_builder(&self.xdbc_types).build().map_err(arrow_status)?;
+        Ok(one_batch(batch))
     }
 
     async fn do_put_statement_ingest(
