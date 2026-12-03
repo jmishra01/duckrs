@@ -20,7 +20,7 @@ use super::table_data::{
 };
 use crate::catalog::{ColumnVectors, GroupVectors};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintail_common::vector::{DataChunk, SelectionVector, Vector};
+use pintail_common::vector::{DataChunk, SelectionVector, Vector, VectorCache};
 use pintail_common::{Result, STANDARD_VECTOR_SIZE};
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,6 +38,8 @@ pub(super) struct ColumnReader {
     /// per row whether it has a value; `None` when the statistics say no row is NULL
     validity: Option<Vec<bool>>,
     data: Data,
+    /// the buffer of the numbers it read last, for the next ones once the scan is done with them
+    cache: VectorCache,
 }
 
 enum Data {
@@ -139,6 +141,7 @@ impl ColumnReader {
                 next: 0,
                 validity: None,
                 data: Data::Whole(None),
+                cache: VectorCache::default(),
             });
         }
         check_rows(&column, rows)?;
@@ -175,6 +178,7 @@ impl ColumnReader {
             next: 0,
             validity,
             data,
+            cache: VectorCache::default(),
         })
     }
 
@@ -225,7 +229,7 @@ impl ColumnReader {
                 decoded,
             } => {
                 let width = *width;
-                let mut vector = Vector::new(self.ty.clone(), count.max(STANDARD_VECTOR_SIZE));
+                let mut vector = self.cache.take(&self.ty, count.max(STANDARD_VECTOR_SIZE));
                 let target = vector.number_bytes_mut();
                 let mut filled = 0;
                 while filled < count {
@@ -391,6 +395,7 @@ impl ColumnReader {
                 }
             }
         }
+        self.cache.keep(&vector);
         if let Some(keep) = kept_rows {
             let kept = keep.len();
             vector.slice(&SelectionVector::from_vec(keep), kept);
