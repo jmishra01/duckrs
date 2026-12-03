@@ -73,7 +73,10 @@ convert a chunk's typed vectors to a record batch (`chunk_batch`) and added
 `Connection::query_arrow_stream`, which gives a batch per chunk while the query runs. Since phase 212
 nested types are copied from their typed child vectors too (a list's or array's items, gathered only
 when they are not already in row order, a struct's children, a map's entries); only the types Arrow
-gets as text (UUID, BIT, ...) still go value by value.
+gets as text (UUID, BIGNUM, ...) still go value by value. Phase 213 gives the rest of the types the
+Arrow types C++ gives them by default: UHUGEINT as DECIMAL(38, 0) (its bits), TIME WITH TIME ZONE as
+its time of day, TIME_NS and TIMESTAMP_TZ_NS in nanoseconds, BIT as its stored bytes, an ENUM as a
+dictionary of its values, an ARRAY as a fixed-size list and a UNION as a sparse union.
 
 Flight SQL as built (phase 200, `[flight] listen`, `src/flight.rs`, on `tonic` with the `[tls]`
 certificate):
@@ -260,7 +263,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
