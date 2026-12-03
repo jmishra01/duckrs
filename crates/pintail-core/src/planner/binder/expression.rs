@@ -2875,8 +2875,15 @@ impl Binder<'_> {
                         if {
                             // strftime takes its arguments in either order
                             let swapped = set.name == "strftime" && first.return_type.id() == LogicalTypeId::Varchar;
-                            let format = if swapped { first } else { second };
-                            !format.is_foldable() && format.return_type.id() != LogicalTypeId::Unknown
+                            let (value, format) = if swapped { (second, first) } else { (first, second) };
+                            // ICU's `ICUStrftime` formats each row by its own format
+                            let icu = set.name == "strftime"
+                                && crate::function::icu::current().is_some()
+                                && matches!(
+                                    value.return_type.id(),
+                                    LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+                                );
+                            !icu && !format.is_foldable() && format.return_type.id() != LogicalTypeId::Unknown
                         } =>
                     {
                         // `BindScalarFunctionInput::GetConstant` of the named "format" parameter
@@ -2894,7 +2901,12 @@ impl Binder<'_> {
                         let mut call =
                             bind_scalar_function(set, children, function.is_operator, &|e| try_evaluate_scalar(e))?;
                         if let Some(ty) = ty {
-                            call.return_type = ty;
+                            // a NULL argument folds the call into a NULL, which takes the type of the format too
+                            if matches!(&call.kind, BoundExprKind::Constant(value) if value.is_null()) {
+                                call = BoundExpr::constant(Value::null(ty));
+                            } else {
+                                call.return_type = ty;
+                            }
                         }
                         call
                     }

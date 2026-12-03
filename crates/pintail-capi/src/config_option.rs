@@ -154,6 +154,7 @@ pub unsafe extern "C" fn duckdb_register_config_option(
         ty: ty.clone(),
         default_value: default_value.clone(),
         default_scope: *default_scope,
+        on_set: None,
     };
     let registered = ffi::guard(false, || connection.lock().register_config_option(option).is_ok());
     if registered { DuckDBSuccess } else { DuckDBError }

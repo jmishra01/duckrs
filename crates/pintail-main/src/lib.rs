@@ -2174,6 +2174,77 @@ impl ClientContext {
         settings::add_extension_option(option, &mut self.home.settings.write())
     }
 
+    /// `LoadInternal` of the ICU extension: the `TimeZone` and `Calendar` options, once per database.
+    fn load_icu(&self) -> Result<()> {
+        use pintail_core::function::icu;
+        if self.icu_loaded() {
+            return Ok(());
+        }
+        let option = |name: &str, description: &str, default: String, on_set: fn(&Value) -> Result<Value>| {
+            settings::ExtensionOption {
+                name: name.to_string(),
+                description: description.to_string(),
+                ty: LogicalType::VARCHAR,
+                default_value: Value::varchar(default),
+                default_scope: pintail_parser::ast::SetScope::Session,
+                on_set: Some(on_set),
+            }
+        };
+        // `SetICUTimeZone` and `SetICUCalendar`: the name of a zone or calendar, as it is known
+        fn set_time_zone(value: &Value) -> Result<Value> {
+            if value.is_null() {
+                return Err(Error::new(ErrorKind::InvalidInput, "TimeZone setting cannot be NULL"));
+            }
+            Ok(Value::varchar(
+                pintail_core::function::icu::find_zone(&value.try_to_string()?)?
+                    .name
+                    .clone(),
+            ))
+        }
+        fn set_calendar(value: &Value) -> Result<Value> {
+            if value.is_null() {
+                return Err(Error::new(ErrorKind::InvalidInput, "Calendar setting cannot be NULL"));
+            }
+            Ok(Value::varchar(pintail_core::function::icu::find_calendar(
+                &value.try_to_string()?,
+            )?))
+        }
+        self.add_extension_option(option(
+            "TimeZone",
+            "The current time zone",
+            icu::default_zone_name(),
+            set_time_zone,
+        ))?;
+        self.add_extension_option(option(
+            "Calendar",
+            "The current calendar",
+            "gregorian".to_string(),
+            set_calendar,
+        ))
+    }
+
+    /// Whether `LOAD icu` ran on the database.
+    fn icu_loaded(&self) -> bool {
+        self.lookup_setting("TimeZone").is_some()
+    }
+
+    /// Runs `f` as the statements of this connection run: with ICU loaded, TIMESTAMPTZ values turn into text in the
+    /// session's time zone, as C++ casts results to VARCHAR with the connection's context.
+    pub fn in_session<T>(&self, f: impl FnOnce() -> T) -> T {
+        pintail_core::function::icu::with_zone(self.icu_zone(), f)
+    }
+
+    /// The time zone statements see: the session's `TimeZone`, once ICU is loaded.
+    fn icu_zone(&self) -> Option<Arc<pintail_core::function::icu::Zone>> {
+        let name = self.setting("TimeZone")?.try_to_string().ok()?;
+        let mut zone = pintail_core::function::icu::find_zone(&name).ok()?;
+        let disabled = self.setting_text("disable_timestamptz_casts") == "true";
+        if let Some(zone) = Arc::get_mut(&mut zone) {
+            zone.disable_timestamptz_casts = disabled;
+        }
+        Some(zone)
+    }
+
     /// What spilling operators may hold, from `memory_limit`, and where they spill to, from
     /// `temp_directory` (by default `.tmp`, or next to the database file) and `max_temp_directory_size`.
     fn query_memory(&self) -> Result<Arc<pintail_core::execution::temporary::QueryMemory>> {
@@ -3822,7 +3893,10 @@ impl ClientContext {
             deadline,
             handle: Some(self.interrupt.clone()),
         };
-        let result = interrupt::with_state(state, || self.run_statement_inner(statement));
+        let zone = self.icu_zone();
+        let result = interrupt::with_state(state, || {
+            pintail_core::function::icu::with_zone(zone, || self.run_statement_inner(statement))
+        });
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
         if result.is_err() {
             self.interrupt.clear();
@@ -6205,6 +6279,18 @@ impl ClientContext {
             Statement::Execute { name, values } => {
                 let (prepared, bound, typed) = self.bound_execute(name, values)?;
                 return self.execute_with(&prepared, bound, typed);
+            }
+            // ICU is compiled in, and loading it gives the database its time zone and calendar (`LoadInternal`)
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("icu") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_icu()?;
+                }
+                return Ok(Self::success());
             }
             // what is compiled in needs no loading
             Statement::Load(info)

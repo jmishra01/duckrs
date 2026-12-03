@@ -42,6 +42,7 @@ hashbrown = "0.17"
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 walkdir = "2.5"
+# the IANA time zone database, bundled (the time zones of ICU)
 rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
 libduckdb-sys = { version = "1.20000.1", features = ["bundled", "parquet", "json"] }
 

@@ -159,7 +159,7 @@ impl Time {
 
 /// `TryParseOffsetSuffix`: what may follow a time is optional space, an optional UTC offset
 /// (`Z` or `±HH[:MM[:SS]]`, within ±15:59:59), then only space.
-fn offset_suffix(buf: &[u8], pos: &mut usize) -> Option<i32> {
+fn offset_suffix(buf: &[u8], pos: &mut usize) -> Option<(i32, bool)> {
     let len = buf.len();
     let only_space = |pos: &mut usize| {
         while *pos < len && is_space(buf[*pos]) {
@@ -168,7 +168,8 @@ fn offset_suffix(buf: &[u8], pos: &mut usize) -> Option<i32> {
         *pos == len
     };
     let (mut hh, mut mm, mut ss) = (0, 0, 0);
-    if !only_space(pos) {
+    let has_offset = !only_space(pos);
+    if has_offset {
         if buf[*pos] == b'Z' {
             *pos += 1;
         } else {
@@ -179,7 +180,7 @@ fn offset_suffix(buf: &[u8], pos: &mut usize) -> Option<i32> {
     if !(TimeTz::MIN_OFFSET..=TimeTz::MAX_OFFSET).contains(&offset) {
         return None;
     }
-    only_space(pos).then_some(offset)
+    only_space(pos).then_some((offset, has_offset))
 }
 
 /// `Time::ConversionError`.
@@ -259,18 +260,23 @@ impl TimeTz {
 
     /// Parses `time[±HH[:MM[:SS]]]` (`Time::TryConvertTimeTZ`).
     pub fn try_convert(buf: &[u8], strict: bool) -> Option<TimeTz> {
+        Self::try_convert_tz(buf, strict).map(|(time, _)| time)
+    }
+
+    /// `Time::TryConvertTimeTZ`: the time, and whether the text gave an offset (else it is +00).
+    pub fn try_convert_tz(buf: &[u8], strict: bool) -> Option<(TimeTz, bool)> {
         let Some((time, mut pos)) = Time::try_convert_interval(buf, false, None, false) else {
             if strict {
                 return None;
             }
             let ts = Timestamp::try_convert_with_offset(buf, None).ok()?;
-            return ts.is_finite().then(|| TimeTz::new(ts.time(), 0));
+            return ts.is_finite().then(|| (TimeTz::new(ts.time(), 0), false));
         };
         if time.0 > MICROS_PER_DAY {
             return None;
         }
-        let offset = offset_suffix(buf, &mut pos)?;
-        Some(TimeTz::new(time, offset))
+        let (offset, has_offset) = offset_suffix(buf, &mut pos)?;
+        Some((TimeTz::new(time, offset), has_offset))
     }
 }
 
@@ -279,20 +285,24 @@ impl fmt::Display for TimeTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = String::with_capacity(24);
         write_time(&mut s, self.time(), 0);
-        let offset = self.offset();
-        s.push(if offset < 0 { '-' } else { '+' });
-        let mut secs = offset.abs();
-        let hh = secs / 3600;
-        secs %= 3600;
-        let (mm, ss) = (secs / 60, secs % 60);
-        let _ = write!(s, "{hh:02}");
-        if mm != 0 || ss != 0 {
-            let _ = write!(s, ":{mm:02}");
-        }
-        if ss != 0 {
-            let _ = write!(s, ":{ss:02}");
-        }
+        write_utc_offset(&mut s, self.offset());
         f.write_str(&s)
+    }
+}
+
+/// `Time::ToUTCOffset`: an offset in seconds as `±HH[:MM[:SS]]`.
+pub(crate) fn write_utc_offset(s: &mut String, offset: i32) {
+    s.push(if offset < 0 { '-' } else { '+' });
+    let mut secs = offset.abs();
+    let hh = secs / 3600;
+    secs %= 3600;
+    let (mm, ss) = (secs / 60, secs % 60);
+    let _ = write!(s, "{hh:02}");
+    if mm != 0 || ss != 0 {
+        let _ = write!(s, ":{mm:02}");
+    }
+    if ss != 0 {
+        let _ = write!(s, ":{ss:02}");
     }
 }
 

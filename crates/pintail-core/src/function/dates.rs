@@ -111,13 +111,13 @@ fn iso_week(days: i32) -> (i32, i32) {
     (year, (thursday - first_of_year(year)) / 7 + 1)
 }
 
-enum Part {
+pub(super) enum Part {
     Integer(i64),
     Double(f64),
 }
 
 /// `DatePart::*Operator` for dates and timestamps.
-fn date_part_of(part: DatePart, days: i32, time: i64) -> Result<Part> {
+pub(super) fn date_part_of(part: DatePart, days: i32, time: i64) -> Result<Part> {
     let (year, month, day) = Date(days).to_ymd();
     let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
     let seconds = (time / MICROS_PER_SEC) % 60;
@@ -258,11 +258,19 @@ fn part_of(part: DatePart, moment: Moment) -> Result<Part> {
     }
 }
 
-fn parse_part(name: &str) -> Result<DatePart> {
+pub(super) fn parse_part(name: &str) -> Result<DatePart> {
     DatePart::parse(name).ok_or_else(|| conversion(format!("extract specifier \"{name}\" not recognized")))
 }
 
 fn part_value(part: DatePart, value: &Value, ty: &LogicalType) -> Result<Value> {
+    // a part that was not constant at bind time returns DOUBLE for every part
+    let integer = |v: i64| {
+        if ty.id() == LogicalTypeId::Double {
+            Value::double(v as f64)
+        } else {
+            Value::bigint(v)
+        }
+    };
     let id = value.logical_type().id();
     if matches!(
         part,
@@ -291,16 +299,16 @@ fn part_value(part: DatePart, value: &Value, ty: &LogicalType) -> Result<Value> 
         if moment(value).is_none() {
             return Ok(Value::null(ty.clone()));
         }
-        return Ok(Value::bigint(0));
+        return Ok(integer(0));
     }
     if id == LogicalTypeId::TimeTz
         && let Some(raw) = value.as_i128()
     {
         let offset = i64::from(TimeTz(raw as u64).offset());
         match part {
-            DatePart::Timezone => return Ok(Value::bigint(offset)),
-            DatePart::TimezoneHour => return Ok(Value::bigint(offset / 3600)),
-            DatePart::TimezoneMinute => return Ok(Value::bigint((offset % 3600) / 60)),
+            DatePart::Timezone => return Ok(integer(offset)),
+            DatePart::TimezoneHour => return Ok(integer(offset / 3600)),
+            DatePart::TimezoneMinute => return Ok(integer((offset % 3600) / 60)),
             _ => {}
         }
     }
@@ -364,7 +372,8 @@ fn bind_struct_date_part(parts: &BoundExpr, value: &BoundExpr) -> Result<BoundEx
         | LogicalTypeId::TimeNs
         | LogicalTypeId::TimeTz
         | LogicalTypeId::Interval
-        | LogicalTypeId::TimestampTz => value.clone(),
+        | LogicalTypeId::TimestampTz
+        | LogicalTypeId::TimestampTzNs => value.clone(),
         _ => value.clone().cast_to(&LogicalType::TIMESTAMP, false),
     };
     let names = Value::list(
@@ -389,6 +398,24 @@ fn struct_date_part(args: &DataChunk, result: &mut Vector) -> Result<()> {
         .map(|n| parse_part(&n.try_to_string()?))
         .collect::<Result<Vec<_>>>()?;
     let field_types: Vec<LogicalType> = ty.struct_children().iter().map(|(_, t)| t.clone()).collect();
+    // ICU's `StructFunction`: each part of the local times in the session's zone, by the typed kernel
+    if let Some(zone) = icu_zone(args.column(1).logical_type()) {
+        let count = args.len();
+        let mut input = args.column(1).clone();
+        input.flatten(count);
+        *result = Vector::new(ty.clone(), count.max(1));
+        for (index, part) in parts.iter().enumerate() {
+            let child = &mut result.struct_children_mut()[index];
+            super::icu::functions::date_part(&zone, *part, &input, child, count)?;
+            child.flatten(count);
+        }
+        for row in 0..count {
+            if !input.is_valid(row) {
+                result.set_null(row, true);
+            }
+        }
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         if row[1].is_null() {
             return Ok(Value::null(ty.clone()));
@@ -414,7 +441,25 @@ fn struct_date_part(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// The session's time zone, when ICU is loaded and `ty` is TIMESTAMPTZ: ICU's functions then see its local time.
+fn icu_zone(ty: &LogicalType) -> Option<std::sync::Arc<super::icu::Zone>> {
+    if matches!(ty.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs) {
+        super::icu::current()
+    } else {
+        None
+    }
+}
+
 fn date_part_call(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
+        return super::icu::functions::date_part_call(
+            &zone,
+            &args.columns()[0],
+            &args.columns()[1],
+            result,
+            args.len(),
+        );
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         // an infinity has no parts, whatever the specifier says
@@ -482,6 +527,15 @@ fn date_parts_of_dates(args: &DataChunk, result: &mut Vector, part: DatePart) ->
 macro_rules! part_function {
     ($name:ident, $part:ident) => {
         fn $name(args: &DataChunk, result: &mut Vector) -> Result<()> {
+            if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+                return super::icu::functions::date_part(
+                    &zone,
+                    DatePart::$part,
+                    &args.columns()[0],
+                    result,
+                    args.len(),
+                );
+            }
             if date_parts_of_dates(args, result, DatePart::$part)? {
                 return Ok(());
             }
@@ -679,6 +733,9 @@ fn date_value(days: i32) -> Value {
 }
 
 fn last_day(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if icu_zone(args.columns()[0].logical_type()).is_some() {
+        return last_day(&super::icu::functions::as_naive(args, true)?, result);
+    }
     strict_rows(args, result, |row| {
         let Some((days, _)) = moment(&row[0]).and_then(split) else {
             return Ok(Value::null(LogicalType::DATE));
@@ -723,6 +780,9 @@ const DAY_NAMES: [&str; 7] = [
 ];
 
 fn monthname(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if icu_zone(args.columns()[0].logical_type()).is_some() {
+        return monthname(&super::icu::functions::as_naive(args, true)?, result);
+    }
     strict_rows(args, result, |row| {
         Ok(match moment(&row[0]).and_then(split) {
             Some((days, _)) => Value::varchar(MONTH_NAMES[Date(days).to_ymd().1 as usize - 1]),
@@ -732,6 +792,9 @@ fn monthname(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn dayname(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if icu_zone(args.columns()[0].logical_type()).is_some() {
+        return dayname(&super::icu::functions::as_naive(args, true)?, result);
+    }
     strict_rows(args, result, |row| {
         Ok(match moment(&row[0]).and_then(split) {
             Some((days, _)) => Value::varchar(DAY_NAMES[weekday_from_sunday(days) as usize]),
@@ -741,7 +804,7 @@ fn dayname(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 /// `TruncateElement`: the micros since the epoch of the start of `part`.
-fn truncate(part: DatePart, micros: i64) -> Result<i64> {
+pub(super) fn truncate(part: DatePart, micros: i64) -> Result<i64> {
     let days = micros.div_euclid(MICROS_PER_DAY) as i32;
     let time = micros.rem_euclid(MICROS_PER_DAY);
     // the start of a day before the first timestamp is out of range
@@ -781,6 +844,16 @@ fn truncate(part: DatePart, micros: i64) -> Result<i64> {
 }
 
 fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[1].logical_type())
+        && icu_zone(result.logical_type()).is_some()
+    {
+        // `TruncCast`: an instant in nanoseconds is truncated in microseconds, into TIMESTAMPTZ
+        if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTzNs {
+            let micros = super::icu::functions::truncated_micros(&args.columns()[1], args.len());
+            return super::icu::functions::date_trunc(&zone, &args.columns()[0], &micros, result, args.len());
+        }
+        return super::icu::functions::date_trunc(&zone, &args.columns()[0], &args.columns()[1], result, args.len());
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let part = parse_part(&row[0].try_to_string()?)?;
@@ -854,6 +927,26 @@ fn truncate_interval(part: DatePart, interval: Interval) -> Result<Interval> {
 
 /// `DateDiff`: how many boundaries of `part` lie between two moments.
 fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if icu_zone(args.columns()[1].logical_type()).is_some() {
+        // a constant part of elapsed time is taken between the instants, the rest between the local times
+        let parts = &args.columns()[0];
+        let constant = (parts.vector_type() == pintail_common::vector::VectorType::Constant
+            && !parts.get_value(0).is_null())
+        .then(|| {
+            parts
+                .get_value(0)
+                .try_to_string()
+                .ok()
+                .and_then(|p| parse_part(&p).ok())
+        })
+        .flatten();
+        if constant == Some(DatePart::Era) {
+            let zone = icu_zone(args.columns()[1].logical_type()).expect("a zone");
+            return super::icu::functions::era_difference(&zone, args, result);
+        }
+        let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
+        return date_diff(&super::icu::functions::as_naive(args, !elapsed)?, result);
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let part = parse_part(&row[0].try_to_string()?)?;
@@ -911,6 +1004,26 @@ fn diff_micros(part: DatePart, start: i64, end: i64, kind: &str) -> Result<i64> 
 
 /// `DateSub`: how many whole `part`s lie between two moments.
 fn date_sub(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if icu_zone(args.columns()[1].logical_type()).is_some() {
+        // a constant part of elapsed time is taken between the instants, the rest between the local times
+        let parts = &args.columns()[0];
+        let constant = (parts.vector_type() == pintail_common::vector::VectorType::Constant
+            && !parts.get_value(0).is_null())
+        .then(|| {
+            parts
+                .get_value(0)
+                .try_to_string()
+                .ok()
+                .and_then(|p| parse_part(&p).ok())
+        })
+        .flatten();
+        if constant == Some(DatePart::Era) {
+            let zone = icu_zone(args.columns()[1].logical_type()).expect("a zone");
+            return super::icu::functions::era_difference(&zone, args, result);
+        }
+        let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
+        return date_sub(&super::icu::functions::as_naive(args, !elapsed)?, result);
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let part = parse_part(&row[0].try_to_string()?)?;
@@ -972,11 +1085,23 @@ fn whole_months(start: i64, end: i64) -> i64 {
 
 /// `Interval::GetAge`.
 fn age(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if args.columns().iter().any(|c| icu_zone(c.logical_type()).is_some()) {
+        return age(&super::icu::functions::as_naive(args, true)?, result);
+    }
     strict_rows(args, result, |row| age_of(&row[0], &row[1]))
 }
 
-/// `AgeFunctionStandard`: the age from today at midnight, NULL for an infinity.
-fn age_from_today(args: &DataChunk, result: &mut Vector) -> Result<()> {
+/// `AgeFunctionStandard`: the age from today at midnight, NULL for an infinity. Of a TIMESTAMPTZ (ICU's
+/// `ExecuteUnary` with `CurrentMidnight`), the age in local time from midnight in the session's zone.
+pub(super) fn age_from_today(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        let local = zone
+            .local(now_micros())
+            .ok_or_else(|| out_of_range("ICU date overflows timestamp range"))?;
+        let today = Value::timestamp(Timestamp(local.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY));
+        let naive = super::icu::functions::as_naive(args, true)?;
+        return strict_rows(&naive, result, |row| age_of(&today, &row[0]));
+    }
     let today = Value::timestamp(Timestamp((now_micros() / MICROS_PER_DAY) * MICROS_PER_DAY));
     strict_rows(args, result, |row| age_of(&today, &row[0]))
 }
@@ -1162,10 +1287,58 @@ fn now(args: &DataChunk, result: &mut Vector) -> Result<()> {
     Ok(())
 }
 
-fn current_date(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    for row in 0..args.len() {
-        result.set_value(row, &date_value((now_micros() / MICROS_PER_DAY) as i32))?;
+/// `CurrentDateFunction`: the date of the start of the transaction, in the session's time zone once ICU is loaded.
+fn current_date(_args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (local, _) = local_now()?;
+    write_constant(result, local.div_euclid(MICROS_PER_DAY) as i32);
+    Ok(())
+}
+
+/// The local time of the start of the transaction in microseconds, and the offset in seconds of the session's
+/// time zone then (0 without ICU).
+fn local_now() -> Result<(i64, i32)> {
+    let now = now_micros();
+    let Some(zone) = super::icu::current() else {
+        return Ok((now, 0));
+    };
+    let offset = zone.offset_at(now);
+    let local = now
+        .checked_add(i64::from(offset) * pintail_common::types::MICROS_PER_SEC)
+        .ok_or_else(|| Error::new(ErrorKind::Conversion, "ICU date overflows timestamp range"))?;
+    Ok((local, offset))
+}
+
+/// Makes `result` the constant `value`.
+fn write_constant<T: pintail_common::types::NativeType>(result: &mut Vector, value: T) {
+    result.prepare_flat(1);
+    result.data_mut::<T>()[0] = value;
+    result.set_constant();
+}
+
+/// ICU's `CurrentTimeFunction` (`get_current_time`): the time of the start of the transaction in the session's
+/// time zone, with its offset.
+pub(super) fn current_time_tz(_args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (local, offset) = local_now()?;
+    if !(pintail_common::types::TimeTz::MIN_OFFSET..=pintail_common::types::TimeTz::MAX_OFFSET).contains(&offset) {
+        return Err(Error::new(
+            ErrorKind::OutOfRange,
+            super::icu::casts::offset_error(offset),
+        ));
     }
+    let time = pintail_common::types::Time(local.rem_euclid(MICROS_PER_DAY));
+    write_constant(result, pintail_common::types::TimeTz::new(time, offset).0 as i64);
+    Ok(())
+}
+
+/// `ICULocalTimestampFunc` (`current_localtimestamp`): the local time of the start of the transaction.
+pub(super) fn current_local_timestamp(_args: &DataChunk, result: &mut Vector) -> Result<()> {
+    write_constant(result, local_now()?.0);
+    Ok(())
+}
+
+/// `ICULocalTimeFunc` (`current_localtime`): the time of day of [`current_local_timestamp`].
+pub(super) fn current_local_time(_args: &DataChunk, result: &mut Vector) -> Result<()> {
+    write_constant(result, local_now()?.0.rem_euclid(MICROS_PER_DAY));
     Ok(())
 }
 
@@ -1348,16 +1521,28 @@ fn shifted(value: &Value, interval: Interval, ty: &LogicalType) -> Result<Value>
 }
 
 fn moment_plus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        let (instants, intervals) = (&args.columns()[0], &args.columns()[1]);
+        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), false);
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| shifted(&row[0], interval_of(&row[1]), &ty))
 }
 
 fn interval_plus_moment(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
+        let (instants, intervals) = (&args.columns()[1], &args.columns()[0]);
+        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), false);
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| shifted(&row[1], interval_of(&row[0]), &ty))
 }
 
 fn moment_minus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
+        let (instants, intervals) = (&args.columns()[0], &args.columns()[1]);
+        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), true);
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let interval = interval_of(&row[1]);
@@ -1655,6 +1840,18 @@ pub(crate) fn strftime_text(format: &str, days: i32, time: i64, zoned: bool) -> 
 
 /// `StrfTimeFormat` with the nanoseconds past the microsecond of a TIMESTAMP_NS.
 pub(crate) fn strftime_text_nanos(format: &str, days: i32, time: i64, nanos: i64, zoned: bool) -> Result<String> {
+    strftime_in_zone(format, days, time, nanos, zoned.then_some((0, "UTC")))
+}
+
+/// `StrfTimeFormat` of a local time, with the offset and the name of its zone for `%z` and `%Z`, if it has one.
+pub(crate) fn strftime_in_zone(
+    format: &str,
+    days: i32,
+    time: i64,
+    nanos: i64,
+    zone: Option<(i32, &str)>,
+) -> Result<String> {
+    let zoned = zone.is_some();
     let (year, month, day) = Date(days).to_ymd();
     let hour = time / MICROS_PER_HOUR;
     let minute = (time / MICROS_PER_MINUTE) % 60;
@@ -1720,9 +1917,20 @@ pub(crate) fn strftime_text_nanos(format: &str, days: i32, time: i64, nanos: i64
             'y' => out += &pad(i64::from(year.unsigned_abs() % 100), 2),
             'Y' if year < 0 => out += &year.to_string(),
             'Y' => out += &format!("{year:04}"),
-            'z' => out += "+00",
-            'Z' if zoned => out += "UTC",
-            'Z' => {}
+            'z' => {
+                let offset = zone.map_or(0, |(offset, _)| offset);
+                out.push(if offset < 0 { '-' } else { '+' });
+                let offset = offset.unsigned_abs();
+                let (hh, mm, ss) = (offset / 3600, offset % 3600 / 60, offset % 60);
+                out += &format!("{hh:02}");
+                if mm != 0 || ss != 0 {
+                    out += &format!(":{mm:02}");
+                }
+                if ss != 0 {
+                    out += &format!(":{ss:02}");
+                }
+            }
+            'Z' => out += zone.map_or("", |(_, name)| name),
             '%' => out.push('%'),
             other => {
                 return Err(Error::new(
@@ -1738,6 +1946,14 @@ pub(crate) fn strftime_text_nanos(format: &str, days: i32, time: i64, nanos: i64
 }
 
 fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (value, format) = if args.columns()[0].logical_type().id() == LogicalTypeId::Varchar {
+        (&args.columns()[1], &args.columns()[0])
+    } else {
+        (&args.columns()[0], &args.columns()[1])
+    };
+    if let Some(zone) = icu_zone(value.logical_type()) {
+        return super::icu::functions::strftime(&zone, value, format, result, args.len());
+    }
     strict_rows(args, result, |row| {
         // both orders of the arguments are spelled the same
         let (value, format) = if row[0].logical_type().id() == LogicalTypeId::Varchar {
@@ -1816,7 +2032,11 @@ pub(crate) fn strptime_return_type(format: &Value) -> Result<Option<LogicalType>
     }
     let formats = formats_of(format)?;
     let nanos = formats.iter().any(|f| f.has(Spec::NanosecondPadded));
-    let offset = formats.iter().any(|f| f.has(Spec::UtcOffset));
+    // ICU's `StrpTimeBindFunction`: a time zone name makes a TIMESTAMPTZ too
+    let icu = super::icu::current().is_some();
+    let offset = formats
+        .iter()
+        .any(|f| f.has(Spec::UtcOffset) || (icu && f.has(Spec::TzName)));
     Ok(match (nanos, offset) {
         (true, true) => Some(LogicalType::new(LogicalTypeId::TimestampTzNs)),
         (true, false) => Some(LogicalType::new(LogicalTypeId::TimestampNs)),
@@ -1844,6 +2064,41 @@ fn strptime_row(row: &[Value], strict: bool, ty: &LogicalType) -> Result<Value> 
             parsed.try_timestamp_ns()
         } else {
             parsed.try_timestamp()
+        };
+        // ICU's `ToMicros`: without an offset, the local time is in the zone named, or else the session's
+        let value = match (value, super::icu::current()) {
+            (Some(local), Some(session))
+                if matches!(ty.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs)
+                    && !parsed.is_special()
+                    && !format.has(Spec::UtcOffset) =>
+            {
+                let zone = match &parsed.tz {
+                    Some(name) => match super::icu::find_zone(name) {
+                        Ok(zone) => zone,
+                        Err(e) if strict => return Err(e),
+                        Err(_) => continue,
+                    },
+                    None => session,
+                };
+                let unit = if nanos {
+                    pintail_common::types::NANOS_PER_MICRO
+                } else {
+                    1
+                };
+                let instant = zone
+                    .instant(local.div_euclid(unit))
+                    .and_then(|micros| micros.checked_mul(unit))
+                    .and_then(|v| v.checked_add(local.rem_euclid(unit)))
+                    .filter(|v| *v != i64::MAX && *v != -i64::MAX);
+                match instant {
+                    Some(instant) => Some(instant),
+                    None if strict => {
+                        return Err(Error::new(ErrorKind::Conversion, "ICU date overflows timestamp range"));
+                    }
+                    None => None,
+                }
+            }
+            (value, _) => value,
         };
         if let Some(value) = value {
             return Value::new(ty.clone(), ValueData::Int64(value));
@@ -1957,15 +2212,18 @@ pub fn bind_date_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
     };
     let args = vec![part, value];
     if lower == "date_part" || lower == "datepart" {
+        // `DatePartBind` / `BindBinaryDatePart`: a part that is not constant gives DOUBLE, as epoch can
         let ty = match constant {
-            Some(DatePart::Epoch | DatePart::JulianDay) => LogicalType::DOUBLE,
-            _ => LogicalType::BIGINT,
+            Some(DatePart::Epoch | DatePart::JulianDay) | None => LogicalType::DOUBLE,
+            Some(_) => LogicalType::BIGINT,
         };
         return Ok(bound_function("date_part", args, ty, date_part_call));
     }
     let ty = match args[1].return_type.id() {
         LogicalTypeId::Interval => LogicalType::INTERVAL,
         LogicalTypeId::TimestampTz => args[1].return_type.clone(),
+        // ICU's `GetDateTruncFunction<timestamp_tz_ns_t>`
+        LogicalTypeId::TimestampTzNs if super::icu::current().is_some() => LogicalType::new(LogicalTypeId::TimestampTz),
         _ => LogicalType::TIMESTAMP,
     };
     Ok(bound_function("date_trunc", args, ty, date_trunc))

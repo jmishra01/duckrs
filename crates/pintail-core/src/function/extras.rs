@@ -826,6 +826,14 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
     if forward && backward {
         return Err(invalid("Interval with mix of negative/positive entries not supported"));
     }
+    // with ICU loaded, a TIMESTAMPTZ steps by its calendar in the session's zone (`ICUTableRange`)
+    let zone = (child.id() == LogicalTypeId::TimestampTz)
+        .then(super::icu::current)
+        .flatten();
+    let step_from = |current: i64| match &zone {
+        Some(zone) => super::icu::functions::add(zone, current, *step),
+        None => super::dates::add_interval(current, *step),
+    };
     let mut items = Vec::new();
     let mut current = start;
     while (forward && (current < stop || (inclusive && current == stop)))
@@ -840,7 +848,7 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
             return Err(invalid("Lists larger than 2^32 elements are not supported"));
         }
         // the next value outside of the timestamp range ends the series
-        match super::dates::add_interval(current, *step) {
+        match step_from(current) {
             Ok(next) => current = next,
             Err(_) => break,
         }
@@ -1083,6 +1091,15 @@ fn bucketed_of(value: &Value) -> Bucketed {
 }
 
 fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTz && super::icu::current().is_some() {
+        return super::icu::functions::time_bucket(args, result);
+    }
+    // ICU's `GetTimeBucketFunction<timestamp_tz_ns_t>`: the bucket of the microseconds, as TIMESTAMPTZ
+    if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTzNs {
+        let mut columns = args.columns().to_vec();
+        columns[1] = super::icu::functions::truncated_micros(&columns[1], args.len());
+        return super::icu::functions::time_bucket(&DataChunk::from_columns(columns, args.len()), result);
+    }
     let ty = result.logical_type().clone();
     row_wise(args, result, |row| {
         if row.iter().any(Value::is_null) {
@@ -1914,7 +1931,10 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
         }
         "time_bucket" => {
             count_args(&lower, &children, 2, 3)?;
-            let ty = children[1].return_type.clone();
+            let mut ty = children[1].return_type.clone();
+            if ty.id() == LogicalTypeId::TimestampTzNs && super::icu::current().is_some() {
+                ty = LogicalType::new(LogicalTypeId::TimestampTz);
+            }
             if !matches!(
                 ty.id(),
                 LogicalTypeId::Date | LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz | LogicalTypeId::Time

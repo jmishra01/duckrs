@@ -30,8 +30,14 @@ fn pool() -> &'static rayon::ThreadPool {
 }
 
 /// Runs `work` on one of the threads, where rayon's parallel calls in it use them all.
+/// What a task carries from the thread that starts it: the time zone of the statement (ICU).
+fn carried<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let zone = crate::function::icu::current();
+    move || crate::function::icu::with_zone(zone, work)
+}
+
 pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    pool().install(work)
+    pool().install(carried(work))
 }
 
 /// Runs each of `tasks` on a thread at once, and gives what they returned, in their order, once all are done.
@@ -39,6 +45,7 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T>
     let results: Vec<Mutex<Option<T>>> = tasks.iter().map(|_| Mutex::new(None)).collect();
     pool().in_place_scope(|scope| {
         for (task, slot) in tasks.into_iter().zip(&results) {
+            let task = carried(task);
             scope.spawn(move |_| *slot.lock() = Some(task()));
         }
     });

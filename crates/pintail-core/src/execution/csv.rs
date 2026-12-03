@@ -2359,6 +2359,24 @@ impl CsvWriteOptions {
             (LogicalTypeId::Date, ValueData::Int32(days)) if self.date_format.is_some() => {
                 strftime_text(self.date_format.as_deref().unwrap_or_default(), *days, 0, false).map(Some)
             }
+            // ICU's `ICUStrftime`: a TIMESTAMPTZ in the session's zone, with its offset and name
+            (LogicalTypeId::TimestampTz, ValueData::Int64(micros))
+                if self.timestamp_format.is_some()
+                    && *micros != i64::MAX
+                    && *micros != -i64::MAX
+                    && let Some(zone) = crate::function::icu::current() =>
+            {
+                let offset = zone.offset_at(*micros);
+                let local = micros.saturating_add(i64::from(offset) * 1_000_000);
+                crate::function::dates::strftime_in_zone(
+                    self.timestamp_format.as_deref().unwrap_or_default(),
+                    local.div_euclid(MICROS_PER_DAY) as i32,
+                    local.rem_euclid(MICROS_PER_DAY),
+                    0,
+                    Some((offset, &zone.name)),
+                )
+                .map(Some)
+            }
             (LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz, ValueData::Int64(micros))
                 if self.timestamp_format.is_some() =>
             {
