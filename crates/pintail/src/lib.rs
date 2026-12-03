@@ -7,11 +7,11 @@
 
 /// The Arrow crate the record batches of [`Connection::query_arrow`] are of.
 pub use ::arrow;
-pub use pintail_common::types::{LogicalType, LogicalTypeId};
+pub use pintail_common::interrupt::InterruptHandle;
+pub use pintail_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp};
 pub use pintail_common::value::Value;
 pub use pintail_common::vector::DataChunk;
 pub use pintail_common::{Error, ErrorKind, Result};
-pub use pintail_common::interrupt::InterruptHandle;
 pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::Replacement;
@@ -287,7 +287,8 @@ impl Connection {
         values: &[Value],
         mut on_item: impl FnMut(StreamItem) -> Result<()>,
     ) -> Result<()> {
-        self.context.execute_prepared_stream(&statement.data, values, &mut on_item)
+        self.context
+            .execute_prepared_stream(&statement.data, values, &mut on_item)
     }
 
     /// Runs `sql` and gives its rows a chunk at a time ([`ChunkedResult::fetch`], as C++'s `QueryResult::Fetch`).
