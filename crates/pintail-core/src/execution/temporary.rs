@@ -8,12 +8,14 @@
 //! gets a no, it writes some of what it holds to a [`SpillFile`] and goes on. What it asks for comes
 //! from the instance's [`BufferPool`], which the cached blocks of the files take from too, and which
 //! all queries of all connections share, so `memory_limit` bounds them together. The bytes are an
-//! estimate ([`estimated_bytes`]), and the query result and operators that do not spill are not
-//! counted yet.
+//! estimate ([`estimated_bytes`]). An operator that cannot spill (or has too few rows for it to pay) takes
+//! what it holds past its part of the limit, or fails with C++'s out-of-memory error when the pool has no room
+//! ([`OperatorMemory::grow`]); the query result is not counted yet.
 //!
 //! The files go to `temp_directory`, which is made when the first one is and removed when the
 //! query is done, if it was made for it. A file is removed once nothing reads it.
 
+use crate::storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE;
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::log_writer::serialize_chunk;
 use crate::storage::temporary_memory_manager::TemporaryMemoryState;
@@ -21,6 +23,7 @@ use crate::storage::wal::deserialize_chunk;
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::memory_tag::{MEMORY_TAG_COUNT, MemoryTag};
+use pintail_common::string_util::bytes_to_human_readable;
 use pintail_common::types::{LogicalType, PhysicalType, StringT};
 use pintail_common::vector::DataChunk;
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -130,6 +133,31 @@ impl QueryMemory {
         true
     }
 
+    /// Takes `bytes` of `tag` from the pool, evicting cached blocks for room, or fails with C++'s out-of-memory
+    /// error: for what an operator has to hold and cannot spill. C++ allocates such memory in blocks of
+    /// `DEFAULT_BLOCK_ALLOC_SIZE` through the buffer manager (`EvictBlocksOrThrow`), and so does the error.
+    pub fn reserve(&self, tag: MemoryTag, bytes: usize) -> Result<()> {
+        if !self.pool.try_reserve(tag, bytes) {
+            let block = bytes.clamp(1, DEFAULT_BLOCK_ALLOC_SIZE as usize);
+            return Err(self.pool.out_of_memory(&format!(
+                "could not allocate block of size {}",
+                bytes_to_human_readable(block as u64)
+            )));
+        }
+        self.held[tag.index()].fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Memory of `tag` that grows through [`Held::grow`], each time from the pool or C++'s out-of-memory error,
+    /// and goes back when it is dropped.
+    pub fn held(self: &Arc<Self>, tag: MemoryTag) -> Held {
+        Held {
+            memory: self.clone(),
+            tag,
+            bytes: 0,
+        }
+    }
+
     /// Gives back what [`Self::try_reserve`] took.
     pub fn release(&self, tag: MemoryTag, bytes: usize) {
         let mut released = 0;
@@ -225,6 +253,30 @@ impl QueryMemory {
     }
 }
 
+/// What a query holds of the pool for data that cannot spill and that lives for a while (the build side of a
+/// spilled partition of a join), given back when it is dropped.
+#[derive(Debug)]
+pub struct Held {
+    memory: Arc<QueryMemory>,
+    tag: MemoryTag,
+    bytes: usize,
+}
+
+impl Held {
+    /// `bytes` more, or the out-of-memory error ([`QueryMemory::reserve`]).
+    pub fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.memory.reserve(self.tag, bytes)?;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.memory.release(self.tag, self.bytes);
+    }
+}
+
 /// The memory of one operator that can spill (a hash join's build, an aggregate's groups, a sort's rows), shared
 /// by the threads that sink into it. Its [`TemporaryMemoryState`] gets the operator its part of the limit among all
 /// operators that run at once, of all queries; the operator keeps rows in memory while it stays within that part
@@ -278,6 +330,23 @@ impl OperatorMemory {
         }
         inner.held = wanted;
         true
+    }
+
+    /// The operator is about to hold `bytes` more that it cannot spill: they are taken from the pool, past its part
+    /// of the limit if need be, or the query fails with C++'s out-of-memory error ([`QueryMemory::reserve`]).
+    pub fn grow(&self, bytes: usize) -> Result<()> {
+        if self.try_grow(bytes) {
+            return Ok(());
+        }
+        self.hold(bytes)
+    }
+
+    /// [`Self::grow`] after [`Self::try_grow`] said no: `bytes` more that the operator holds past its part of the
+    /// limit, from the pool or C++'s out-of-memory error.
+    pub fn hold(&self, bytes: usize) -> Result<()> {
+        current().reserve(self.tag, bytes)?;
+        self.inner.lock().held += bytes;
+        Ok(())
     }
 
     /// The operator let go of `bytes` (they went to a file, or it is done with them).
@@ -703,6 +772,28 @@ mod tests {
         assert_eq!(format_bytes(300 << 20), "300.0 MiB");
         assert_eq!(format_bytes(1_000_000_000), "953.6 MiB");
         assert_eq!(format_bytes(1), "1 byte");
+    }
+
+    #[test]
+    fn memory_that_cannot_spill_is_held_or_fails_like_duckdb() {
+        let memory = QueryMemory::new(BufferPool::new(1 << 20), None, None);
+        with_memory(memory.clone(), || {
+            let operator = OperatorMemory::new(MemoryTag::HashTable);
+            // past the operators' part of the limit (`MAXIMUM_MEMORY_LIMIT_RATIO`), but within the limit
+            operator.grow(900 << 10).unwrap();
+            assert_eq!(operator.held(), 900 << 10);
+            let error = operator.grow(200 << 10).unwrap_err().to_string();
+            assert!(error.contains("could not allocate block of size 200.0 KiB"), "{error}");
+            assert_eq!(operator.held(), 900 << 10);
+            {
+                let mut held = memory.held(MemoryTag::HashTable);
+                held.grow(100 << 10).unwrap();
+                assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 1000 << 10);
+            }
+            assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 900 << 10);
+            operator.finish();
+        });
+        assert_eq!(memory.pool().used_memory(), 0);
     }
 
     #[test]

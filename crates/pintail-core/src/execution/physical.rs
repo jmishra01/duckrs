@@ -4286,7 +4286,10 @@ impl PhysicalAggregate {
     ) -> Result<()> {
         let Some(target) = target else {
             let inputs = self.sink_inputs(chunk)?;
-            return self.sink_into(chunk, &inputs, states);
+            self.sink_into(chunk, &inputs, states)?;
+            let state = &mut states[0];
+            state.bytes += self.bytes_of(&inputs.1, chunk.len());
+            return self.charge_states(state, false);
         };
         let mut known = chunk.clone();
         if states[0].full {
@@ -4341,19 +4344,32 @@ impl PhysicalAggregate {
         let state = &mut states[0];
         if !state.full {
             state.bytes += self.bytes_of(&inputs.1, known.len());
-            let more = state.bytes.saturating_sub(state.reserved);
-            let granted = match &self.spill {
-                Some(spill) => spill.memory.try_grow(more),
-                None => temporary::current().try_reserve(MemoryTag::HashTable, more),
-            };
-            if granted {
-                state.reserved += more;
-                if let Some(spill) = &self.spill {
-                    spill.reserved.fetch_add(more, Ordering::Relaxed);
+            self.charge_states(state, true)?;
+        }
+        Ok(())
+    }
+
+    /// What the groups of `state` grew by is taken from the limit. When the aggregate may spill and gets a no, the
+    /// state is full, and the rows of new groups go to files from now on; otherwise it holds them past its part of
+    /// the limit, or fails with the out-of-memory error when the pool has no room for them.
+    fn charge_states(&self, state: &mut AggregateSinkState, may_spill: bool) -> Result<()> {
+        let more = state.bytes.saturating_sub(state.reserved);
+        if more == 0 {
+            return Ok(());
+        }
+        match &self.spill {
+            Some(spill) if may_spill => {
+                if !spill.memory.try_grow(more) {
+                    state.full = true;
+                    return Ok(());
                 }
-            } else {
-                state.full = true;
             }
+            Some(spill) => spill.memory.grow(more)?,
+            None => temporary::current().reserve(MemoryTag::HashTable, more)?,
+        }
+        state.reserved += more;
+        if let Some(spill) = &self.spill {
+            spill.reserved.fetch_add(more, Ordering::Relaxed);
         }
         Ok(())
     }
