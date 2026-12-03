@@ -56,7 +56,11 @@ fn stream(connection: &mut Connection, sql: &str) -> Streamed {
 fn gathered(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     (0..result.row_count())
-        .map(|row| (0..result.column_count()).map(|column| text(&result.value(column, row))).collect())
+        .map(|row| {
+            (0..result.column_count())
+                .map(|column| text(&result.value(column, row)))
+                .collect()
+        })
         .collect()
 }
 
@@ -173,6 +177,36 @@ fn an_error_from_the_reader_stops_the_query() {
     assert!(started.elapsed() < Duration::from_secs(30));
     // the connection goes on
     assert_eq!(gathered(&mut connection, "SELECT 1 + 1"), [["2"]]);
+}
+
+#[test]
+fn a_reader_that_stops_leaves_its_transaction_going() {
+    let (_database, mut connection) = connect(4);
+    connection
+        .query("CREATE TABLE t (x INTEGER); BEGIN; INSERT INTO t VALUES (1)")
+        .unwrap();
+    let mut chunks = 0;
+    connection
+        .query_stream("SELECT i FROM range(1000000000000) t(i)", |item| {
+            if let StreamItem::Chunk(_) = item {
+                chunks += 1;
+                if chunks == 2 {
+                    return Err(pintail::Error::new(ErrorKind::Interrupt, "closed"));
+                }
+            }
+            Ok(())
+        })
+        .expect_err("the reader stopped");
+    // closing a result is not a failed statement (C++ `CleanupInternal` with `invalidate_transaction = false`)
+    assert_eq!(gathered(&mut connection, "SELECT count(*) FROM t"), [["1"]]);
+    connection.query("INSERT INTO t VALUES (2); COMMIT").unwrap();
+    assert_eq!(gathered(&mut connection, "SELECT sum(x) FROM t"), [["3"]]);
+    // an error of the query itself still ends the transaction
+    connection.query("BEGIN").unwrap();
+    let failed = connection.query_stream("SELECT 1 / 0 = x::VARCHAR::INTEGER FROM (SELECT 'a' AS x)", |_| Ok(()));
+    assert!(failed.is_err());
+    assert!(connection.query("SELECT 1").is_err());
+    connection.query("ROLLBACK").unwrap();
 }
 
 #[test]

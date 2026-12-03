@@ -5,9 +5,9 @@
 //! collector sends each chunk through a bounded channel, and a reader that falls behind blocks the threads that
 //! produce rows until it catches up.
 
-use pintail_common::{Error, ErrorKind, Result};
 use pintail_common::types::LogicalType;
 use pintail_common::vector::DataChunk;
+use pintail_common::{Error, ErrorKind, Result};
 use std::sync::mpsc;
 
 /// How many chunks a stream holds for its reader before the query waits (`BufferedData::BUFFER_SIZE`, in chunks).
@@ -17,8 +17,20 @@ pub const STREAM_BUFFER_CHUNKS: usize = 4;
 /// time, in the order the query gives them.
 #[derive(Debug)]
 pub enum StreamItem {
-    Columns { names: Vec<String>, types: Vec<LogicalType> },
+    Columns {
+        names: Vec<String>,
+        types: Vec<LogicalType>,
+    },
     Chunk(DataChunk),
+}
+
+/// The error of a streaming query whose reader stopped reading.
+const READER_STOPPED: &str = "The reader of the query result stopped reading";
+
+/// Whether `error` is that of a streaming query whose reader stopped: the result was closed, not the query failed.
+/// It leaves the transaction as it was, as C++ cleans up a closed stream with `invalidate_transaction = false`.
+pub fn is_reader_stopped(error: &Error) -> bool {
+    error.kind == ErrorKind::Interrupt && error.message == READER_STOPPED
 }
 
 /// Where a streaming query sends its result.
@@ -37,6 +49,6 @@ impl ResultSender {
     pub fn send(&self, item: StreamItem) -> Result<()> {
         self.0
             .send(item)
-            .map_err(|_| Error::new(ErrorKind::Interrupt, "The reader of the query result stopped reading"))
+            .map_err(|_| Error::new(ErrorKind::Interrupt, READER_STOPPED))
     }
 }

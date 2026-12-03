@@ -981,7 +981,9 @@ impl Pipeline<'_> {
         };
         workers::scoped(threads.min(morsels), |_| {
             let run = || {
-                interrupt::with_state(interrupt.clone(), || temporary::with_memory(Arc::clone(&memory), worker))
+                interrupt::with_state(interrupt.clone(), || {
+                    temporary::with_memory(Arc::clone(&memory), worker)
+                })
             };
             if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
                 failed.store(true, Ordering::Relaxed);

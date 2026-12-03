@@ -264,8 +264,10 @@ async fn prepared_statements_bind_parameters_and_return_binary_values() {
     assert!(!row.get::<_, bool>(3));
     assert_eq!(row.get::<_, i16>(4), 7);
     assert_eq!(row.get::<_, &[u8]>(5), b"ab");
-    // types without their own Postgres type yet come as their text
-    assert_eq!(row.get::<_, &str>(6), "2024-01-08");
+    assert_eq!(
+        row.get::<_, chrono::NaiveDate>(6),
+        chrono::NaiveDate::from_ymd_opt(2024, 1, 8).unwrap()
+    );
     assert_eq!(rows[1].get::<_, i64>(0), 9);
 
     let changed = client
@@ -842,4 +844,210 @@ async fn sigterm_stops_the_server_binary_cleanly() {
     let file = dir.0.join("sales.db");
     assert!(wal_is_empty(&file));
     assert_eq!(rows_in_file(&file, "SELECT answer FROM kept"), ["42"]);
+}
+
+/// A binary NUMERIC as its unscaled value and scale, decoded here apart from the server's encoder.
+#[derive(Debug, PartialEq)]
+struct Numeric(i128, i16);
+
+impl<'a> postgres_types::FromSql<'a> for Numeric {
+    fn from_sql(_: &postgres_types::Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = |at: usize| i16::from_be_bytes([raw[at], raw[at + 1]]);
+        let (count, weight, sign, scale) = (word(0), word(2), word(4) as u16, word(6));
+        let mut unscaled = 0i128;
+        // digit i is worth 10000^(weight - i); scaled by 10^scale
+        for i in 0..count {
+            let exponent = 4 * (i32::from(weight) - i32::from(i)) + i32::from(scale);
+            let digit = i128::from(word(8 + 2 * i as usize));
+            unscaled += if exponent >= 0 {
+                digit * 10i128.pow(exponent as u32)
+            } else {
+                digit / 10i128.pow((-exponent) as u32)
+            };
+        }
+        Ok(Numeric(if sign == 0x4000 { -unscaled } else { unscaled }, scale))
+    }
+
+    fn accepts(ty: &postgres_types::Type) -> bool {
+        *ty == postgres_types::Type::NUMERIC
+    }
+}
+
+/// A binary INTERVAL: months, days, microseconds.
+#[derive(Debug, PartialEq)]
+struct PgInterval(i32, i32, i64);
+
+impl<'a> postgres_types::FromSql<'a> for PgInterval {
+    fn from_sql(_: &postgres_types::Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let micros = i64::from_be_bytes(raw[..8].try_into()?);
+        let days = i32::from_be_bytes(raw[8..12].try_into()?);
+        let months = i32::from_be_bytes(raw[12..16].try_into()?);
+        Ok(PgInterval(months, days, micros))
+    }
+
+    fn accepts(ty: &postgres_types::Type) -> bool {
+        *ty == postgres_types::Type::INTERVAL
+    }
+}
+
+#[tokio::test]
+async fn dates_times_decimals_and_uuids_have_their_postgres_types() {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    use postgres_types::Type;
+    let address = start().await;
+    let client = connect(address).await;
+    let select = "SELECT DATE '2024-02-29' AS d, TIME '12:34:56.789' AS t, \
+                  TIMESTAMP '2024-01-01 10:00:00.5' AS ts, TIMESTAMPTZ '2024-01-01 10:00:00+00' AS tz, \
+                  INTERVAL '1 year 2 months 3 days 04:05:06' AS iv, 123.45::DECIMAL(10,2) AS dec, \
+                  -0.0000000001::DECIMAL(38,10) AS wide, 170141183460469231731687303715884105727::HUGEINT AS huge, \
+                  18446744073709551615::UBIGINT AS ubig, '01234567-89ab-cdef-0123-456789abcdef'::UUID AS id, \
+                  TIMESTAMP_NS '2024-01-01 00:00:00.123456789' AS ns, [1, 2] AS list";
+    let statement = client.prepare(select).await.unwrap();
+    let types: Vec<Type> = statement.columns().iter().map(|c| c.type_().clone()).collect();
+    assert_eq!(
+        types,
+        [
+            Type::DATE,
+            Type::TIME,
+            Type::TIMESTAMP,
+            Type::TIMESTAMPTZ,
+            Type::INTERVAL,
+            Type::NUMERIC,
+            Type::NUMERIC,
+            Type::NUMERIC,
+            Type::NUMERIC,
+            Type::UUID,
+            Type::TIMESTAMP,
+            Type::TEXT
+        ]
+    );
+    let row = client.query_one(&statement, &[]).await.unwrap();
+    assert_eq!(
+        row.get::<_, NaiveDate>(0),
+        NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+    );
+    assert_eq!(
+        row.get::<_, NaiveTime>(1),
+        NaiveTime::from_hms_milli_opt(12, 34, 56, 789).unwrap()
+    );
+    let ts = NaiveDate::from_ymd_opt(2024, 1, 1)
+        .unwrap()
+        .and_hms_milli_opt(10, 0, 0, 500)
+        .unwrap();
+    assert_eq!(row.get::<_, NaiveDateTime>(2), ts);
+    assert_eq!(row.get::<_, DateTime<Utc>>(3).to_rfc3339(), "2024-01-01T10:00:00+00:00");
+    assert_eq!(row.get::<_, PgInterval>(4), PgInterval(14, 3, 14_706_000_000));
+    assert_eq!(row.get::<_, Numeric>(5), Numeric(12_345, 2));
+    assert_eq!(row.get::<_, Numeric>(6), Numeric(-1, 10));
+    assert_eq!(row.get::<_, Numeric>(7), Numeric(i128::MAX, 0));
+    assert_eq!(row.get::<_, Numeric>(8), Numeric(i128::from(u64::MAX), 0));
+    assert_eq!(
+        row.get::<_, uuid::Uuid>(9).to_string(),
+        "01234567-89ab-cdef-0123-456789abcdef"
+    );
+    assert_eq!(
+        row.get::<_, NaiveDateTime>(10).and_utc().timestamp_subsec_micros(),
+        123_456
+    );
+    assert_eq!(row.get::<_, &str>(11), "[1, 2]");
+
+    // the same values in text, as Postgres prints them
+    let text = simple_rows(&client, select).await;
+    let expected = [
+        "2024-02-29",
+        "12:34:56.789",
+        "2024-01-01 10:00:00.5",
+        "2024-01-01 10:00:00+00",
+        "1 year 2 mons 3 days 04:05:06",
+        "123.45",
+        "-0.0000000001",
+        "170141183460469231731687303715884105727",
+        "18446744073709551615",
+        "01234567-89ab-cdef-0123-456789abcdef",
+        "2024-01-01 00:00:00.123456",
+        "[1, 2]",
+    ];
+    assert_eq!(text[0], expected.map(|value| Some(value.to_string())));
+    assert_eq!(
+        simple_rows(
+            &client,
+            "SELECT 'infinity'::DATE, '-infinity'::TIMESTAMP, DATE '0044-03-15 (BC)', NULL::DATE"
+        )
+        .await,
+        [[
+            Some("infinity".to_string()),
+            Some("-infinity".to_string()),
+            Some("0044-03-15 BC".to_string()),
+            None
+        ]]
+    );
+}
+
+#[tokio::test]
+async fn date_time_and_uuid_parameters_come_in_binary() {
+    use chrono::{NaiveDate, NaiveDateTime};
+    let address = start().await;
+    let client = connect(address).await;
+    let day = NaiveDate::from_ymd_opt(1999, 12, 31).unwrap();
+    let moment: NaiveDateTime = day.and_hms_micro_opt(23, 59, 59, 999_999).unwrap();
+    let id = uuid::Uuid::parse_str("ffffffff-0000-4000-8000-000000000001").unwrap();
+    let row = client
+        .query_one(
+            "SELECT $1::DATE + 1 AS next, $2::TIMESTAMP + INTERVAL 1 MICROSECOND AS later, $3::UUID::VARCHAR AS id",
+            &[&day, &moment, &id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, NaiveDate>(0), NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+    assert_eq!(
+        row.get::<_, NaiveDateTime>(1),
+        NaiveDate::from_ymd_opt(2000, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+    );
+    assert_eq!(row.get::<_, &str>(2), "ffffffff-0000-4000-8000-000000000001");
+}
+
+#[tokio::test]
+async fn execute_with_max_rows_sends_a_result_in_parts() {
+    let address = start().await;
+    let mut client = connect(address).await;
+    let transaction = client.transaction().await.unwrap();
+    let statement = transaction.prepare("SELECT i FROM range(100000) t(i)").await.unwrap();
+    let portal = transaction.bind(&statement, &[]).await.unwrap();
+    let mut seen = Vec::new();
+    let mut parts = 0;
+    loop {
+        let rows = transaction.query_portal(&portal, 30_000).await.unwrap();
+        parts += 1;
+        let done = rows.len() < 30_000;
+        seen.extend(rows.iter().map(|row| row.get::<_, i64>(0)));
+        if done {
+            break;
+        }
+    }
+    assert_eq!(parts, 4);
+    assert_eq!(seen, (0..100_000).collect::<Vec<i64>>());
+
+    // a statement while a portal is suspended closes the portal's result rather than waiting on it
+    let open = transaction.bind(&statement, &[]).await.unwrap();
+    assert_eq!(transaction.query_portal(&open, 10).await.unwrap().len(), 10);
+    let other = tokio::time::timeout(Duration::from_secs(20), transaction.query_one("SELECT 7::INTEGER", &[]))
+        .await
+        .expect("a statement after a suspended portal runs")
+        .unwrap();
+    assert_eq!(other.get::<_, i32>(0), 7);
+    let closed = transaction.query_portal(&open, 10).await.unwrap_err();
+    assert_eq!(sqlstate(&closed), "34000", "{closed:?}");
+    // closing the portal's result ended no transaction: the statements after it run, and COMMIT commits
+    transaction
+        .batch_execute("CREATE TABLE kept (x INTEGER); INSERT INTO kept VALUES (1)")
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(
+        simple_rows(&client, "SELECT count(*) FROM kept").await,
+        [[Some("1".to_string())]]
+    );
 }

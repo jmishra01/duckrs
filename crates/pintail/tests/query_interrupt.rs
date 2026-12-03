@@ -60,7 +60,9 @@ fn interrupt_while_idle_in_a_transaction_stops_its_next_statement() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
     connection.query("BEGIN").unwrap();
-    connection.query("CREATE TABLE t AS SELECT * FROM range(10) r(i)").unwrap();
+    connection
+        .query("CREATE TABLE t AS SELECT * FROM range(10) r(i)")
+        .unwrap();
     connection.interrupt_handle().interrupt();
     let error = connection
         .query("SELECT sum(i) FROM t")

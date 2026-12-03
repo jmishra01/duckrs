@@ -10,6 +10,7 @@ pub mod config;
 mod encode;
 pub mod http;
 pub mod metrics;
+mod pgtypes;
 mod session;
 mod tls;
 
