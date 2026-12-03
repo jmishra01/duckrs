@@ -8,12 +8,15 @@
 
 pub mod config;
 mod encode;
+pub mod http;
+pub mod metrics;
 mod session;
 mod tls;
 
 pub use config::Config;
 
 use futures::Sink;
+use metrics::{Metrics, QueryOutcome, Refusal};
 use pgwire::api::ClientInfo;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
@@ -27,8 +30,9 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pintail::{Database, InterruptHandle};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
@@ -46,6 +50,10 @@ pub struct Server {
     connections: Arc<Semaphore>,
     /// a permit per running query (`limits.max_running_queries`)
     queries: Arc<Semaphore>,
+    metrics: Metrics,
+    started: Instant,
+    /// whether `serve` takes clients
+    serving: AtomicBool,
 }
 
 impl Debug for Server {
@@ -75,6 +83,9 @@ impl Server {
             sessions: Mutex::default(),
             connections: Arc::new(Semaphore::new(config.limits.max_connections)),
             queries: Arc::new(Semaphore::new(config.limits.max_running_queries)),
+            metrics: Metrics::default(),
+            started: Instant::now(),
+            serving: AtomicBool::new(false),
             config,
         }))
     }
@@ -85,8 +96,18 @@ impl Server {
 
     /// Serves the clients `listener` accepts, until the task is dropped.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        /// `serving` is true while the loop runs, also when the task is dropped mid-way
+        struct Serving<'a>(&'a AtomicBool);
+        impl Drop for Serving<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        self.serving.store(true, Ordering::Relaxed);
+        let _serving = Serving(&self.serving);
         loop {
             let (socket, _) = listener.accept().await?;
+            self.metrics.connection();
             let handlers = Handlers::new(self.clone());
             let tls = self.tls.as_ref().map(|(acceptor, _)| acceptor.clone());
             tokio::spawn(async move {
@@ -148,17 +169,54 @@ impl Server {
     /// Waits for a query's turn, at most `limits.queue_timeout_ms`; the permit lets it run until it is dropped.
     async fn query_permit(&self) -> PgWireResult<OwnedSemaphorePermit> {
         let wait = Duration::from_millis(self.config.limits.queue_timeout_ms);
-        match tokio::time::timeout(wait, self.queries.clone().acquire_owned()).await {
+        let queued = self.metrics.queued();
+        let permit = tokio::time::timeout(wait, self.queries.clone().acquire_owned()).await;
+        drop(queued);
+        match permit {
             Ok(Ok(permit)) => Ok(permit),
-            _ => Err(encode::query_error(
-                "53000",
-                format!(
-                    "too many queries are running: waited {} ms for one to end (limits.max_running_queries = {})",
-                    wait.as_millis(),
-                    self.config.limits.max_running_queries
-                ),
-            )),
+            _ => Err({
+                self.metrics.query(QueryOutcome::Rejected, None);
+                encode::query_error(
+                    "53000",
+                    format!(
+                        "too many queries are running: waited {} ms for one to end (limits.max_running_queries = {})",
+                        wait.as_millis(),
+                        self.config.limits.max_running_queries
+                    ),
+                )
+            }),
         }
+    }
+
+    /// The server's counters.
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// Whether the server takes clients: `/readyz` of the HTTP listener. `Err` says why not.
+    pub fn readiness(&self) -> Result<(), String> {
+        if !self.serving.load(Ordering::Relaxed) {
+            return Err("not listening for clients".into());
+        }
+        if let Some(dir) = &self.config.data_dir
+            && !dir.is_dir()
+        {
+            return Err(format!("data_dir {} is not a directory", dir.display()));
+        }
+        Ok(())
+    }
+
+    /// `/metrics` of the HTTP listener: the counters, and the gauges read now.
+    pub fn render_metrics(&self) -> String {
+        let limits = &self.config.limits;
+        self.metrics.render(&metrics::Gauges {
+            sessions: limits.max_connections - self.connections.available_permits(),
+            max_connections: limits.max_connections,
+            running: limits.max_running_queries - self.queries.available_permits(),
+            max_running_queries: limits.max_running_queries,
+            databases: lock(&self.databases).len(),
+            uptime: self.started.elapsed(),
+        })
     }
 
     fn register_session(&self, key: (i32, Vec<u8>), interrupt: InterruptHandle) {
@@ -284,17 +342,16 @@ impl StartupHandler for Startup {
     {
         if let PgWireFrontendMessage::Startup(_) = &message {
             if !client.is_secure() && !self.server.config.plaintext {
+                self.server.metrics.refused(Refusal::NoTls);
                 return Err(encode::server_error(
                     "28000",
                     "this server takes only connections with TLS (sslmode=require)",
                 ));
             }
-            let permit = self
-                .server
-                .connections
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| encode::server_error("53300", "sorry, too many clients already"))?;
+            let permit = self.server.connections.clone().try_acquire_owned().map_err(|_| {
+                self.server.metrics.refused(Refusal::TooMany);
+                encode::server_error("53300", "sorry, too many clients already")
+            })?;
             self.session.hold_connection(permit);
         }
         self.sasl.on_startup(client, message).await

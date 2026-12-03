@@ -2,6 +2,7 @@
 //! cancel requests.
 
 use crate::encode;
+use crate::metrics::QueryOutcome;
 use crate::{Server, lock};
 use futures::{Sink, StreamExt, stream};
 use pgwire::api::portal::{Format, Portal};
@@ -12,9 +13,10 @@ use pgwire::api::store::PortalStore;
 use pgwire::api::{ClientInfo, ClientPortalStore, Type};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::data::DataRow;
 use pintail::{
-    Connection, DataChunk, LogicalType, PreparedStatement, QueryResult, StatementReturnType, StatementType, StreamItem,
-    Value,
+    Connection, DataChunk, ErrorKind, LogicalType, PreparedStatement, QueryResult, StatementReturnType, StatementType,
+    StreamItem, Value,
 };
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -175,13 +177,22 @@ fn outcome(
     }
 }
 
-fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
+/// The rows of `chunk` as `DataRow`s, counted as sent.
+fn encoded(server: &Server, chunk: &mut DataChunk, schema: &Arc<Vec<FieldInfo>>) -> PgWireResult<Vec<DataRow>> {
+    let rows = encode::rows(chunk, schema)?;
+    server
+        .metrics()
+        .sent(rows.len(), rows.iter().map(|row| row.data.len()).sum());
+    Ok(rows)
+}
+
+fn response(server: &Server, outcome: Outcome, format: &Format) -> PgWireResult<Response> {
     Ok(match outcome {
         Outcome::Rows { names, types, chunks } => {
             let schema = Arc::new(encode::fields(&names, &types, format));
             let mut rows = Vec::new();
             for mut chunk in chunks {
-                rows.extend(encode::rows(&mut chunk, &schema)?.into_iter().map(Ok));
+                rows.extend(encoded(server, &mut chunk, &schema)?.into_iter().map(Ok));
             }
             Response::Query(QueryResponse::new(schema, stream::iter(rows)))
         }
@@ -217,45 +228,62 @@ fn response(outcome: Outcome, format: &Format) -> PgWireResult<Response> {
 
 /// Runs `job` on a blocking thread with the session's connection, once `limits.max_running_queries` lets it, and
 /// gives back the messages it sends. The job keeps its turn until it ends, so a query whose rows stream keeps it
-/// until the client has them all.
+/// until the client has them all. It gives back the kind of the error that ended it, if one did, for the metrics.
 async fn run_blocking(
     open: &Arc<Open>,
-    job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) + Send + 'static,
+    job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) -> Option<ErrorKind> + Send + 'static,
 ) -> PgWireResult<mpsc::Receiver<Message>> {
     let permit = open.server.query_permit().await?;
     let (sender, receiver) = mpsc::channel(MESSAGE_BUFFER);
     let connection = open.connection.clone();
+    let server = open.server.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut connection = lock(&connection);
-        job(&mut connection, &sender);
+        let started = std::time::Instant::now();
+        let error = job(&mut connection, &sender);
+        server.metrics().query(QueryOutcome::of(error), Some(started.elapsed()));
     });
     Ok(receiver)
 }
 
-/// Streams the result of `run` to `sender`, then its end.
+/// Streams the result of `run` to `sender`, then its end; gives back the kind of its error.
 fn stream_to(
     connection: &mut Connection,
     sender: &mpsc::Sender<Message>,
     run: impl FnOnce(&mut Connection, &mut dyn FnMut(StreamItem) -> pintail::Result<()>) -> pintail::Result<()>,
-) {
+) -> Option<ErrorKind> {
     let result = run(connection, &mut |item| {
         sender
             .blocking_send(Message::Item(item))
             .map_err(|_| pintail::Error::new(pintail::ErrorKind::Interrupt, "the client stopped reading the result"))
     });
+    let error = result.as_ref().err().map(|error| error.kind);
     let _ = sender.blocking_send(Message::End(result));
+    error
+}
+
+/// The kind of the error of a statement that failed.
+fn failure(outcome: &Outcome) -> Option<ErrorKind> {
+    match outcome {
+        Outcome::Failed(error) => Some(error.kind),
+        _ => None,
+    }
 }
 
 /// The responses of the messages `receiver` gives: those of the statements that ran to their end, then the
 /// streaming one, whose rows go to the client as the query gives them.
-async fn responses(mut receiver: mpsc::Receiver<Message>, format: &Format) -> PgWireResult<Vec<Response>> {
+async fn responses(
+    server: Arc<Server>,
+    mut receiver: mpsc::Receiver<Message>,
+    format: &Format,
+) -> PgWireResult<Vec<Response>> {
     let mut responses = Vec::new();
     while let Some(message) = receiver.recv().await {
         match message {
             Message::Outcome(outcome) => {
                 let failed = matches!(outcome, Outcome::Failed(_));
-                responses.push(response(outcome, format)?);
+                responses.push(response(&server, outcome, format)?);
                 if failed {
                     break;
                 }
@@ -264,7 +292,7 @@ async fn responses(mut receiver: mpsc::Receiver<Message>, format: &Format) -> Pg
                 let schema = Arc::new(encode::fields(&names, &types, format));
                 responses.push(Response::Query(QueryResponse::new(
                     schema.clone(),
-                    rows(receiver, schema),
+                    rows(server, receiver, schema),
                 )));
                 break;
             }
@@ -281,16 +309,18 @@ async fn responses(mut receiver: mpsc::Receiver<Message>, format: &Format) -> Pg
 
 /// The rows of a streaming result, as the query gives them; its error, if it fails, ends them.
 fn rows(
+    server: Arc<Server>,
     receiver: mpsc::Receiver<Message>,
     schema: Arc<Vec<FieldInfo>>,
-) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send {
+) -> impl futures::Stream<Item = PgWireResult<DataRow>> + Send {
     stream::unfold(Some(receiver), move |receiver| {
         let schema = schema.clone();
+        let server = server.clone();
         async move {
             let mut receiver = receiver?;
             match receiver.recv().await {
                 Some(Message::Item(StreamItem::Chunk(mut chunk))) => {
-                    let rows = match encode::rows(&mut chunk, &schema) {
+                    let rows = match encoded(&server, &mut chunk, &schema) {
                         Ok(rows) => rows.into_iter().map(Ok).collect(),
                         Err(error) => vec![Err(error)],
                     };
@@ -319,8 +349,9 @@ impl SimpleQueryHandler for Session {
             let statements = match connection.extract_statements(&sql) {
                 Ok(statements) => statements,
                 Err(error) => {
+                    let kind = error.kind;
                     let _ = sender.blocking_send(Message::Outcome(Outcome::Failed(error)));
-                    return;
+                    return Some(kind);
                 }
             };
             let last = statements.len().saturating_sub(1);
@@ -329,20 +360,25 @@ impl SimpleQueryHandler for Session {
                 let returns_rows = properties.is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
                 // the last query streams its rows; the statements before it run to their end first
                 if index == last && returns_rows {
-                    stream_to(connection, sender, |connection, on_item| {
+                    return stream_to(connection, sender, |connection, on_item| {
                         connection.query_stream(text, on_item)
                     });
-                    return;
                 }
                 let outcome = outcome(text, properties, connection.query(text));
-                let failed = matches!(outcome, Outcome::Failed(_));
-                if sender.blocking_send(Message::Outcome(outcome)).is_err() || failed {
-                    return;
+                let failed = failure(&outcome);
+                if failed.is_some() {
+                    let _ = sender.blocking_send(Message::Outcome(outcome));
+                    return failed;
+                }
+                if sender.blocking_send(Message::Outcome(outcome)).is_err() {
+                    // the client went: the statements after this one don't run
+                    return None;
                 }
             }
+            None
         })
         .await?;
-        responses(receiver, &encode::text_format()).await
+        responses(open.server.clone(), receiver, &encode::text_format()).await
     }
 }
 
@@ -462,10 +498,9 @@ impl ExtendedQueryHandler for Session {
                 .is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
             let outcome = match &statement.prepared {
                 Some(prepared) if returns_rows => {
-                    stream_to(connection, sender, |connection, on_item| {
+                    return stream_to(connection, sender, |connection, on_item| {
                         connection.execute_stream(prepared, &values, on_item)
                     });
-                    return;
                 }
                 Some(prepared) => outcome(
                     &statement.sql,
@@ -474,10 +509,12 @@ impl ExtendedQueryHandler for Session {
                 ),
                 None => outcome(&statement.sql, statement.properties, connection.query(&statement.sql)),
             };
+            let failed = failure(&outcome);
             let _ = sender.blocking_send(Message::Outcome(outcome));
+            failed
         })
         .await?;
-        let mut responses = responses(receiver, &format).await?;
+        let mut responses = responses(open.server.clone(), receiver, &format).await?;
         Ok(responses.pop().unwrap_or(Response::EmptyQuery))
     }
 }

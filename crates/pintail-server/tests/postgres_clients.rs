@@ -23,6 +23,7 @@ fn test_config() -> Config {
         tls: None,
         plaintext: true,
         limits: Limits::default(),
+        http: None,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),
@@ -34,11 +35,47 @@ fn test_config() -> Config {
 
 /// A server of `config`, and the address it listens on.
 async fn start_with(config: Config) -> SocketAddr {
+    start_server(config).await.1
+}
+
+async fn start_server(config: Config) -> (Arc<Server>, SocketAddr) {
     config.check().unwrap();
     let listener = tokio::net::TcpListener::bind(config.listen).await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(Server::new(config).unwrap().serve(listener));
+    let server = Server::new(config).unwrap();
+    tokio::spawn(server.clone().serve(listener));
+    (server, address)
+}
+
+/// The HTTP listener of `server` on a free port, and its address.
+async fn start_http(server: &Arc<Server>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(pintail_server::http::serve(server.clone(), listener));
     address
+}
+
+/// The status and body of an HTTP request of `method` to `path`.
+async fn http(address: SocketAddr, method: &str, path: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket
+        .write_all(format!("{method} {path} HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = response.split_once("\r\n\r\n").unwrap().1.to_string();
+    (status, body)
+}
+
+/// The value of the sample `name` (with its labels) in a Prometheus text.
+fn sample(metrics: &str, name: &str) -> f64 {
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in\n{metrics}"))
 }
 
 async fn start() -> SocketAddr {
@@ -478,4 +515,117 @@ async fn database_limits_become_its_settings() {
         "{memory:?}"
     );
     assert!(client.simple_query("SET threads = 8").await.is_err());
+}
+
+#[tokio::test]
+async fn health_and_readiness_answer_over_http() {
+    let server = Server::new(test_config()).unwrap();
+    let http_address = start_http(&server).await;
+    assert_eq!(http(http_address, "GET", "/healthz").await, (200, "ok\n".to_string()));
+    // not ready until it takes clients
+    let (status, body) = http(http_address, "GET", "/readyz").await;
+    assert_eq!(status, 503);
+    assert!(body.contains("not listening"), "{body}");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serving = tokio::spawn(server.clone().serve(listener));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        http(http_address, "GET", "/readyz?verbose").await,
+        (200, "ready\n".to_string())
+    );
+    assert_eq!(http(http_address, "HEAD", "/readyz").await, (200, String::new()));
+    assert_eq!(http(http_address, "GET", "/nope").await.0, 404);
+    assert_eq!(http(http_address, "POST", "/metrics").await.0, 405);
+    // a stopped server is not ready again
+    serving.abort();
+    let _ = serving.await;
+    assert_eq!(http(http_address, "GET", "/readyz").await.0, 503);
+}
+
+#[tokio::test]
+async fn metrics_count_sessions_queries_and_results() {
+    let mut config = test_config();
+    config.limits.statement_timeout_ms = 300;
+    let (server, address) = start_server(config).await;
+    let http_address = start_http(&server).await;
+    let client = connect(address).await;
+    let rows = client
+        .query("SELECT i, 'row ' || i FROM range(1000) t(i)", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1000);
+    assert_eq!(simple_rows(&client, "SELECT 1").await.len(), 1);
+    assert!(client.simple_query("SELECT * FROM missing").await.is_err());
+    assert!(
+        client
+            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
+            .await
+            .is_err()
+    );
+    let (status, metrics) = http(http_address, "GET", "/metrics").await;
+    assert_eq!(status, 200);
+    assert_eq!(sample(&metrics, "pintail_sessions"), 1.0);
+    assert_eq!(sample(&metrics, "pintail_databases_open"), 1.0);
+    assert_eq!(sample(&metrics, "pintail_queries_running"), 0.0);
+    assert_eq!(sample(&metrics, "pintail_queries_total{outcome=\"error\"}"), 1.0);
+    assert_eq!(sample(&metrics, "pintail_queries_total{outcome=\"interrupted\"}"), 1.0);
+    // the prepared statement, `SELECT 1`, and the queries tokio-postgres runs itself to learn types
+    assert!(sample(&metrics, "pintail_queries_total{outcome=\"ok\"}") >= 2.0);
+    assert!(sample(&metrics, "pintail_result_rows_total") >= 1001.0);
+    assert!(sample(&metrics, "pintail_result_bytes_total") > 1000.0 * 8.0);
+    assert!(sample(&metrics, "pintail_query_duration_seconds_sum") >= 0.3);
+    assert!(sample(&metrics, "pintail_query_duration_seconds_count") >= 4.0);
+    assert_eq!(sample(&metrics, "pintail_connections_total"), 1.0);
+    drop(client);
+    // the session's place comes back when the client goes
+    let started = Instant::now();
+    while sample(&server.render_metrics(), "pintail_sessions") != 0.0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the session stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn metrics_count_refused_clients_and_rejected_queries() {
+    let mut config = test_config();
+    config.tls = Some(test_tls());
+    config.plaintext = false;
+    config.limits.max_connections = 2;
+    config.limits.max_running_queries = 1;
+    config.limits.queue_timeout_ms = 200;
+    let (server, address) = start_server(config).await;
+    assert!(connect_as(address, "alice", PASSWORD, "sales").await.is_err());
+    let busy = connect_tls(address, "require").await.unwrap();
+    let other = connect_tls(address, "require").await.unwrap();
+    assert!(connect_tls(address, "require").await.is_err());
+    let cancel = busy.cancel_token();
+    let long = tokio::spawn(async move {
+        busy.simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
+            .await
+            .is_err()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let queued = tokio::spawn(async move { other.simple_query("SELECT 1").await.is_err() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let metrics = server.render_metrics();
+    assert_eq!(sample(&metrics, "pintail_queries_running"), 1.0);
+    assert_eq!(sample(&metrics, "pintail_queries_queued"), 1.0);
+    assert!(queued.await.unwrap());
+    // a cancel goes the way its connection went: over TLS
+    cancel.cancel_query(tls_connector()).await.unwrap();
+    assert!(long.await.unwrap());
+    let metrics = server.render_metrics();
+    assert_eq!(
+        sample(&metrics, "pintail_connections_refused_total{reason=\"no_tls\"}"),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &metrics,
+            "pintail_connections_refused_total{reason=\"max_connections\"}"
+        ),
+        1.0
+    );
+    assert_eq!(sample(&metrics, "pintail_queries_total{outcome=\"rejected\"}"), 1.0);
+    assert_eq!(sample(&metrics, "pintail_queries_queued"), 0.0);
 }
