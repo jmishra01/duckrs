@@ -30,8 +30,8 @@ COPY crates/pintail-server/docker/pintail-server.toml /etc/pintail/pintail-serve
 USER pintail
 WORKDIR /var/lib/pintail
 VOLUME /var/lib/pintail
-# Postgres clients, and /healthz, /readyz and /metrics
-EXPOSE 5432 9187
+# Postgres clients, /healthz, /readyz and /metrics, and Arrow Flight SQL when [flight] is on
+EXPOSE 5432 9187 31337
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 \
     CMD ["pintail-server", "healthcheck", "--config", "/etc/pintail/pintail-server.toml"]
 # what `docker stop` sends: the server stops taking clients, gives sessions shutdown_grace_ms, then checkpoints

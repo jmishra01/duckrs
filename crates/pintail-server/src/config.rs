@@ -41,6 +41,9 @@ pub struct Config {
     /// What the server logs, and how.
     #[serde(default)]
     pub log: Log,
+    /// The Arrow Flight SQL listener; none without the section.
+    #[serde(default)]
+    pub flight: Option<Flight>,
     /// Backups of the database files on a schedule; none without the section.
     #[serde(default)]
     pub backup: Option<Backup>,
@@ -76,6 +79,25 @@ pub struct Http {
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9187))
+}
+
+/// The `[flight]` section: where Arrow Flight SQL clients connect, with the TLS of `[tls]` when there is one, and how
+/// long a session may go unused before it is closed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flight {
+    #[serde(default = "default_flight_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_session_idle_secs")]
+    pub session_idle_secs: u64,
+}
+
+fn default_flight_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 31337))
+}
+
+fn default_session_idle_secs() -> u64 {
+    600
 }
 
 /// The `[backup]` section: every `interval_minutes`, each database file changed since its last backup is copied,
