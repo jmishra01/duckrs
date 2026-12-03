@@ -120,11 +120,11 @@ fn find_cascade(sets: &[BTreeSet<usize>]) -> Option<Vec<(usize, Option<usize>, b
     Some(levels)
 }
 
-fn column(binding: ColumnBinding, ty: &LogicalType) -> BoundExpr {
+pub(super) fn column(binding: ColumnBinding, ty: &LogicalType) -> BoundExpr {
     BoundExpr::column_ref(binding, ty.clone(), "")
 }
 
-fn rebind(expr: &mut BoundExpr, map: &Replacements) {
+pub(super) fn rebind(expr: &mut BoundExpr, map: &Replacements) {
     expr.walk_mut(&mut |e| {
         if let BoundExprKind::ColumnRef { binding, depth: 0 } = &mut e.kind
             && let Some(new) = map.get(binding)
@@ -134,7 +134,7 @@ fn rebind(expr: &mut BoundExpr, map: &Replacements) {
     });
 }
 
-fn rebind_aggregate(aggregate: &mut BoundAggregate, map: &Replacements) {
+pub(super) fn rebind_aggregate(aggregate: &mut BoundAggregate, map: &Replacements) {
     for child in &mut aggregate.children {
         rebind(child, map);
     }
@@ -149,7 +149,7 @@ fn rebind_aggregate(aggregate: &mut BoundAggregate, map: &Replacements) {
     }
 }
 
-fn aggregate_operator(
+pub(super) fn aggregate_operator(
     group_index: usize,
     aggregate_index: usize,
     groupings_index: usize,
@@ -174,7 +174,7 @@ fn aggregate_operator(
 }
 
 /// `LogicalProjection::CreateIdentity`.
-fn identity(table_index: usize, child: LogicalOperator) -> LogicalOperator {
+pub(super) fn identity(table_index: usize, child: LogicalOperator) -> LogicalOperator {
     let expressions = child
         .column_bindings()
         .into_iter()
@@ -190,7 +190,7 @@ fn identity(table_index: usize, child: LogicalOperator) -> LogicalOperator {
     )
 }
 
-fn cte_ref(
+pub(super) fn cte_ref(
     table_index: usize,
     cte_index: usize,
     types: &[LogicalType],
