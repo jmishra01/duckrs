@@ -69,9 +69,11 @@ clients for free. Costs:
   `pg_catalog` compatibility layer; check how much of it Pintail has before promising tool support.
 
 **Arrow Flight SQL** second: results are already columnar. Phase 199 made `arrow_export.rs`
-convert a chunk's typed vectors to a record batch (`chunk_batch`; nested types still go value by
-value) and added `Connection::query_arrow_stream`, which gives a batch per chunk while the query
-runs.
+convert a chunk's typed vectors to a record batch (`chunk_batch`) and added
+`Connection::query_arrow_stream`, which gives a batch per chunk while the query runs. Since phase 212
+nested types are copied from their typed child vectors too (a list's or array's items, gathered only
+when they are not already in row order, a struct's children, a map's entries); only the types Arrow
+gets as text (UUID, BIT, ...) still go value by value.
 
 Flight SQL as built (phase 200, `[flight] listen`, `src/flight.rs`, on `tonic` with the `[tls]`
 certificate):
@@ -258,7 +260,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
