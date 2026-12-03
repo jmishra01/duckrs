@@ -168,7 +168,16 @@ Until then: cap result size with a setting, and return an error past it.
   the parameter values or the error message (they can hold personal data). Sessions log when
   they open and close; failed logins and refused clients log as warnings.
 - **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
-- **Backups:** `CHECKPOINT` + copy of the file, or `EXPORT DATABASE`, on a schedule.
+- **Backups:** `[backup]` with `dir`, `interval_minutes` (60) and `keep` (24). Each round, every
+  `<data_dir>/<name>.db` whose file or WAL changed since its last backup is copied to
+  `<dir>/<name>/<name>-<UTC start time>.db` by `ATTACH` + `COPY FROM DATABASE` on a connection of
+  the server's own: one statement, so a consistent snapshot while clients keep writing, and a file
+  that opens as it is. It is written as `.partial` and renamed when whole; the oldest beyond `keep`
+  are removed. With `enable_external_access` off only that connection may reach the file
+  (`pintail::Connection::allow_path`, which SQL cannot call), but while the copy runs the
+  database's own clients see it attached as `pintail_backup`. A round takes one query slot,
+  shutdown interrupts it, and `pintail_backups_total{outcome}` counts the backups. `dir` must be
+  outside `data_dir`, or a backup could be opened as a database.
 
 ## 9. Leaving room for later levels
 

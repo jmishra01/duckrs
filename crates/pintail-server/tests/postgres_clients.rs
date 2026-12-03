@@ -26,6 +26,7 @@ fn test_config() -> Config {
         http: None,
         shutdown_grace_ms: 5_000,
         log: Default::default(),
+        backup: None,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),
@@ -1354,4 +1355,101 @@ async fn metrics_have_the_memory_of_each_database() {
     assert!(metrics.contains("pintail_queries_running 1"), "{metrics}");
     cancel.cancel_query(NoTls).await.unwrap();
     assert!(long.await.unwrap());
+}
+
+/// `[backup]`: a round copies each changed database to a file of its own that opens with what was committed, skips
+/// one that has not changed, keeps the newest `keep`, and gives the clients no path to the backups.
+#[tokio::test]
+async fn backups_hold_the_data_and_only_the_newest_are_kept() {
+    let data = TempDir::new("backup-data");
+    let backups = TempDir::new("backup-files");
+    let mut config = test_config();
+    config.data_dir = Some(data.0.clone());
+    config.backup = Some(pintail_server::config::Backup {
+        dir: backups.0.clone(),
+        interval_minutes: 60,
+        keep: 2,
+    });
+    let (server, address) = start_server(config).await;
+    let http_address = start_http(&server).await;
+    let client = connect(address).await;
+    simple_rows(&client, "CREATE TABLE t AS SELECT range AS i FROM range(1000)").await;
+    let round = || {
+        let server = server.clone();
+        async move {
+            // a backup is named by its second, and a file written in that second counts as changed
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            tokio::task::spawn_blocking(move || server.back_up()).await.unwrap()
+        }
+    };
+    let first = round().await;
+    assert!(first.failed.is_empty(), "{first:?}");
+    assert_eq!(first.written.len(), 1, "{first:?}");
+    let (name, file) = &first.written[0];
+    assert_eq!(name, "sales");
+    assert_eq!(file.parent().unwrap(), backups.0.join("sales"));
+    assert_eq!(rows_in_file(file, "SELECT count(*) FROM t"), ["1000"]);
+    // the backup was attached for the copy only
+    assert_eq!(
+        simple_rows(
+            &client,
+            "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'pintail_backup'"
+        )
+        .await,
+        [[Some("0".to_string())]]
+    );
+    // nor can a client reach it by its path
+    let attach = format!("ATTACH '{}' AS stolen", file.display());
+    assert!(client.simple_query(&attach).await.is_err());
+
+    let unchanged = round().await;
+    assert!(unchanged.written.is_empty(), "{unchanged:?}");
+    assert_eq!(unchanged.unchanged, ["sales"]);
+
+    for rows in [10, 20] {
+        simple_rows(&client, &format!("INSERT INTO t SELECT range FROM range({rows})")).await;
+        let report = round().await;
+        assert_eq!(report.written.len(), 1, "{report:?}");
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(backups.0.join("sales"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter()
+            .all(|name| name.starts_with("sales-") && name.ends_with(".db")),
+        "{kept:?}"
+    );
+    let newest = backups.0.join("sales").join(&kept[1]);
+    assert_eq!(rows_in_file(&newest, "SELECT count(*) FROM t"), ["1030"]);
+    let (_, metrics) = http(http_address, "GET", "/metrics").await;
+    assert!(
+        metrics.contains("pintail_backups_total{outcome=\"ok\"} 3\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("pintail_backups_total{outcome=\"failed\"} 0\n"),
+        "{metrics}"
+    );
+}
+
+/// `[backup]` is refused without a data directory, or inside it.
+#[test]
+fn backup_needs_its_own_directory_outside_the_data() {
+    let backup = |dir: &str| {
+        Some(pintail_server::config::Backup {
+            dir: dir.into(),
+            interval_minutes: 60,
+            keep: 2,
+        })
+    };
+    let mut config = test_config();
+    config.backup = backup("/var/backups/pintail");
+    assert!(config.check().unwrap_err().contains("data_dir"));
+    config.data_dir = Some("/var/lib/pintail".into());
+    assert!(config.check().is_ok());
+    config.backup = backup("/var/lib/pintail/backups");
+    assert!(config.check().unwrap_err().contains("outside"));
 }
