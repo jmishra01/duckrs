@@ -6,6 +6,7 @@
 //! ([`pintail::Connection::query_stream`]), so a large result is never all in memory, and a Postgres cancel request
 //! interrupts the query through the connection's [`pintail::InterruptHandle`]. See `docs/PINTAIL_SERVER_DESIGN.md`.
 
+mod compat;
 pub mod config;
 mod encode;
 pub mod http;
@@ -89,7 +90,13 @@ impl Debug for Server {
 
 /// The settings a client may still change once the configuration is locked: those of its own session that
 /// reach neither the server's files nor its resources.
-const SESSION_SETTINGS: &[&str] = &["default_order", "default_null_order", "errors_as_json"];
+const SESSION_SETTINGS: &[&str] = &[
+    "default_order",
+    "default_null_order",
+    "errors_as_json",
+    "search_path",
+    "schema",
+];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -402,7 +409,7 @@ impl PgWireServerHandlers for Handlers {
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
         let mut parameters = DefaultServerParameterProvider::default();
         // clients parse this as a Postgres version; what PintailDB is goes after it
-        parameters.server_version = format!("16.0 (PintailDB {})", env!("CARGO_PKG_VERSION"));
+        parameters.server_version = format!("{} (PintailDB {})", compat::POSTGRES_VERSION, env!("CARGO_PKG_VERSION"));
         parameters.scram_iterations = config::SCRAM_ITERATIONS;
         let mut scram = ScramAuth::new(Arc::new(Users(self.server.clone())));
         scram.set_iterations(config::SCRAM_ITERATIONS);
