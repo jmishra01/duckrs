@@ -389,7 +389,8 @@ pub fn chunk_batch(chunk: &mut DataChunk, schema: &SchemaRef, types: &[LogicalTy
 }
 
 /// The first `rows` rows of `column` (of any vector type) as an array of [`arrow_type`]`(ty)`: from the typed
-/// data where [`typed_array`] or [`nested_array`] covers the type, else from the values.
+/// data where [`typed_array`] or [`nested_array`] covers the type, a type Arrow gets as text from the column cast
+/// to VARCHAR, and only what that cast refuses from the values.
 fn column_array(column: &Vector, ty: &LogicalType, rows: usize) -> Result<ArrayRef> {
     let flat;
     let column = if column.vector_type() == VectorType::Flat {
@@ -407,6 +408,13 @@ fn column_array(column: &Vector, ty: &LogicalType, rows: usize) -> Result<ArrayR
     }
     if let Some(array) = typed_array(column, ty, rows) {
         return Ok(array);
+    }
+    // the types Arrow gets as text (UUID, BIGNUM, ...): the column cast to VARCHAR at once, as a SQL CAST gives it
+    if ty.id() != LogicalTypeId::Varchar
+        && arrow_type(ty) == DataType::Utf8
+        && let Ok(text) = crate::cast_vector(column, &LogicalType::VARCHAR, rows)
+    {
+        return column_array(&text, &LogicalType::VARCHAR, rows);
     }
     let values: Vec<Value> = (0..rows).map(|row| column.get_value(row)).collect();
     arrow_array(ty, &values.iter().collect::<Vec<_>>())
@@ -727,7 +735,10 @@ mod tests {
         CASE WHEN i % 5 = 0 THEN NULL ELSE {'a': CASE WHEN i % 2 = 0 THEN NULL ELSE i END, 'b': [i]} END AS sn, \
         CASE WHEN i % 9 = 0 THEN NULL ELSE MAP([i, i + 1], ['v' || i, NULL]) END AS m, \
         CASE WHEN i % 7 = 0 THEN NULL ELSE [i, NULL, i + 2]::INTEGER[3] END AS a3, \
-        [gen_random_uuid(), NULL] AS lu \
+        [gen_random_uuid(), NULL] AS lu, \
+        CASE WHEN i % 4 = 0 THEN NULL ELSE gen_random_uuid() END AS uu, \
+        (i::BIGNUM * 100000000000000000000000000000000000000000) AS bn, \
+        [CASE WHEN i % 2 = 0 THEN NULL ELSE ('00000000-0000-0000-0000-' || lpad(i::VARCHAR, 12, '0'))::UUID END] AS lu2 \
         FROM range(5000) t(i)";
 
     #[test]
@@ -751,6 +762,25 @@ mod tests {
             assert!(
                 typed.column(1).logical_nulls().is_none(),
                 "a column without NULLs has no null buffer"
+            );
+        }
+    }
+
+    #[test]
+    fn text_types_are_cast_a_column_at_a_time() {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        let result = connection
+            .query("SELECT gen_random_uuid() AS u, 12345678901234567890123456789012345678901234::BIGNUM AS b")
+            .unwrap();
+        let chunk = result.collection.chunks().next().unwrap();
+        for (index, ty) in result.types.iter().enumerate() {
+            assert_eq!(arrow_type(ty), DataType::Utf8);
+            // the path `column_array` takes for them, not the values
+            let text = crate::cast_vector(chunk.column(index), &LogicalType::VARCHAR, 1).unwrap();
+            assert_eq!(
+                text.get_value(0).try_to_string().unwrap(),
+                result.value(index, 0).try_to_string().unwrap()
             );
         }
     }
