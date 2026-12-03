@@ -299,6 +299,7 @@ test/issues/general/test_1290.test
 test/issues/general/test_13252.test
 test/issues/general/test_13542.test
 test/issues/general/test_1358.test
+test/issues/general/test_13824.test
 test/issues/general/test_13938.test
 test/issues/general/test_14232.test
 test/issues/general/test_1427.test
@@ -1242,6 +1243,7 @@ test/sql/attach/attach_foreign_key_external_catalog.test
 test/sql/attach/attach_hidden.test
 test/sql/attach/attach_home_directory.test
 test/sql/attach/attach_huggingface_index.test
+test/sql/attach/attach_icu_collation.test
 test/sql/attach/attach_if_not_exists.test
 test/sql/attach/attach_index.test
 test/sql/attach/attach_issue16122.test
@@ -1559,6 +1561,7 @@ test/sql/catalog/view/test_view_sql_with_dependencies.test
 test/sql/catalog/view/view_catalog_alias.test
 test/sql/catalog/view/view_if_not_exists.test
 test/sql/collate/collate_distinct_aggregate.test
+test/sql/collate/collate_distinct_aggregate_icu.test
 test/sql/collate/collate_filter_pushdown.test
 test/sql/collate/collate_group_by_all.test
 test/sql/collate/collate_group_subquery.test
@@ -1573,9 +1576,13 @@ test/sql/collate/collate_string_col.test
 test/sql/collate/collate_struct_minmax.test
 test/sql/collate/collate_subquery.test
 test/sql/collate/collated_cast_rendering_storage.test
+test/sql/collate/collation_invalid_utf8.test
+test/sql/collate/collation_sort_keys.test
 test/sql/collate/count_distinct_collation.test
+test/sql/collate/icu_collation_propagation.test
 test/sql/collate/nop_collation_join_filter_pushdown.test
 test/sql/collate/test_collate_accent_insensitive.test
+test/sql/collate/test_collate_and_grouping_sets.test
 test/sql/collate/test_collate_between.test
 test/sql/collate/test_collate_case_insensitive.test
 test/sql/collate/test_collate_expression.test
@@ -1589,6 +1596,8 @@ test/sql/collate/test_collation_propagation.test
 test/sql/collate/test_combined_collation.test
 test/sql/collate/test_default_collation_functions.test
 test/sql/collate/test_default_collations.test
+test/sql/collate/test_icu_collate.test
+test/sql/collate/test_pragma_collations.test
 test/sql/collate/test_strpos_collate.test
 test/sql/collate/test_unsupported_collations.test
 test/sql/conjunction/or_between.test
@@ -4092,6 +4101,7 @@ test/sql/sql_export/cte_result_matrices.test
 test/sql/sql_export/empty_aggregate_state.test
 test/sql/sql_export/empty_enum.test
 test/sql/sql_export/execution_once.test
+test/sql/sql_export/explain_sql.test
 test/sql/sql_export/explain_sql_formatting.test
 test/sql/sql_export/explain_sql_scopes.test
 test/sql/sql_export/function_result_types.test
@@ -4464,6 +4474,7 @@ test/sql/storage/external_file_cache/local_file_rewrite_same_second.test
 test/sql/storage/fetch_consecutive_rows.test
 test/sql/storage/filter_pushdown_struct.test
 test/sql/storage/full_vector_delete_checkpoint.test
+test/sql/storage/icu_collation.test
 test/sql/storage/in_memory_autocheckpoint_large_commit.test
 test/sql/storage/issue3789_node_segment_tree.test
 test/sql/storage/issue7582_list_storage.test
