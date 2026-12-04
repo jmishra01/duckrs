@@ -108,6 +108,11 @@ certificate):
 - **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
   runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
   cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
+- **Schema and poll (phase 223, `src/flight_service.rs`):** `GetSchema` (ADBC's `ExecuteSchema`) gives the schema
+  `GetFlightInfo` gives, so a query is prepared and not run; `PollFlightInfo` (ADBC's incremental execution) gives
+  the `FlightInfo`, complete at once (no next descriptor, progress 1), since a query runs only when its ticket is
+  read. arrow-flight's Flight SQL layer answers both "not implemented" and a `FlightSqlService` can't take them over,
+  so the server runs a thin Flight service that answers them and passes every other call to the Flight SQL one.
 - **Bulk ingest (phase 205):** `CommandStatementIngest` (ADBC's `adbc_ingest`) creates, appends to or replaces a
   table (temporary if asked) from the Arrow stream of a `DoPut`. Batches are read into typed vectors as they arrive
   (`pintail::arrow_chunks`, the types C++ gives Arrow's: a time-zoned timestamp as TIMESTAMPTZ, a dictionary as its
@@ -278,7 +283,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

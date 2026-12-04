@@ -204,7 +204,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
-        .add_service(FlightServiceServer::new(flight))
+        .add_service(FlightServiceServer::new(crate::flight_service::Service(flight)))
         .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
         .await
         .map_err(|error| format!("flight: {error}"))
