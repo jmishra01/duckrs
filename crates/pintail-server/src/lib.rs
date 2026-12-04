@@ -75,6 +75,28 @@ pub struct Server {
     flight_sessions: Mutex<HashMap<String, Arc<flight::FlightSession>>>,
     /// the audit log of `config.audit`
     audit: Option<Arc<audit::AuditLog>>,
+    /// the quotas of `config.tenants` that hold sessions and queries, by database
+    tenants: HashMap<String, TenantSlots>,
+}
+
+/// A permit per session and per running query of one database, as many as its `[tenants]` quotas.
+struct TenantSlots {
+    connections: Option<Arc<Semaphore>>,
+    queries: Option<Arc<Semaphore>>,
+}
+
+/// A query's turn: one of `limits.max_running_queries`, and one of its database's, if it has a quota. It lets the
+/// query run until it is dropped.
+pub(crate) struct QueryPermit {
+    _tenant: Option<OwnedSemaphorePermit>,
+    _server: OwnedSemaphorePermit,
+}
+
+/// A database's limits: its `[tenants]` quotas, or `[limits]` where it has none.
+struct DatabaseLimits<'a> {
+    statement_timeout_ms: u64,
+    memory_limit: Option<&'a str>,
+    threads: Option<usize>,
 }
 
 /// What [`Server::shutdown`] did.
@@ -126,6 +148,18 @@ impl Server {
             .map(audit::AuditLog::open)
             .transpose()?
             .map(Arc::new);
+        let semaphore = |permits: Option<usize>| permits.map(|permits| Arc::new(Semaphore::new(permits)));
+        let tenants = config
+            .tenants
+            .iter()
+            .map(|(name, tenant)| {
+                let slots = TenantSlots {
+                    connections: semaphore(tenant.max_connections),
+                    queries: semaphore(tenant.max_running_queries),
+                };
+                (name.clone(), slots)
+            })
+            .collect();
         Ok(Arc::new(Self {
             tls,
             databases: Mutex::default(),
@@ -140,6 +174,7 @@ impl Server {
             backup_interrupt: Mutex::default(),
             flight_sessions: Mutex::default(),
             audit,
+            tenants,
             config,
         }))
     }
@@ -220,14 +255,14 @@ impl Server {
         // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
         // `enable_external_access` doesn't read as false.
         let mut settings = Vec::new();
-        let limits = &self.config.limits;
+        let limits = self.limits_of(name);
         if limits.statement_timeout_ms > 0 {
             settings.push(format!(
                 "SET GLOBAL max_execution_time = {}",
                 limits.statement_timeout_ms
             ));
         }
-        if let Some(memory) = &limits.memory_limit {
+        if let Some(memory) = limits.memory_limit {
             // `Config::check` let only letters, digits, dots and spaces into it
             settings.push(format!("SET GLOBAL memory_limit = '{memory}'"));
         }
@@ -255,26 +290,71 @@ impl Server {
         Ok(database)
     }
 
-    /// Waits for a query's turn, at most `limits.queue_timeout_ms`; the permit lets it run until it is dropped.
-    async fn query_permit(&self) -> PgWireResult<OwnedSemaphorePermit> {
-        let wait = Duration::from_millis(self.config.limits.queue_timeout_ms);
-        let queued = self.metrics.queued();
-        let permit = tokio::time::timeout(wait, self.queries.clone().acquire_owned()).await;
-        drop(queued);
-        match permit {
-            Ok(Ok(permit)) => Ok(permit),
-            _ => Err({
-                self.metrics.query(QueryOutcome::Rejected, None);
-                encode::query_error(
-                    "53000",
-                    format!(
-                        "too many queries are running: waited {} ms for one to end (limits.max_running_queries = {})",
-                        wait.as_millis(),
-                        self.config.limits.max_running_queries
-                    ),
-                )
-            }),
+    /// The limits of database `name`: its `[tenants]` quotas, or `[limits]` where it has none.
+    fn limits_of(&self, name: &str) -> DatabaseLimits<'_> {
+        let limits = &self.config.limits;
+        let tenant = self.config.tenants.get(name);
+        DatabaseLimits {
+            statement_timeout_ms: tenant
+                .and_then(|tenant| tenant.statement_timeout_ms)
+                .unwrap_or(limits.statement_timeout_ms),
+            memory_limit: tenant
+                .and_then(|tenant| tenant.memory_limit.as_deref())
+                .or(limits.memory_limit.as_deref()),
+            threads: tenant.and_then(|tenant| tenant.threads).or(limits.threads),
         }
+    }
+
+    /// A session's place among those `database`'s quota allows: `Ok(None)` when it has no quota, `Err` when it is
+    /// full.
+    fn tenant_connection(&self, database: &str) -> Result<Option<OwnedSemaphorePermit>, ()> {
+        match self.tenants.get(database).and_then(|slots| slots.connections.as_ref()) {
+            None => Ok(None),
+            Some(connections) => connections.clone().try_acquire_owned().map(Some).map_err(drop),
+        }
+    }
+
+    /// Waits for a query of `database` to have its turn, at most `limits.queue_timeout_ms` in all: first among the
+    /// database's own `max_running_queries`, if it has a quota, then among the server's, so a database at its quota
+    /// holds none of the server's turns while it waits.
+    async fn query_permit(&self, database: &str) -> PgWireResult<QueryPermit> {
+        let wait = Duration::from_millis(self.config.limits.queue_timeout_ms);
+        let tenant = self.tenants.get(database).and_then(|slots| slots.queries.clone());
+        let queued = self.metrics.queued();
+        let permits = tokio::time::timeout(wait, async {
+            let tenant = match tenant {
+                Some(queries) => Some(queries.acquire_owned().await.ok()?),
+                None => None,
+            };
+            let server = self.queries.clone().acquire_owned().await.ok()?;
+            Some(QueryPermit {
+                _tenant: tenant,
+                _server: server,
+            })
+        })
+        .await;
+        drop(queued);
+        if let Ok(Some(permit)) = permits {
+            return Ok(permit);
+        }
+        self.metrics.query(QueryOutcome::Rejected, None);
+        let quota = match self
+            .config
+            .tenants
+            .get(database)
+            .and_then(|tenant| tenant.max_running_queries)
+        {
+            Some(quota) => format!("tenants.{database}.max_running_queries = {quota}, "),
+            None => String::new(),
+        };
+        Err(encode::query_error(
+            "53000",
+            format!(
+                "too many queries are running: waited {} ms for one to end ({quota}limits.max_running_queries = {})",
+                wait.as_millis(),
+                self.config.limits.max_running_queries
+            ),
+        ))
     }
 
     /// The server's counters.
@@ -547,7 +627,7 @@ impl StartupHandler for Startup {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let address = client.socket_addr();
-        if let PgWireFrontendMessage::Startup(_) = &message {
+        if let PgWireFrontendMessage::Startup(startup) = &message {
             if !client.is_secure() && !self.server.config.plaintext {
                 self.server.metrics.refused(Refusal::NoTls);
                 tracing::warn!(target: "pintail_server::login", client = %address, "client refused: no TLS");
@@ -578,6 +658,33 @@ impl StartupHandler for Startup {
                 encode::server_error("53300", "sorry, too many clients already")
             })?;
             self.session.hold_connection(permit);
+            // the database's own quota, if it has one: as Postgres, the database is the user's name when not given
+            let user = startup.parameters.get("user").map(String::as_str);
+            let database = startup
+                .parameters
+                .get("database")
+                .map(String::as_str)
+                .or(user)
+                .unwrap_or("");
+            match self.server.tenant_connection(database) {
+                Ok(Some(permit)) => self.session.hold_connection(permit),
+                Ok(None) => {}
+                Err(()) => {
+                    self.server.metrics.refused(Refusal::TooMany);
+                    tracing::warn!(
+                        target: "pintail_server::login",
+                        client = %address, database, "client refused: the database's max_connections reached"
+                    );
+                    let reason = Some("the database's max_connections reached");
+                    let client = address.to_string();
+                    self.server
+                        .audit_login("postgres", &client, user, Some(database), None, Login::Refused, reason);
+                    return Err(encode::server_error(
+                        "53300",
+                        format!("sorry, too many clients already for database \"{database}\""),
+                    ));
+                }
+            }
         }
         // an unknown user, a database the user may not open, or a wrong password
         let was_ready = matches!(client.state(), PgWireConnectionState::ReadyForQuery);

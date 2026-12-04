@@ -30,6 +30,7 @@ fn config() -> Config {
         log: Default::default(),
         backup: None,
         audit: None,
+        tenants: Default::default(),
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
@@ -1802,4 +1803,34 @@ async fn the_audit_log_has_flight_logins_statements_and_sessions() {
     assert_eq!(lines[1]["database"], "sales");
     assert_eq!(lines[3]["rows"], 1);
     assert_eq!(lines[4]["statements"], 2);
+}
+
+/// A database's `[tenants]` `max_connections` refuses a Flight SQL login past it; other databases still take one, and
+/// a session closed gives its place back.
+#[tokio::test]
+async fn a_tenants_session_quota_holds_for_flight_logins() {
+    use arrow_flight::Action;
+    let mut config = config();
+    config.tenants.insert(
+        "sales".into(),
+        pintail_server::config::Tenant {
+            max_connections: Some(1),
+            ..Default::default()
+        },
+    );
+    let (_server, address) = start(config).await;
+    let mut first = logged_in(address).await;
+    let error = client(address).await.handshake("alice", PASSWORD).await.unwrap_err();
+    assert!(error.to_string().contains("tenants.sales.max_connections"), "{error}");
+    let mut bob = client(address).await;
+    bob.set_header("database", "hr");
+    bob.handshake("bob", PASSWORD).await.unwrap();
+    assert_eq!(scalar(&mut bob, "SELECT 1").await.unwrap(), "1");
+
+    let close = Action {
+        r#type: "CloseSession".into(),
+        body: Default::default(),
+    };
+    let _: Vec<_> = first.do_action(close).await.unwrap().try_collect().await.unwrap();
+    logged_in(address).await;
 }
