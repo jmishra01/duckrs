@@ -587,7 +587,7 @@ impl Vector {
     /// [`Self::set_str`] of rows `0..` from `strings`, with the buffer and the data taken once.
     pub fn set_strs<'a>(&mut self, strings: impl IntoIterator<Item = &'a [u8]>) {
         let buffer = self.string_buffer();
-        let values: Vec<StringT> = strings.into_iter().map(|bytes| buffer.add(bytes)).collect();
+        let values = buffer.add_all(strings);
         if self.capacity() < values.len() {
             self.resize(values.len());
         }

@@ -50,6 +50,12 @@ pub struct Config {
     /// The audit log of logins, sessions and statements; none without the section.
     #[serde(default)]
     pub audit: Option<Audit>,
+    /// Token logins with JWTs of an OpenID Connect provider; none without the section.
+    #[serde(default)]
+    pub oidc: Option<Oidc>,
+    /// Quotas of a database (a tenant), by its name: `[tenants.sales]`. What one leaves out is `[limits]`'s.
+    #[serde(default)]
+    pub tenants: std::collections::BTreeMap<String, Tenant>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -205,6 +211,50 @@ pub enum LogLevel {
     Debug,
 }
 
+/// The `[oidc]` section: a client may log in with a JWT that `issuer` signed for `audience`, checked with the
+/// provider's public keys in `jwks_path`. Its `user_claim` names one of `[[users]]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oidc {
+    /// the `iss` a token must have, exactly
+    pub issuer: String,
+    /// an `aud` a token must have
+    pub audience: String,
+    /// the provider's JWKS document (its `jwks_uri`), as a file
+    pub jwks_path: PathBuf,
+    /// the claim that names the user (`sub` by default; `email` or `preferred_username` are common)
+    #[serde(default = "default_user_claim")]
+    pub user_claim: String,
+    /// how far past `exp` (or before `nbf`) a token is still taken, in seconds, for clocks apart
+    #[serde(default = "default_leeway")]
+    pub leeway_secs: u64,
+}
+
+fn default_user_claim() -> String {
+    "sub".into()
+}
+
+fn default_leeway() -> u64 {
+    60
+}
+
+/// The quotas of one database, its tenant (`[tenants.<database>]`), each in place of `[limits]`'s for it. The
+/// server-wide `max_connections` and `max_running_queries` still hold too: a tenant's are at most a share of them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tenant {
+    /// Sessions of the database at once; a client past them is refused (`53300`).
+    pub max_connections: Option<usize>,
+    /// Queries of the database running at once; one past them waits its turn, as for `[limits]`.
+    pub max_running_queries: Option<usize>,
+    /// How long one of its statements may run, in milliseconds; 0 is no limit.
+    pub statement_timeout_ms: Option<u64>,
+    /// The memory its queries may hold (`memory_limit`).
+    pub memory_limit: Option<String>,
+    /// The threads one of its queries runs on.
+    pub threads: Option<usize>,
+}
+
 /// The limits of the `[limits]` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -243,15 +293,22 @@ impl Default for Limits {
 #[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
-    /// The salt, in hex.
+    /// The salt, in hex. Left out, with `salted_password`, for a user who logs in with a token only (`[oidc]`).
+    #[serde(default)]
     pub salt: String,
     /// `SaltedPassword` of RFC 5802 (PBKDF2-HMAC-SHA-256 over the password and salt), in hex.
+    #[serde(default)]
     pub salted_password: String,
     /// The databases the user may open; `"*"` is all of them.
     pub databases: Vec<String>,
 }
 
 impl User {
+    /// Whether the user may log in with a password: a user without one logs in with a token only.
+    pub fn has_password(&self) -> bool {
+        !self.salted_password.is_empty()
+    }
+
     pub fn may_open(&self, database: &str) -> bool {
         self.databases
             .iter()
@@ -283,9 +340,26 @@ impl Config {
             return Err("limits.threads must be at least 1".into());
         }
         if let Some(limit) = &self.limits.memory_limit
-            && (limit.is_empty() || !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' '))
+            && !is_size(limit)
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        for (name, tenant) in &self.tenants {
+            if !valid_database_name(name) {
+                return Err(format!("[tenants.{name}]: {name:?} is not a database name"));
+            }
+            if tenant.max_connections == Some(0) || tenant.max_running_queries == Some(0) || tenant.threads == Some(0) {
+                return Err(format!(
+                    "tenants.{name}: max_connections, max_running_queries and threads must be at least 1"
+                ));
+            }
+            if let Some(limit) = &tenant.memory_limit
+                && !is_size(limit)
+            {
+                return Err(format!(
+                    "tenants.{name}.memory_limit {limit:?} is not a size such as \"4GB\""
+                ));
+            }
         }
         if let Some(backup) = &self.backup {
             let Some(data_dir) = &self.data_dir else {
@@ -308,6 +382,18 @@ impl Config {
                     return Err(format!("user {:?}: {field} is not hex", user.name));
                 }
             }
+            if user.salt.is_empty() != user.salted_password.is_empty() {
+                return Err(format!(
+                    "user {:?}: give both salt and salted_password, or neither",
+                    user.name
+                ));
+            }
+            if !user.has_password() && self.oidc.is_none() {
+                return Err(format!(
+                    "user {:?} has no password, and without [oidc] no token logs it in",
+                    user.name
+                ));
+            }
         }
         Ok(())
     }
@@ -315,6 +401,12 @@ impl Config {
     pub fn user(&self, name: &str) -> Option<&User> {
         self.users.iter().find(|user| user.name == name)
     }
+}
+
+/// Whether `limit` looks like a size (`"4GB"`, `"1.5 GiB"`): it is put in a `SET`, so it holds only letters, digits,
+/// dots and spaces.
+fn is_size(limit: &str) -> bool {
+    !limit.is_empty() && limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' ')
 }
 
 /// Whether `name` can be a database name: it becomes a file name, so it can't hold a path.
@@ -410,6 +502,48 @@ mod tests {
             assert!(config.check().unwrap_err().contains("is not hex"));
             assert!(config.tls.is_some() && config.http.is_some());
         }
+    }
+
+    #[test]
+    fn a_user_without_a_password_needs_oidc() {
+        let user = "[[users]]\nname = \"carol\"\ndatabases = [\"sales\"]";
+        let config: Config = toml::from_str(&format!("plaintext = true\n{user}")).unwrap();
+        assert!(config.check().unwrap_err().contains("no password"));
+        let oidc = "[oidc]\nissuer = \"https://id.example\"\naudience = \"pintail\"\njwks_path = \"jwks.json\"";
+        let config: Config = toml::from_str(&format!("plaintext = true\n{oidc}\n{user}")).unwrap();
+        config.check().unwrap();
+        let oidc = config.oidc.unwrap();
+        assert_eq!((oidc.user_claim.as_str(), oidc.leeway_secs), ("sub", 60));
+        assert!(!config.users[0].has_password());
+        let half = "plaintext = true\n[[users]]\nname = \"x\"\nsalt = \"00\"\ndatabases = []";
+        assert!(
+            toml::from_str::<Config>(half)
+                .unwrap()
+                .check()
+                .unwrap_err()
+                .contains("or neither")
+        );
+    }
+
+    #[test]
+    fn tenants_parse_and_are_checked() {
+        let text = "plaintext = true\n[tenants.sales]\nmax_connections = 5\nmemory_limit = \"1GB\"\nthreads = 2";
+        let config: Config = toml::from_str(text).unwrap();
+        config.check().unwrap();
+        let sales = &config.tenants["sales"];
+        assert_eq!(
+            (sales.max_connections, sales.max_running_queries, sales.threads),
+            (Some(5), None, Some(2))
+        );
+        for (text, wrong) in [
+            ("[tenants.\"../x\"]\nthreads = 1", "not a database name"),
+            ("[tenants.sales]\nmax_running_queries = 0", "at least 1"),
+            ("[tenants.sales]\nmemory_limit = \"1GB'; SET x = 1; --\"", "not a size"),
+        ] {
+            let config: Config = toml::from_str(&format!("plaintext = true\n{text}")).unwrap();
+            assert!(config.check().unwrap_err().contains(wrong), "{text}");
+        }
+        assert!(toml::from_str::<Config>("[tenants.sales]\nmax_sessions = 1").is_err());
     }
 
     #[test]

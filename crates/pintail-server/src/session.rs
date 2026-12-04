@@ -34,7 +34,7 @@ pub struct Session {
     open: tokio::sync::Mutex<Option<Arc<Open>>>,
     parser: OnceLock<Arc<Parser>>,
     /// the session's place among `limits.max_connections`, given back when the client goes
-    connection_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    connection_permit: Mutex<Vec<OwnedSemaphorePermit>>,
 }
 
 /// Whose a session is, for its log lines.
@@ -149,9 +149,9 @@ impl Session {
         }
     }
 
-    /// Keeps `permit` while the session lasts.
+    /// Keeps `permit` while the session lasts: its place among the server's sessions, and its database's.
     pub fn hold_connection(&self, permit: OwnedSemaphorePermit) {
-        *lock(&self.connection_permit) = Some(permit);
+        lock(&self.connection_permit).push(permit);
     }
 
     /// The session's connection, made on its first statement: the startup handler checked the user may open the
@@ -176,7 +176,7 @@ impl Session {
         });
         let server = self.server.clone();
         // the setup is work for the database like a query: past max_running_queries it waits its turn
-        let permit = self.server.query_permit().await.inspect_err(|_| {
+        let permit = self.server.query_permit(&who.database).await.inspect_err(|_| {
             tracing::warn!(
                 target: "pintail_server::session",
                 session = who.session, user = %who.user, database = %who.database,
@@ -367,7 +367,7 @@ async fn run_blocking(
     job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) -> Option<ErrorKind> + Send + 'static,
 ) -> PgWireResult<mpsc::Receiver<Message>> {
     open.close_stream().await;
-    let permit = open.server.query_permit().await.inspect_err(|_| {
+    let permit = open.server.query_permit(&open.who.database).await.inspect_err(|_| {
         let who = &open.who;
         tracing::warn!(
             target: "pintail_server::statement",

@@ -32,6 +32,8 @@ arrow-ipc = { version = "60", features = ["lz4", "zstd"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
 base64 = "0.22"
 prost = "0.14"
+# token logins: the JWKS file and a JWT's header and claims
+serde_json = "1"
 
 [dev-dependencies]
 serde_json = "1"
