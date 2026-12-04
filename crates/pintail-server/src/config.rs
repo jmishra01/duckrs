@@ -212,7 +212,7 @@ pub enum LogLevel {
 }
 
 /// The `[oidc]` section: a client may log in with a JWT that `issuer` signed for `audience`, checked with the
-/// provider's public keys in `jwks_path`. Its `user_claim` names one of `[[users]]`.
+/// provider's public keys, from `jwks_uri` or the file `jwks_path`. Its `user_claim` names one of `[[users]]`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Oidc {
@@ -220,8 +220,19 @@ pub struct Oidc {
     pub issuer: String,
     /// an `aud` a token must have
     pub audience: String,
-    /// the provider's JWKS document (its `jwks_uri`), as a file
-    pub jwks_path: PathBuf,
+    /// the provider's JWKS document as a file: this or `jwks_uri`
+    #[serde(default)]
+    pub jwks_path: Option<PathBuf>,
+    /// the provider's JWKS document (its discovery document's `jwks_uri`), an `https://` URL fetched every
+    /// `jwks_refresh_secs`: this or `jwks_path`
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    /// the CA certificates (PEM) `jwks_uri`'s server is checked with, in place of the Mozilla roots
+    #[serde(default)]
+    pub jwks_ca_path: Option<PathBuf>,
+    /// how often the keys of `jwks_uri` are fetched again, in seconds
+    #[serde(default = "default_jwks_refresh")]
+    pub jwks_refresh_secs: u64,
     /// the claim that names the user (`sub` by default; `email` or `preferred_username` are common)
     #[serde(default = "default_user_claim")]
     pub user_claim: String,
@@ -236,6 +247,10 @@ fn default_user_claim() -> String {
 
 fn default_leeway() -> u64 {
     60
+}
+
+fn default_jwks_refresh() -> u64 {
+    300
 }
 
 /// The quotas of one database, its tenant (`[tenants.<database>]`), each in place of `[limits]`'s for it. The
@@ -343,6 +358,21 @@ impl Config {
             && !is_size(limit)
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        if let Some(oidc) = &self.oidc {
+            match (&oidc.jwks_path, &oidc.jwks_uri) {
+                (Some(_), None) if oidc.jwks_ca_path.is_some() => {
+                    return Err("oidc.jwks_ca_path is for jwks_uri".into());
+                }
+                (None, Some(uri)) if !uri.starts_with("https://") => {
+                    return Err(format!("oidc.jwks_uri {uri:?} is not an https:// URL"));
+                }
+                (None, Some(_)) if oidc.jwks_refresh_secs == 0 => {
+                    return Err("oidc.jwks_refresh_secs must be at least 1".into());
+                }
+                (Some(_), None) | (None, Some(_)) => {}
+                _ => return Err("[oidc] takes one of jwks_path and jwks_uri".into()),
+            }
         }
         for (name, tenant) in &self.tenants {
             if !valid_database_name(name) {
@@ -523,6 +553,26 @@ mod tests {
                 .unwrap_err()
                 .contains("or neither")
         );
+    }
+
+    #[test]
+    fn oidc_takes_one_source_of_keys() {
+        let base = "plaintext = true\n[oidc]\nissuer = \"i\"\naudience = \"a\"\n";
+        let check = |rest: &str| toml::from_str::<Config>(&format!("{base}{rest}")).unwrap().check();
+        check("jwks_path = \"k.json\"").unwrap();
+        check("jwks_uri = \"https://id.example/keys\"\njwks_ca_path = \"ca.crt\"").unwrap();
+        for (rest, wrong) in [
+            ("", "one of jwks_path and jwks_uri"),
+            (
+                "jwks_path = \"k\"\njwks_uri = \"https://x/k\"",
+                "one of jwks_path and jwks_uri",
+            ),
+            ("jwks_uri = \"http://id.example/keys\"", "not an https://"),
+            ("jwks_path = \"k\"\njwks_ca_path = \"ca.crt\"", "is for jwks_uri"),
+            ("jwks_uri = \"https://x/k\"\njwks_refresh_secs = 0", "at least 1"),
+        ] {
+            assert!(check(rest).unwrap_err().contains(wrong), "{rest}");
+        }
     }
 
     #[test]

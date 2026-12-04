@@ -2019,6 +2019,9 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "pgwire",
  "pintail",
  "postgres-types",
@@ -2036,6 +2039,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

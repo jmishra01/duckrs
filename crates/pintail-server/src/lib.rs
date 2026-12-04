@@ -78,7 +78,9 @@ pub struct Server {
     /// the audit log of `config.audit`
     audit: Option<Arc<audit::AuditLog>>,
     /// the token logins of `config.oidc`
-    oidc: Option<oidc::Verifier>,
+    oidc: Option<Arc<oidc::Verifier>>,
+    /// whether the tasks of the server's own (fetching `[oidc]` keys) were started
+    background: std::sync::Once,
     /// the quotas of `config.tenants` that hold sessions and queries, by database
     tenants: HashMap<String, TenantSlots>,
 }
@@ -152,7 +154,7 @@ impl Server {
             .map(audit::AuditLog::open)
             .transpose()?
             .map(Arc::new);
-        let oidc = config.oidc.as_ref().map(oidc::Verifier::new).transpose()?;
+        let oidc = config.oidc.as_ref().map(oidc::Verifier::new).transpose()?.map(Arc::new);
         let semaphore = |permits: Option<usize>| permits.map(|permits| Arc::new(Semaphore::new(permits)));
         let tenants = config
             .tenants
@@ -180,6 +182,7 @@ impl Server {
             flight_sessions: Mutex::default(),
             audit,
             oidc,
+            background: std::sync::Once::new(),
             tenants,
             config,
         }))
@@ -187,6 +190,16 @@ impl Server {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Starts the server's own tasks, once, on the runtime that serves it: fetching the keys of `[oidc]
+    /// jwks_uri`.
+    fn start_background(&self) {
+        self.background.call_once(|| {
+            if let Some(verifier) = &self.oidc {
+                tokio::spawn(oidc::Verifier::refresh(Arc::downgrade(verifier)));
+            }
+        });
     }
 
     /// Writes a login, or a client refused, to the audit log if the server has one.
@@ -215,6 +228,7 @@ impl Server {
 
     /// Serves the clients `listener` accepts, until the task is dropped.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        self.start_background();
         /// `serving` is true while the loop runs, also when the task is dropped mid-way
         struct Serving<'a>(&'a AtomicBool);
         impl Drop for Serving<'_> {

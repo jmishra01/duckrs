@@ -4,9 +4,14 @@
 //! must still be one of `[[users]]`, whose `databases` say what it may open.
 //!
 //! Only asymmetric signatures are taken: RS256, RS384, RS512, ES256 and ES384, checked with `ring`. `none` and the
-//! HMAC algorithms are refused, so a public key can't be used as a shared secret. A token whose key id the keys
-//! don't have makes the server read the JWKS file again, at most once every [`RELOAD_EVERY`], so a provider's new key
-//! is taken once the file has it, without a restart.
+//! HMAC algorithms are refused, so a public key can't be used as a shared secret.
+//!
+//! The keys are a JWKS document: a file (`jwks_path`), or the provider's `jwks_uri`, fetched over HTTPS by a task of
+//! the server's ([`Verifier::refresh`]) when it starts serving and every `jwks_refresh_secs`, so a login never waits
+//! on the provider. A token whose key id the keys don't have makes the server read the file again, or fetch the
+//! keys again, at most once every [`RELOAD_EVERY`], so a provider's new key is taken without a restart. Until the
+//! first fetch, and while the provider can't be reached, the keys last fetched are used: none at first, so token
+//! logins fail until then.
 
 use crate::config::Oidc;
 use crate::lock;
@@ -14,15 +19,27 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey, VerificationAlgorithm};
 use serde::Deserialize;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
-/// How often a token with an unknown key id may make the server read the JWKS file again.
+/// How long one fetch of `jwks_uri` may take, from connecting to its last byte.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest JWKS document taken from `jwks_uri`.
+const MAX_JWKS_BYTES: usize = 1 << 20;
+
+/// How often a token with an unknown key id may make the server read the JWKS file, or fetch the keys, again.
 const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
 pub(crate) struct Verifier {
     config: Oidc,
     keys: Mutex<Keys>,
+    /// the TLS of `jwks_uri`, when the keys come from it
+    fetching: Option<Arc<ClientConfig>>,
+    /// wakes [`Verifier::refresh`] for a key id the keys lack
+    wake: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for Verifier {
@@ -127,17 +144,97 @@ fn parse_keys(text: &str) -> Result<Vec<Key>, String> {
     Ok(keys)
 }
 
-fn read_keys(config: &Oidc) -> Result<Vec<Key>, String> {
-    let text = std::fs::read_to_string(&config.jwks_path)
-        .map_err(|error| format!("oidc.jwks_path {}: {error}", config.jwks_path.display()))?;
-    let keys = parse_keys(&text).map_err(|error| format!("oidc.jwks_path {}: {error}", config.jwks_path.display()))?;
+/// The keys of a JWKS document from `source` (a file or URL, for errors); at least one.
+fn usable_keys(text: &str, source: &str) -> Result<Vec<Key>, String> {
+    let keys = parse_keys(text).map_err(|error| format!("{source}: {error}"))?;
     if keys.is_empty() {
-        return Err(format!(
-            "oidc.jwks_path {}: no RSA or P-256/P-384 signing key in it",
-            config.jwks_path.display()
-        ));
+        return Err(format!("{source}: no RSA or P-256/P-384 signing key in it"));
     }
     Ok(keys)
+}
+
+fn read_keys(path: &Path) -> Result<Vec<Key>, String> {
+    let source = format!("oidc.jwks_path {}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{source}: {error}"))?;
+    usable_keys(&text, &source)
+}
+
+/// The TLS a fetch of `jwks_uri` checks its server with: the CA certificates of `ca_path`, or the Mozilla roots.
+fn client_tls(ca_path: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = RootCertStore::empty();
+    match ca_path {
+        Some(path) => {
+            let certificates = CertificateDer::pem_file_iter(path)
+                .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
+                .map_err(|error| format!("oidc.jwks_ca_path {}: {error}", path.display()))?;
+            let (added, _) = roots.add_parsable_certificates(certificates);
+            if added == 0 {
+                return Err(format!("oidc.jwks_ca_path {}: no CA certificate in it", path.display()));
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// The body of a GET of `uri` (`https://` only), over HTTP/1.1.
+async fn fetch(uri: &str, tls: Arc<ClientConfig>) -> Result<String, String> {
+    use http_body_util::BodyExt;
+    let parsed: hyper::Uri = uri.parse().map_err(|error| format!("not a URL: {error}"))?;
+    if parsed.scheme_str() != Some("https") {
+        return Err("not an https:// URL".into());
+    }
+    let host = parsed
+        .host()
+        .ok_or("no host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed.port_u16().unwrap_or(443);
+    let authority = parsed.authority().ok_or("no host")?.to_string();
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|error| format!("connecting: {error}"))?;
+    let name = rustls_pki_types::ServerName::try_from(host).map_err(|error| error.to_string())?;
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, tcp)
+        .await
+        .map_err(|error| format!("TLS: {error}"))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .map_err(|error| format!("HTTP: {error}"))?;
+    tokio::spawn(connection);
+    let path = parsed.path_and_query().map_or("/", |path| path.as_str());
+    let request = hyper::Request::get(path)
+        .header(hyper::header::HOST, authority)
+        .header(hyper::header::ACCEPT, "application/json")
+        .header(
+            hyper::header::USER_AGENT,
+            concat!("pintail-server/", env!("CARGO_PKG_VERSION")),
+        )
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .map_err(|error| error.to_string())?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| format!("HTTP: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP status {}", response.status()));
+    }
+    let body = http_body_util::Limited::new(response.into_body(), MAX_JWKS_BYTES)
+        .collect()
+        .await
+        .map_err(|error| format!("reading the body: {error}"))?
+        .to_bytes();
+    String::from_utf8(body.to_vec()).map_err(|_| "the body is not UTF-8".to_string())
 }
 
 /// The algorithm `ring` checks a signature of JWT algorithm `alg` with, made with `material`.
@@ -192,15 +289,61 @@ pub(crate) fn looks_like_jwt(text: &str) -> bool {
 
 impl Verifier {
     /// The verifier of `config`, with the keys of its JWKS file; fails when the file can't be read or has no key.
+    /// The keys of a `jwks_uri` come when [`Verifier::refresh`] runs.
     pub(crate) fn new(config: &Oidc) -> Result<Self, String> {
-        let keys = read_keys(config)?;
+        let (keys, fetching) = match (&config.jwks_path, &config.jwks_uri) {
+            (Some(path), _) => (read_keys(path)?, None),
+            (None, Some(_)) => (Vec::new(), Some(client_tls(config.jwks_ca_path.as_deref())?)),
+            (None, None) => return Err("[oidc] takes one of jwks_path and jwks_uri".into()),
+        };
         Ok(Verifier {
             config: config.clone(),
             keys: Mutex::new(Keys {
                 keys,
                 read: Instant::now(),
             }),
+            fetching,
+            wake: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Fetches the keys of `jwks_uri` now, then every `jwks_refresh_secs`, and when a token names a key id they
+    /// lack (at most every [`RELOAD_EVERY`]); ends when the verifier is dropped. Does nothing for a `jwks_path`.
+    pub(crate) async fn refresh(verifier: Weak<Verifier>) {
+        loop {
+            let Some(this) = verifier.upgrade() else {
+                return;
+            };
+            let (Some(tls), Some(uri)) = (this.fetching.clone(), this.config.jwks_uri.clone()) else {
+                return;
+            };
+            let fetched = match tokio::time::timeout(FETCH_TIMEOUT, fetch(&uri, tls)).await {
+                Ok(Ok(text)) => usable_keys(&text, &format!("oidc.jwks_uri {uri}")),
+                Ok(Err(error)) => Err(format!("oidc.jwks_uri {uri}: {error}")),
+                Err(_) => Err(format!(
+                    "oidc.jwks_uri {uri}: no answer in {} s",
+                    FETCH_TIMEOUT.as_secs()
+                )),
+            };
+            match fetched {
+                Ok(keys) => {
+                    tracing::info!(target: "pintail_server::login", keys = keys.len(), %uri, "JWKS fetched");
+                    let mut held = lock(&this.keys);
+                    held.keys = keys;
+                    held.read = Instant::now();
+                }
+                // the keys fetched last are kept
+                Err(error) => tracing::warn!(target: "pintail_server::login", %error, "JWKS not fetched"),
+            }
+            // the next fetch: after jwks_refresh_secs, or when a token names a key id the keys lack, but no sooner
+            // than RELOAD_EVERY after this one. A server dropped meanwhile ends the task when the wait ends.
+            let fetched_at = tokio::time::Instant::now();
+            let every = Duration::from_secs(this.config.jwks_refresh_secs);
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = this.wake.notified() => tokio::time::sleep_until(fetched_at + RELOAD_EVERY).await,
+            }
+        }
     }
 
     /// The user a token logs in, or why it doesn't: a bad signature, another issuer or audience, an expired token.
@@ -246,12 +389,17 @@ impl Verifier {
         let mut candidates = matching(&lock(&self.keys).keys);
         if candidates.is_empty() && header.kid.is_some() {
             let mut keys = lock(&self.keys);
-            if keys.read.elapsed() >= RELOAD_EVERY {
-                keys.read = Instant::now();
-                match read_keys(&self.config) {
-                    Ok(read) => keys.keys = read,
-                    Err(error) => tracing::warn!(target: "pintail_server::login", %error, "JWKS not read again"),
+            match &self.config.jwks_path {
+                Some(path) if keys.read.elapsed() >= RELOAD_EVERY => {
+                    keys.read = Instant::now();
+                    match read_keys(path) {
+                        Ok(read) => keys.keys = read,
+                        Err(error) => tracing::warn!(target: "pintail_server::login", %error, "JWKS not read again"),
+                    }
                 }
+                Some(_) => {}
+                // fetched by the refresh task: this login fails, a later one may find the key
+                None => self.wake.notify_one(),
             }
             candidates = matching(&keys.keys);
         }
@@ -340,7 +488,10 @@ pub(crate) mod tests {
         let config = Oidc {
             issuer: "https://id.example".into(),
             audience: "pintail".into(),
-            jwks_path: path.clone(),
+            jwks_path: Some(path.clone()),
+            jwks_uri: None,
+            jwks_ca_path: None,
+            jwks_refresh_secs: 300,
             user_claim: "email".into(),
             leeway_secs: 30,
         };
