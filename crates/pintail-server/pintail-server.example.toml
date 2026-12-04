@@ -84,6 +84,7 @@ listen = "127.0.0.1:31337"
 # jwks_path = "/etc/pintail/jwks.json"
 # user_claim = "email"
 # leeway_secs = 60
+# databases_claim = "pintail_databases"  # lets a user not in [[users]] log in, to the databases its token lists
 
 # Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
 # server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.
@@ -93,6 +94,7 @@ listen = "127.0.0.1:31337"
 # statement_timeout_ms = 60000
 # memory_limit = "2GB"
 # threads = 4
+# max_database_size = "10GB"  # file plus WAL; past it, writes are refused (53100). Needs data_dir.
 
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales

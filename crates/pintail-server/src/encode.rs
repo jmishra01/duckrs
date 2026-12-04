@@ -357,7 +357,13 @@ pub fn error(error: &pintail::Error) -> PgWireError {
 }
 
 pub fn error_info(error: &pintail::Error) -> ErrorInfo {
-    ErrorInfo::new("ERROR".to_string(), sqlstate(error.kind).to_string(), error.to_string())
+    // a database at its storage quota: disk_full, as Postgres says when it can't extend a file
+    let code = if crate::quota::is_quota_error(error) {
+        "53100"
+    } else {
+        sqlstate(error.kind)
+    };
+    ErrorInfo::new("ERROR".to_string(), code.to_string(), error.to_string())
 }
 
 /// An error of the server, not of a query.

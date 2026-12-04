@@ -1858,14 +1858,33 @@ impl Provider {
 
     /// A token for `email`, valid for `seconds` more.
     fn token(&self, email: &str, seconds: i64) -> String {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
         let claims = serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + seconds,
                                         "email": email});
+        self.sign(&claims)
+    }
+
+    /// A token for `email`, valid for 300 s more, with the claims of `more` too.
+    fn token_with(&self, email: &str, more: serde_json::Value) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims =
+            serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + 300, "email": email});
+        for (name, value) in more.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        self.sign(&claims)
+    }
+
+    /// `claims` as a JWT signed by the provider's key.
+    fn sign(&self, claims: &serde_json::Value) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let header = serde_json::json!({"alg": "ES256", "kid": self.kid});
         let message = format!("{}.{}", b64.encode(header.to_string()), b64.encode(claims.to_string()));
         let signature = self
@@ -1894,6 +1913,7 @@ async fn jwts_of_the_identity_provider_log_users_in() {
         jwks_refresh_secs: 300,
         user_claim: "email".into(),
         leeway_secs: 0,
+        databases_claim: None,
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -2057,6 +2077,7 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         jwks_refresh_secs: 3_600,
         user_claim: "email".into(),
         leeway_secs: 0,
+        databases_claim: None,
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -2100,4 +2121,103 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         login(&old).await.unwrap_err().contains("signature"),
         "the old key is gone"
     );
+}
+
+/// Over Flight too, a database past `max_database_size` refuses what would grow it.
+#[tokio::test]
+async fn a_database_at_its_storage_quota_refuses_flight_updates() {
+    let dir = std::env::temp_dir().join(format!("pintail-flight-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = config();
+    config.data_dir = Some(dir.clone());
+    config.tenants.insert(
+        "sales".into(),
+        pintail_server::config::Tenant {
+            max_database_size: Some("1500KB".into()),
+            ..Default::default()
+        },
+    );
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE t AS SELECT md5(i::VARCHAR) AS s FROM range(200000) r(i)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let refused = loop {
+        match client.execute_update("INSERT INTO t VALUES ('x')".into(), None).await {
+            Err(error) => break error.to_string(),
+            Ok(_) if started.elapsed() < Duration::from_secs(15) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(_) => panic!("a database past its quota still grows"),
+        }
+    };
+    assert!(refused.contains("max_database_size"), "{refused}");
+    assert!(
+        refused.contains("exhausted") || refused.contains("Exhausted"),
+        "{refused}"
+    );
+    assert_eq!(scalar(&mut client, "SELECT count(*) > 0 FROM t").await.unwrap(), "true");
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `[oidc] databases_claim`, a JWT logs in over Flight a user `[[users]]` lacks, to the databases its token lists.
+#[tokio::test]
+async fn a_token_lists_the_databases_of_a_flight_user_the_configuration_lacks() {
+    let (provider, jwks) = Provider::new("k1");
+    let jwks_path = std::env::temp_dir().join(format!("pintail-flight-claim-jwks-{}.json", std::process::id()));
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: Some(jwks_path.clone()),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+        databases_claim: Some("groups".into()),
+    });
+    config.check().unwrap();
+    let (_server, address) = start(config).await;
+    let erin = "erin@example.com";
+
+    // its only database is the one its session opens
+    let mut only = client(address).await;
+    only.set_token(provider.token_with(erin, serde_json::json!({"groups": ["hr"]})));
+    assert_eq!(
+        scalar(&mut only, "CREATE TABLE in_hr AS SELECT 7 AS x").await.unwrap(),
+        "1"
+    );
+
+    // of several, the call names one, and only one the token lists
+    // (a JWT's session is the token's: each client signs its own)
+    let token = || provider.token_with(erin, serde_json::json!({"groups": "hr,sales"}));
+    let mut hr = client(address).await;
+    hr.set_token(token());
+    hr.set_header("database", "hr");
+    assert_eq!(scalar(&mut hr, "SELECT x FROM in_hr").await.unwrap(), "7");
+    let mut sales = client(address).await;
+    sales.set_token(token());
+    sales.set_header("database", "sales");
+    assert!(scalar(&mut sales, "SELECT x FROM in_hr").await.is_err());
+    let mut other = client(address).await;
+    other.set_token(provider.token_with(erin, serde_json::json!({"groups": ["hr"]})));
+    other.set_header("database", "sales");
+    let error = scalar(&mut other, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("may not open"), "{error}");
+
+    // a token without the claim logs in no user the configuration lacks
+    let mut none = client(address).await;
+    none.set_token(provider.token(erin, 300));
+    let error = scalar(&mut none, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("not one of the server's users"), "{error}");
+    let _ = std::fs::remove_file(&jwks_path);
 }

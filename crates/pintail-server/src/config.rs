@@ -239,6 +239,11 @@ pub struct Oidc {
     /// how far past `exp` (or before `nbf`) a token is still taken, in seconds, for clocks apart
     #[serde(default = "default_leeway")]
     pub leeway_secs: u64,
+    /// the claim that lists the databases a token's user may open, for users that are not in `[[users]]`: a JSON
+    /// array of names, or one string of names apart by spaces or commas. Without it, a token's user must be one of
+    /// `[[users]]`; a user that is keeps its `databases`, whatever its token says.
+    #[serde(default)]
+    pub databases_claim: Option<String>,
 }
 
 fn default_user_claim() -> String {
@@ -268,6 +273,8 @@ pub struct Tenant {
     pub memory_limit: Option<String>,
     /// The threads one of its queries runs on.
     pub threads: Option<usize>,
+    /// The space its file may use (`"10GB"`): past it, statements that could grow it are refused (`53100`).
+    pub max_database_size: Option<String>,
 }
 
 /// The limits of the `[limits]` section.
@@ -389,6 +396,18 @@ impl Config {
                 return Err(format!(
                     "tenants.{name}.memory_limit {limit:?} is not a size such as \"4GB\""
                 ));
+            }
+            if let Some(size) = &tenant.max_database_size {
+                if crate::quota::parse_size(size).is_none() {
+                    return Err(format!(
+                        "tenants.{name}.max_database_size {size:?} is not a size such as \"10GB\""
+                    ));
+                }
+                if self.data_dir.is_none() {
+                    return Err(format!(
+                        "tenants.{name}.max_database_size needs data_dir: databases in memory have no file"
+                    ));
+                }
             }
         }
         if let Some(backup) = &self.backup {

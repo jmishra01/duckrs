@@ -348,10 +348,15 @@ impl Verifier {
 
     /// The user a token logs in, or why it doesn't: a bad signature, another issuer or audience, an expired token.
     pub(crate) fn user(&self, token: &str) -> Result<String, String> {
+        self.identity(token).map(|identity| identity.name)
+    }
+
+    /// The user a token logs in, and the databases its `databases_claim` lists, or why it doesn't log in.
+    pub(crate) fn identity(&self, token: &str) -> Result<Identity, String> {
         self.user_at(token, SystemTime::now())
     }
 
-    fn user_at(&self, token: &str, now: SystemTime) -> Result<String, String> {
+    fn user_at(&self, token: &str, now: SystemTime) -> Result<Identity, String> {
         let mut parts = token.split('.');
         let (Some(header), Some(payload), Some(signature), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -408,7 +413,7 @@ impl Verifier {
             .any(|key| key.verifies(&header.alg, message, signature))
     }
 
-    fn check_claims(&self, claims: &serde_json::Value, now: SystemTime) -> Result<String, String> {
+    fn check_claims(&self, claims: &serde_json::Value, now: SystemTime) -> Result<Identity, String> {
         let config = &self.config;
         if claims["iss"].as_str() != Some(config.issuer.as_str()) {
             return Err(format!("the token's issuer is not {:?}", config.issuer));
@@ -433,14 +438,47 @@ impl Verifier {
         {
             return Err("the token is not valid yet (nbf)".into());
         }
-        match claims[config.user_claim.as_str()].as_str() {
-            Some(user) if !user.is_empty() => Ok(user.to_string()),
-            _ => Err(format!(
-                "the token has no {:?} claim to name its user",
-                config.user_claim
-            )),
-        }
+        let name = match claims[config.user_claim.as_str()].as_str() {
+            Some(user) if !user.is_empty() => user.to_string(),
+            _ => {
+                return Err(format!(
+                    "the token has no {:?} claim to name its user",
+                    config.user_claim
+                ));
+            }
+        };
+        let databases = config
+            .databases_claim
+            .as_deref()
+            .and_then(|claim| databases_of(&claims[claim]));
+        Ok(Identity { name, databases })
     }
+}
+
+/// Who a token logs in: its user, and the databases its `databases_claim` lists, if the server has one and the token
+/// has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub(crate) name: String,
+    pub(crate) databases: Option<Vec<String>>,
+}
+
+/// The database names of a claim: a JSON array of strings, or a string of names apart by spaces or commas. `"*"`
+/// (every database) is not taken from a token, nor a name that is not a database's.
+fn databases_of(claim: &serde_json::Value) -> Option<Vec<String>> {
+    let names: Vec<&str> = match claim {
+        serde_json::Value::Array(items) => items.iter().filter_map(serde_json::Value::as_str).collect(),
+        serde_json::Value::String(text) => text.split([' ', ',']).collect(),
+        _ => return None,
+    };
+    Some(
+        names
+            .into_iter()
+            .map(str::trim)
+            .filter(|name| crate::config::valid_database_name(name))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -494,6 +532,7 @@ pub(crate) mod tests {
             jwks_refresh_secs: 300,
             user_claim: "email".into(),
             leeway_secs: 30,
+            databases_claim: None,
         };
         (Verifier::new(&config).unwrap(), path)
     }
@@ -597,5 +636,18 @@ pub(crate) mod tests {
         assert!(keys[0].verifies("RS256", message, &signature));
         assert!(!keys[0].verifies("RS256", b"something else", &signature));
         assert!(!keys[0].verifies("ES256", message, &signature));
+    }
+
+    #[test]
+    fn the_databases_claim_lists_names_as_an_array_or_a_string() {
+        use serde_json::json;
+        let names = |claim: serde_json::Value| databases_of(&claim);
+        assert_eq!(names(json!(["hr", "sales"])), Some(vec!["hr".into(), "sales".into()]));
+        assert_eq!(names(json!("hr sales")), Some(vec!["hr".into(), "sales".into()]));
+        assert_eq!(names(json!("hr, sales")), Some(vec!["hr".into(), "sales".into()]));
+        // every database, or names that are not a database's, are not taken from a token
+        assert_eq!(names(json!(["*", "../etc", "hr"])), Some(vec!["hr".into()]));
+        assert_eq!(names(json!(5)), None);
+        assert_eq!(names(serde_json::Value::Null), None);
     }
 }
