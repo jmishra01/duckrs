@@ -1292,3 +1292,129 @@ async fn get_schema_and_poll_flight_info_answer_for_a_query() {
     let error = client.inner_mut().get_schema(anonymous).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unauthenticated, "{error}");
 }
+
+/// Flight's session actions, with their messages written out here as `Flight.proto` has them (apart from the
+/// server's own), so the test checks the wire form too.
+mod session_messages {
+    use std::collections::HashMap;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Value {
+        #[prost(oneof = "Kind", tags = "1, 2")]
+        pub kind: Option<Kind>,
+    }
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Kind {
+        #[prost(string, tag = "1")]
+        Text(String),
+        #[prost(bool, tag = "2")]
+        Bool(bool),
+    }
+    /// `SetSessionOptionsRequest` and `GetSessionOptionsResult`
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Options {
+        #[prost(map = "string, message", tag = "1")]
+        pub options: HashMap<String, Value>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Error {
+        #[prost(int32, tag = "1")]
+        pub value: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SetResult {
+        #[prost(map = "string, message", tag = "1")]
+        pub errors: HashMap<String, Error>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct CloseResult {
+        #[prost(int32, tag = "1")]
+        pub status: i32,
+    }
+}
+
+/// ADBC's current catalog and schema are the session's options, and `CloseSession` ends the session at once.
+#[tokio::test]
+async fn session_options_set_the_schema_and_close_session_ends_it() {
+    use arrow_flight::Action;
+    use prost::Message;
+    use session_messages::{CloseResult, Kind, Options, SetResult, Value};
+    use std::collections::HashMap;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE SCHEMA staging".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE TABLE staging.raw AS SELECT 7 AS n".into(), None)
+        .await
+        .unwrap();
+    async fn act(client: &mut FlightSqlServiceClient<Channel>, kind: &str, body: Vec<u8>) -> Vec<u8> {
+        let action = Action {
+            r#type: kind.into(),
+            body: body.into(),
+        };
+        let results: Vec<arrow_flight::Result> = client.do_action(action).await.unwrap().try_collect().await.unwrap();
+        results[0].body.to_vec()
+    }
+    let text = |value: &str| Value {
+        kind: Some(Kind::Text(value.into())),
+    };
+    let current = |bytes: Vec<u8>| -> HashMap<String, String> {
+        Options::decode(&*bytes)
+            .unwrap()
+            .options
+            .into_iter()
+            .map(|(name, value)| match value.kind {
+                Some(Kind::Text(text)) => (name, text),
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect()
+    };
+
+    let options = current(act(&mut client, "GetSessionOptions", Vec::new()).await);
+    assert_eq!(options["catalog"], "memory");
+    assert_eq!(options["schema"], "main");
+
+    let set = Options {
+        options: HashMap::from([("schema".to_string(), text("staging"))]),
+    };
+    let result = SetResult::decode(&*act(&mut client, "SetSessionOptions", set.encode_to_vec()).await).unwrap();
+    assert!(result.errors.is_empty(), "{result:?}");
+    assert_eq!(
+        current(act(&mut client, "GetSessionOptions", Vec::new()).await)["schema"],
+        "staging"
+    );
+    // a table of the schema, unqualified
+    let (_, batches) = query(&mut client, "SELECT n FROM raw").await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+
+    // a schema there isn't, a value that is no string, an option there isn't: each named, with why
+    let set = Options {
+        options: HashMap::from([
+            ("schema".to_string(), text("nowhere")),
+            (
+                "catalog".to_string(),
+                Value {
+                    kind: Some(Kind::Bool(true)),
+                },
+            ),
+            ("timezone".to_string(), text("UTC")),
+        ]),
+    };
+    let result = SetResult::decode(&*act(&mut client, "SetSessionOptions", set.encode_to_vec()).await).unwrap();
+    let why = |name: &str| result.errors[name].value;
+    // INVALID_VALUE 2, INVALID_NAME 1
+    assert_eq!((why("schema"), why("catalog"), why("timezone")), (2, 2, 1));
+    assert_eq!(
+        current(act(&mut client, "GetSessionOptions", Vec::new()).await)["schema"],
+        "staging"
+    );
+
+    // CLOSED 1; the token then opens nothing
+    let closed = CloseResult::decode(&*act(&mut client, "CloseSession", Vec::new()).await).unwrap();
+    assert_eq!(closed.status, 1);
+    let error = client.execute("SELECT 1".into(), None).await.unwrap_err();
+    assert!(error.to_string().contains("no such session"), "{error}");
+}
