@@ -39,7 +39,7 @@ fn same(a: &dyn PhysicalOperator, b: &dyn PhysicalOperator) -> bool {
 }
 
 /// The CTE whose rows `pipeline` scans, if it does.
-fn scanned_cte<'a>(pipeline: &Pipeline<'_>, ctes: &[&'a PhysicalMaterializedCte]) -> Option<usize> {
+fn scanned_cte(pipeline: &Pipeline<'_>, ctes: &[&PhysicalMaterializedCte]) -> Option<usize> {
     let scan = pipeline.source.as_working_table()?;
     ctes.iter().position(|cte| Arc::ptr_eq(&scan.working, &cte.data))
 }

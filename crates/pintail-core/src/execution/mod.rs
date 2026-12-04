@@ -1152,7 +1152,6 @@ impl Pipeline<'_> {
                 profiler.set_rows_scanned(self.source);
             }
             self.finish_operators(&mut operator_states, &mut sink)?;
-            drop(sink);
             for (d, mut states) in direct.iter().zip(consumer_states) {
                 d.finish_operators(&mut states, &mut |chunk| d.sink.sink_input(d.input, chunk))?;
             }
