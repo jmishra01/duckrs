@@ -182,6 +182,8 @@ pub struct Flight {
     next_session: Arc<AtomicI32>,
     /// what `GetSqlInfo` answers
     sql_info: Arc<SqlInfoData>,
+    /// how query results are written: their compression
+    ipc_options: arrow_ipc::writer::IpcWriteOptions,
     /// what `GetXdbcTypeInfo` answers
     xdbc_types: Arc<XdbcTypeInfoData>,
 }
@@ -198,6 +200,14 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
             .map_err(|error| format!("flight TLS: {error}"))?;
     }
     let sql_info = flight_sql_info::sql_info(server.config.limits.max_connections)?;
+    let ipc_options = ipc_options(
+        server
+            .config
+            .flight
+            .as_ref()
+            .map(|flight| flight.compression)
+            .unwrap_or_default(),
+    )?;
     // what a client sends: a batch ingested or bound can be one message (Arrow C++'s client does not split it)
     let max_message = server
         .config
@@ -209,6 +219,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
         sql_info: Arc::new(sql_info),
+        ipc_options,
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
@@ -447,6 +458,7 @@ impl Flight {
             }
         });
         let stream = FlightDataEncoderBuilder::new()
+            .with_options(self.ipc_options.clone())
             .with_schema(schema)
             .build(batches)
             .map(|item| item.map_err(Status::from));
@@ -720,6 +732,20 @@ fn info(
     Ok(Response::new(info))
 }
 
+/// How query results are written, with `[flight] compression`.
+fn ipc_options(compression: crate::config::Compression) -> Result<arrow_ipc::writer::IpcWriteOptions, String> {
+    use crate::config::Compression;
+    use arrow_ipc::CompressionType;
+    let codec = match compression {
+        Compression::None => None,
+        Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
+        Compression::Zstd => Some(CompressionType::ZSTD),
+    };
+    arrow_ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(codec)
+        .map_err(|error| format!("flight compression: {error}"))
+}
+
 /// A `DoGet` answer of one batch.
 fn one_batch(batch: RecordBatch) -> Response<DoGetStream> {
     let stream = FlightDataEncoderBuilder::new()
@@ -778,17 +804,67 @@ async fn run<T: Send + 'static>(
     session: Arc<FlightSession>,
     work: impl FnOnce(&mut Connection) -> T + Send + 'static,
 ) -> Result<T, Status> {
+    // a client that gives up on the call (its deadline passed, it went away) drops this future: the guard then
+    // interrupts the work if it runs, or the work is skipped if it has not started
+    let call = Arc::new(Mutex::new(Call::Waiting));
+    let _abandon = Abandon {
+        call: call.clone(),
+        session: session.clone(),
+    };
     let permit = server
         .query_permit()
         .await
         .map_err(|error| Status::resource_exhausted(error.to_string()))?;
-    tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut connection = crate::lock(&session.connection);
-        work(&mut connection)
+        {
+            let mut state = crate::lock(&call);
+            if *state == Call::Abandoned {
+                return None;
+            }
+            *state = Call::Running;
+        }
+        let value = work(&mut connection);
+        // under the lock the guard interrupts with, so an interrupt that came as the work ended is not left set
+        // for the session's next statement
+        let mut state = crate::lock(&call);
+        *state = Call::Done;
+        session.interrupt.clear();
+        Some(value)
     })
     .await
-    .map_err(|error| Status::internal(error.to_string()))
+    .map_err(|error| Status::internal(error.to_string()))?;
+    done.ok_or_else(|| Status::cancelled("the client gave up on the call"))
+}
+
+/// Where the work of a call is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Waiting,
+    Running,
+    Done,
+    Abandoned,
+}
+
+/// Dropped with the future of a call: when the call did not end, interrupts its work or keeps it from starting.
+struct Abandon {
+    call: Arc<Mutex<Call>>,
+    session: Arc<FlightSession>,
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        let mut state = crate::lock(&self.call);
+        match *state {
+            Call::Done => {}
+            Call::Running => {
+                self.session.interrupt.interrupt();
+                *state = Call::Abandoned;
+            }
+            Call::Waiting | Call::Abandoned => *state = Call::Abandoned,
+        }
+    }
 }
 
 /// What the blocking side of a query sends the stream of its `DoGet`.

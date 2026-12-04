@@ -27,7 +27,8 @@ clap.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "json"] }
 arrow-flight = { version = "60", features = ["flight-sql"] }
-arrow-ipc = "60"
+# lz4 and zstd: results compressed by `[flight] compression`, and compressed batches clients send
+arrow-ipc = { version = "60", features = ["lz4", "zstd"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
 base64 = "0.22"
 prost = "0.14"

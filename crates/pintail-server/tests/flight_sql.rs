@@ -33,6 +33,7 @@ fn config() -> Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
             max_message_mb: 256,
+            compression: Default::default(),
         }),
         users: vec![
             User {
@@ -1479,4 +1480,153 @@ async fn ingest_takes_a_batch_sent_as_one_large_message() {
         Ok(response) => response.into_inner().try_collect::<Vec<_>>().await.unwrap_err(),
     };
     assert!(error.message().contains("too large"), "{error}");
+}
+
+/// A client that gives up on a call (its deadline passes) stops the statement the call runs, so the session's
+/// connection is free for its next statement; a query that stops being read already did. (Should this regress, the
+/// test hangs rather than fails: the count that is not interrupted keeps its runtime from shutting down.)
+#[tokio::test]
+async fn an_update_whose_client_gives_up_is_interrupted() {
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let token = client.token().unwrap().clone();
+    // the same session, over a channel whose calls give up after half a second
+    let hasty = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .timeout(Duration::from_millis(500))
+        .connect()
+        .await
+        .unwrap();
+    let mut hasty = FlightSqlServiceClient::new(hasty);
+    hasty.set_token(token);
+    let error = hasty
+        .execute_update(
+            "CREATE TABLE slow AS SELECT count(*) AS c FROM range(1000000000000)".into(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("timeout") || error.to_string().contains("deadline"),
+        "{error}"
+    );
+    // without the interrupt, this waits for the count, which does not end
+    let next = tokio::time::timeout(Duration::from_secs(20), query(&mut client, "SELECT 7 AS x")).await;
+    let (_, batches) = next.expect("the session's connection is still busy").unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+    // the interrupted statement left nothing, and the interrupt did not stop the statement after it
+    let error = query(&mut client, "SELECT * FROM slow").await.unwrap_err();
+    assert!(error.contains("slow"), "{error}");
+}
+
+/// With `[flight] compression`, a query's batches come with their buffers compressed by that codec, and read back the
+/// same; a batch a client sends compressed is read too, whatever the setting.
+#[tokio::test]
+async fn results_are_compressed_as_set_and_compressed_batches_are_read() {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::sql::{
+        CommandStatementIngest, ProstMessageExt, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+    };
+    use arrow_flight::{FlightData, FlightDescriptor};
+    use arrow_ipc::{CompressionType, root_as_message};
+    use futures::StreamExt;
+    use pintail::arrow::datatypes::{Field, Schema};
+    use pintail_server::config::Compression;
+    use prost::Message;
+
+    // the codec of each record batch message of a result, and the bytes of their bodies
+    async fn fetch(compression: Compression) -> (Vec<Option<CompressionType>>, usize, i64) {
+        let mut config = config();
+        config.flight.as_mut().unwrap().compression = compression;
+        let (_server, address) = start(config).await;
+        let mut client = logged_in(address).await;
+        let sql = "SELECT i % 100 AS small, 'text ' || (i % 7) AS label FROM range(200000) t(i)";
+        let info = client.execute(sql.into(), None).await.unwrap();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let mut request = tonic::Request::new(ticket.clone());
+        let bearer = format!("Bearer {}", client.token().unwrap());
+        request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+        let messages: Vec<FlightData> = client
+            .inner_mut()
+            .do_get(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut codecs = Vec::new();
+        let mut bytes = 0;
+        for data in &messages {
+            let message = root_as_message(&data.data_header).unwrap();
+            if let Some(batch) = message.header_as_record_batch() {
+                codecs.push(batch.compression().map(|compression| compression.codec()));
+                bytes += data.data_body.len();
+            }
+        }
+        // and the rows read back
+        let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+        let sum: i64 = batches
+            .iter()
+            .map(|batch| {
+                pintail::arrow::compute::sum(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap())
+                    .unwrap_or(0)
+            })
+            .sum();
+        (codecs, bytes, sum)
+    }
+
+    let (plain, plain_bytes, plain_sum) = fetch(Compression::None).await;
+    assert!(!plain.is_empty() && plain.iter().all(Option::is_none), "{plain:?}");
+    for (compression, codec) in [
+        (Compression::Lz4, CompressionType::LZ4_FRAME),
+        (Compression::Zstd, CompressionType::ZSTD),
+    ] {
+        let (codecs, bytes, sum) = fetch(compression).await;
+        assert!(codecs.iter().all(|c| *c == Some(codec)), "{compression:?}: {codecs:?}");
+        assert!(bytes * 3 < plain_bytes, "{compression:?}: {bytes} of {plain_bytes}");
+        assert_eq!(sum, plain_sum);
+    }
+
+    // a client that sends its batch compressed, to a server that compresses nothing
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..10_000))]).unwrap();
+    let command = CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: TableNotExistOption::Create as i32,
+            if_exists: TableExistsOption::Append as i32,
+        }),
+        table: "sent".into(),
+        ..Default::default()
+    };
+    let options = arrow_ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(Some(CompressionType::ZSTD))
+        .unwrap();
+    let stream = FlightDataEncoderBuilder::new()
+        .with_options(options)
+        .with_flight_descriptor(Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec())))
+        .build(futures::stream::iter([Ok(batch)]))
+        .map(|data| data.unwrap());
+    let mut request = tonic::Request::new(stream);
+    let bearer = format!("Bearer {}", client.token().unwrap());
+    request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+    let _: Vec<arrow_flight::PutResult> = client
+        .inner_mut()
+        .do_put(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    let (_, batches) = query(&mut client, "SELECT sum(n) AS s FROM sent").await.unwrap();
+    let sum = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(sum, (0..10_000i128).sum::<i128>());
 }
