@@ -554,6 +554,32 @@ pub fn try_cast_string_to_hugeint(input: &[u8]) -> Option<i128> {
 }
 
 fn string_to_integer(input: &[u8], hugeint: bool) -> Option<i128> {
+    plain_integer(input).or_else(|| any_integer(input, hugeint))
+}
+
+/// An integer written as at most 18 digits with an optional `-`, and nothing else: what most text that is read as an
+/// integer looks like, read in one pass. `None` for anything else, which [`any_integer`] reads.
+#[inline]
+fn plain_integer(input: &[u8]) -> Option<i128> {
+    let (negative, digits) = match input.split_first()? {
+        (b'-', rest) => (true, rest),
+        _ => (false, input),
+    };
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + i64::from(b - b'0');
+    }
+    Some(i128::from(if negative { -value } else { value }))
+}
+
+/// [`string_to_integer`] of any text.
+fn any_integer(input: &[u8], hugeint: bool) -> Option<i128> {
     let mut buf = input;
     while let [first, rest @ ..] = buf {
         if !is_space(*first) {
@@ -593,6 +619,11 @@ pub fn try_cast_string_to_bool(input: &[u8]) -> Option<bool> {
 
 /// `TryDoubleCast`: a number with surrounding spaces, `inf` or `nan`.
 pub fn try_cast_string_to_double(input: &[u8]) -> Option<f64> {
+    plain_double(input).or_else(|| any_double(input))
+}
+
+/// [`try_cast_string_to_double`] of any text.
+fn any_double(input: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(input)
         .ok()?
         .trim_matches(|c: char| c.is_ascii() && is_space(c as u8));
@@ -620,6 +651,45 @@ pub fn try_cast_string_to_double(input: &[u8]) -> Option<f64> {
         return text.replace('_', "").parse::<f64>().ok();
     }
     text.parse::<f64>().ok()
+}
+
+/// A number written as digits with at most one `.` among them and an optional sign, and nothing else, of at most 15
+/// digits: what most text that is read as a DOUBLE looks like. Its digits make an integer that a double holds
+/// exactly, and the power of ten it is divided by is exact too, so the one division rounds as `str::parse` does
+/// (`fast_float`'s first path, Clinger's). `None` for anything else, which `str::parse` reads.
+#[inline]
+fn plain_double(input: &[u8]) -> Option<f64> {
+    const POWERS: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let (negative, digits) = match input.first()? {
+        b'-' => (true, &input[1..]),
+        b'+' => (false, &input[1..]),
+        _ => (false, input),
+    };
+    if digits.is_empty() || digits.len() > 16 {
+        return None;
+    }
+    let mut mantissa: u64 = 0;
+    let mut count = 0;
+    let mut point = None;
+    for (i, &b) in digits.iter().enumerate() {
+        if b.is_ascii_digit() {
+            mantissa = mantissa * 10 + u64::from(b - b'0');
+            count += 1;
+        } else if b == b'.' && point.is_none() {
+            point = Some(i);
+        } else {
+            return None;
+        }
+    }
+    // ("." alone isn't a number; "1." and ".5" are)
+    if count == 0 || count > 15 {
+        return None;
+    }
+    let fraction = point.map_or(0, |at| digits.len() - at - 1);
+    let value = mantissa as f64 / POWERS[fraction];
+    Some(if negative { -value } else { value })
 }
 
 fn string_to_number<T: CastNumber>(
@@ -1734,6 +1804,76 @@ mod tests {
                     assert_eq!(plain, any, "{input:?} as DECIMAL({width},{scale})");
                 }
                 assert_eq!(string_to_decimal(input.as_bytes(), width, scale), any, "{input:?}");
+            }
+        }
+    }
+
+    /// The one-pass parse of plain doubles reads what the general one does, bit for bit, and leaves the rest to it.
+    #[test]
+    fn plain_double_matches_any_double() {
+        let mut inputs: Vec<String> = "0|1|-1|+1|12.5|-12.50|0.07|1.|.5|-.5|-0|-0.00|007|0.1|0.3|2.675|1.005|                                       999999999999999|9999999999999999|123456789012345.6|1.234567890123456|                                       0.000000000000001|.|-|+|-+1|1.2.3|1e2| 1|1 |1_0|inf|nan|"
+            .split('|')
+            .map(str::to_string)
+            .collect();
+        // prices as they are written: digits, a point, two digits
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let digits = (x % 16) as u32;
+            let n = x % 10u64.pow(digits.max(1));
+            let at = (x >> 40) as usize % (digits as usize + 2);
+            let mut text = n.to_string();
+            if at <= text.len() {
+                text.insert(at, '.');
+            }
+            if x & 1 == 1 {
+                text.insert(0, '-');
+            }
+            inputs.push(text);
+        }
+        for input in &inputs {
+            let any = any_double(input.as_bytes());
+            if let Some(plain) = plain_double(input.as_bytes()) {
+                assert_eq!(Some(plain.to_bits()), any.map(f64::to_bits), "{input:?}");
+            }
+            assert_eq!(
+                try_cast_string_to_double(input.as_bytes()).map(f64::to_bits),
+                any.map(f64::to_bits),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// The one-pass parse of plain integers reads what the general one does, and leaves the rest to it.
+    #[test]
+    fn plain_integer_matches_any_integer() {
+        let mut inputs: Vec<String> = "0|-0|1|-1|+1|007|-007|17|123456789012345678|-123456789012345678|\
+                                       1234567890123456789|99999999999999999999|1.5|1e3| 1|1 |1_000|0x1F|0b11|-|+||\
+                                       --1|1-"
+            .split('|')
+            .map(str::to_string)
+            .collect();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let digits = (x % 19) as u32;
+            let mut text = (x % 10u64.pow(digits.max(1))).to_string();
+            if x & 1 == 1 {
+                text.insert(0, '-');
+            }
+            inputs.push(text);
+        }
+        for input in &inputs {
+            for hugeint in [false, true] {
+                let any = any_integer(input.as_bytes(), hugeint);
+                if let Some(plain) = plain_integer(input.as_bytes()) {
+                    assert_eq!(Some(plain), any, "{input:?}");
+                }
+                assert_eq!(string_to_integer(input.as_bytes(), hugeint), any, "{input:?}");
             }
         }
     }

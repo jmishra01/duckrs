@@ -50,7 +50,19 @@ impl StringT {
         assert!(bytes.len() <= Self::INLINE_LENGTH, "string too long to inline");
         // Zero the padding so equal strings have equal prefixes and bytes.
         let mut inlined = [0u8; 12];
-        inlined[..bytes.len()].copy_from_slice(bytes);
+        // in two loads that overlap, of fixed size, rather than a copy of any length
+        let len = bytes.len();
+        if len >= 8 {
+            inlined[..8].copy_from_slice(&bytes[..8]);
+            inlined[len - 4..len].copy_from_slice(&bytes[len - 4..]);
+        } else if len >= 4 {
+            inlined[..4].copy_from_slice(&bytes[..4]);
+            inlined[len - 4..len].copy_from_slice(&bytes[len - 4..]);
+        } else if len > 0 {
+            inlined[0] = bytes[0];
+            inlined[len / 2] = bytes[len / 2];
+            inlined[len - 1] = bytes[len - 1];
+        }
         let mut prefix = [0u8; 4];
         prefix.copy_from_slice(&inlined[..4]);
         let mut tail = [0u8; 8];
@@ -240,7 +252,28 @@ impl StringHeap {
         if bytes.len() <= StringT::INLINE_LENGTH {
             return StringT::inlined(bytes);
         }
+        Self::add_to(&mut self.arena.lock(), bytes)
+    }
+
+    /// [`Self::add`] of each of `strings`, under one lock (taken once they are all known, as working them out may
+    /// use this heap).
+    pub fn add_all<'a>(&self, strings: impl IntoIterator<Item = &'a [u8]>) -> Vec<StringT> {
+        let strings: Vec<&[u8]> = strings.into_iter().collect();
         let mut arena = self.arena.lock();
+        strings
+            .into_iter()
+            .map(|bytes| {
+                if bytes.len() <= StringT::INLINE_LENGTH {
+                    StringT::inlined(bytes)
+                } else {
+                    Self::add_to(&mut arena, bytes)
+                }
+            })
+            .collect()
+    }
+
+    /// Copies `bytes`, longer than an inlined string, into `arena`.
+    fn add_to(arena: &mut Arena, bytes: &[u8]) -> StringT {
         let fits = arena.chunks.last().is_some_and(|c| c.len - arena.used >= bytes.len());
         if !fits {
             let size = bytes.len().max(CHUNK_SIZE);
@@ -295,6 +328,22 @@ mod tests {
             assert_eq!(long.prefix(), *b"a mu");
         }
         assert_eq!(StringT::inlined(b"ab").prefix(), [b'a', b'b', 0, 0]);
+    }
+
+    /// An inlined string of each length holds its bytes and zeros after them, so equal strings are equal as bits.
+    #[test]
+    fn inlined_strings_of_every_length() {
+        let text = b"abcdefghijkl";
+        for len in 0..=StringT::INLINE_LENGTH {
+            let string = StringT::inlined(&text[..len]);
+            // SAFETY: an inlined string holds its own bytes.
+            assert_eq!(unsafe { string.as_bytes() }, &text[..len]);
+            let mut padded = [0u8; 12];
+            padded[..len].copy_from_slice(&text[..len]);
+            assert_eq!(string.prefix(), padded[..4]);
+            // SAFETY: an inlined string's tail is its bytes 4..12.
+            assert_eq!(unsafe { string.tail.bytes }, padded[4..]);
+        }
     }
 
     #[test]
