@@ -304,7 +304,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
@@ -324,6 +324,21 @@ going over the memory limit; `cargo clippy --workspace --all-targets -- -D warni
 | Docker image | Passes: the image builds (`--build-arg JOBS=2` caps the compile jobs), turns healthy, takes psql over TLS, stops on `docker stop` in under a second after a checkpoint, and keeps its data in the volume across a restart. It is 159 MB (phase 198): the binary is 58 MB with function names but no line tables (`--build-arg DEBUG=line-tables-only` keeps them, for 403 MB). With `[backup]` on and a volume at `/var/backups/pintail`, it writes a backup each round, and copying one over `sales.db` while the container is stopped restores it. |
 
 Phase 1 is done once the engine enforces `memory_limit` and the third check passes.
+
+**Done for phase 2:** a Flight SQL client logs in over TLS, runs TPC-H Q1–Q22 and gets the engine's own Arrow
+results; several sessions do so at once; it prepares and binds, ingests, runs transactions and cancels; ADBC's
+metadata calls (`GetSqlInfo`, catalogs, schemas, tables, keys, type info) answer; clippy passes.
+
+**Phase 2 status (2026-12-04, phases 199–230).** Everything in the phase 2 row is built, and `tests/flight_sql.rs`
+checks it with arrow-flight's own client:
+
+| Criterion | Result |
+|---|---|
+| TPC-H Q1–Q22 like the engine | Passes (phase 230): 8 sessions at once each run all 22 at SF 0.01, and every result is the engine's in-process Arrow batch, schema and values. TLS is checked by its own test. |
+| Prepared statements, ingest, transactions, cancel | Pass: each has its tests (phases 202–210, 228). |
+| ADBC's metadata calls | Pass (phases 202, 207, 218, 221). |
+| clippy | Passes. |
+| A real ADBC or pyarrow client | Not checked: it needs their packages, from PyPI. The option names of session options (`catalog`, `schema`) and how Arrow C++'s client sends batches (one message each) are expected, not seen. |
 
 ## 12. Open questions
 

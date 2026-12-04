@@ -1630,3 +1630,61 @@ async fn results_are_compressed_as_set_and_compressed_batches_are_read() {
         .value(0);
     assert_eq!(sum, (0..10_000i128).sum::<i128>());
 }
+
+/// Phase 2's check, as phase 1's is TPC-H over psql: TPC-H Q1–Q22 over Flight SQL give, from several sessions at once,
+/// the Arrow batches the engine gives in-process for the same data (`CALL dbgen` is deterministic).
+#[tokio::test(flavor = "multi_thread")]
+async fn tpch_over_flight_matches_the_engine() {
+    use pintail::arrow::compute::concat_batches;
+    const CLIENTS: usize = 8;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CALL dbgen(sf = 0.01)".into(), None)
+        .await
+        .unwrap();
+
+    // the engine's answers, in-process
+    let database = pintail::Database::open_in_memory().unwrap();
+    let mut local = database.connect().unwrap();
+    local.query("CALL dbgen(sf = 0.01)").unwrap();
+    let queries: Vec<String> = {
+        let result = local
+            .query("SELECT query FROM tpch_queries() ORDER BY query_nr")
+            .unwrap();
+        (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect()
+    };
+    assert_eq!(queries.len(), 22);
+    let expected: Vec<RecordBatch> = queries
+        .iter()
+        .map(|sql| {
+            let batches = local.query_arrow(sql, 2048).unwrap();
+            concat_batches(&batches[0].schema(), &batches).unwrap()
+        })
+        .collect();
+    let expected = Arc::new(expected);
+    let queries = Arc::new(queries);
+
+    // every client runs every query, each starting at another one
+    let mut runs = Vec::new();
+    for first in 0..CLIENTS {
+        let (queries, expected) = (queries.clone(), expected.clone());
+        // a session (and connection) of its own
+        let mut client = logged_in(address).await;
+        runs.push(tokio::spawn(async move {
+            for step in 0..queries.len() {
+                let number = (first * 3 + step) % queries.len();
+                let (schema, batches) = query(&mut client, &queries[number]).await.unwrap();
+                let got = concat_batches(&Arc::new(schema), &batches).unwrap();
+                let want = &expected[number];
+                assert_eq!(got.schema(), want.schema(), "Q{} schema", number + 1);
+                assert_eq!(&got, want, "Q{} from client {first}", number + 1);
+            }
+        }));
+    }
+    for run in runs {
+        run.await.unwrap();
+    }
+}
