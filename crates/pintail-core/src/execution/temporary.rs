@@ -271,6 +271,44 @@ impl Held {
         self.bytes += bytes;
         Ok(())
     }
+
+    /// Holds `bytes` in all: what it grows by from the pool, evicting cached blocks for room, or C++'s
+    /// out-of-memory error after `what` ("could not allocate block of size 30.5 MiB"); what it shrinks by back.
+    /// For a reader's buffers, which C++ allocates through the buffer manager (`EvictBlocksOrThrow`).
+    pub fn set(&mut self, bytes: usize, what: impl FnOnce() -> String) -> Result<()> {
+        if bytes <= self.bytes {
+            self.memory.release(self.tag, self.bytes - bytes);
+        } else {
+            let more = bytes - self.bytes;
+            self.memory.pool.reserve(self.tag, more, what)?;
+            self.memory.held[self.tag.index()].fetch_add(more, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// What it holds.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// `could not allocate block of size …`: the error C++ gives when the buffer manager has no room for a block of
+/// `bytes` (a CSV buffer).
+pub fn block_error(bytes: usize) -> String {
+    format!(
+        "could not allocate block of size {}",
+        bytes_to_human_readable(bytes as u64)
+    )
+}
+
+/// `failed to allocate data of size …`: the error C++ gives when its buffer allocator has no room for `bytes` (what
+/// the Parquet reader reads and decompresses).
+pub fn data_error(bytes: usize) -> String {
+    format!(
+        "failed to allocate data of size {}",
+        bytes_to_human_readable(bytes as u64)
+    )
 }
 
 impl Drop for Held {
