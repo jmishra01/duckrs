@@ -44,6 +44,7 @@ listen = "127.0.0.1:9187"
 listen = "127.0.0.1:31337"
 # session_idle_secs = 600         # a session unused this long is closed; the client logs in again
 # max_message_mb = 256            # the largest message a client may send (a batch ingested or bound)
+# compression = "none"           # query results' Arrow buffers: "none", "lz4" or "zstd" (for slow links)
 
 # Logs go to stderr: a line per statement (user, database, command, rows, duration, outcome; never the SQL or
 # its values), sessions opening and closing, failed logins. Each line shows the default.

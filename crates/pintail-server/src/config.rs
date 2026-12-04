@@ -94,6 +94,24 @@ pub struct Flight {
     /// client sends as one message (C++'s Flight server takes any size).
     #[serde(default = "default_max_message_mb")]
     pub max_message_mb: usize,
+    /// How query results are compressed, buffer by buffer, as Arrow IPC compresses them.
+    #[serde(default)]
+    pub compression: Compression,
+}
+
+/// The compression of the Arrow IPC buffers of query results: what a client must be able to read. Every Arrow
+/// implementation that reads IPC compression reads both codecs (pyarrow, Arrow C++'s ADBC driver, arrow-rs with
+/// `ipc_compression`); a client that reads none needs `none`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Compression {
+    /// uncompressed: fastest on a local network, and what every client reads
+    #[default]
+    None,
+    /// LZ4 frames: cheap to compress, about half the bytes of typical results
+    Lz4,
+    /// Zstandard: fewer bytes than LZ4 for more CPU, for slow links
+    Zstd,
 }
 
 fn default_flight_listen() -> SocketAddr {
