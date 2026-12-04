@@ -1712,10 +1712,13 @@ fn plan_file(
     scan: &ParquetScanData,
     filter: Option<&crate::planner::expression::BoundExpr>,
     metadata: &ParquetMetaData,
+    input: &PrefetchFile,
     path: &str,
     read_leaves: &[usize],
     only: Option<usize>,
 ) -> Result<FilePlan> {
+    // the accepted column gap the page index is read with: as pinned, or as the reader has it now
+    let gap = scan.prefetch.column_gap.unwrap_or_else(|| input.heads.lock().gap());
     let count = metadata.num_row_groups();
     let selected = row_groups_to_scan(scan, filter, metadata, path, only);
     let mut plan = FilePlan {
@@ -1724,7 +1727,6 @@ fn plan_file(
     };
     let page_filter = filter.filter(|_| selected.is_some() && scan.page_pruning.use_page_index);
     let columns = page_filter.map(|filter| page_index::PageIndexColumns::new(scan, metadata, path, filter));
-    let mut file = None;
     for group in (0..count).filter(|group| only.is_none_or(|only| only == *group)) {
         if selected.as_ref().is_some_and(|selected| !selected.contains(&group)) {
             plan.events.push(("SkipRowGroup", group, None));
@@ -1732,13 +1734,6 @@ fn plan_file(
         }
         let mut ranges = None;
         if let (Some(filter), Some(columns)) = (page_filter, &columns) {
-            if file.is_none() {
-                let opened = File::open(path)
-                    .map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
-                let size = opened.metadata().map(|m| m.len()).unwrap_or(0);
-                file = Some((opened, size));
-            }
-            let (file, size) = file.as_mut().expect("just opened");
             let row_group = metadata.row_group(group);
             ranges = page_index::row_ranges(
                 scan,
@@ -1746,9 +1741,9 @@ fn plan_file(
                 metadata,
                 row_group,
                 filter,
-                file,
+                input,
                 path,
-                *size,
+                gap,
                 read_leaves,
             )?;
             if let Some(ranges) = &ranges {
@@ -2317,7 +2312,7 @@ fn open_file(
                 .is_none_or(|roots| roots.contains(&descr.get_column_root_idx(leaf)))
         })
         .collect();
-    let plan = plan_file(scan, filter, &metadata, path, &read_leaves, only)?;
+    let plan = plan_file(scan, filter, &metadata, &opened.input, path, &read_leaves, only)?;
     for (event, group, skipped) in &plan.events {
         let mut info = vec![("file", path.to_string()), ("row_group_id", group.to_string())];
         if let Some(skipped) = skipped {
@@ -2388,9 +2383,6 @@ fn open_file(
         Some(reader) if pages_skipped && metadata.page_index().is_none_or(|index| !index.has_offset_indexes()) => {
             match with_offset_index(&opened.input, reader, &plan.groups, &read_leaves) {
                 Some(reader) => {
-                    if let Some(kept) = state.opened.as_mut().filter(|kept| kept.file == opened.file) {
-                        kept.reader = Some(reader.clone());
-                    }
                     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(opened.input.clone(), reader)
                         .with_batch_size(STANDARD_VECTOR_SIZE);
                     match projection {
@@ -2452,36 +2444,75 @@ fn open_file(
     Ok(bytes)
 }
 
-/// `reader` with the offset index of its file, where the row groups `groups` read have one that is valid for each
-/// of the leaves `leaves`.
+/// `PAGE_INDEX_WHOLE_CHUNK_AFTER_CACHED_BLOCKS`: a column chunk with at least this many small cached blocks is read
+/// whole instead of page by page, unless it is larger than `PAGE_INDEX_WHOLE_CHUNK_MAX_MEMORY_SHARE` of the limit.
+const PAGE_INDEX_WHOLE_CHUNK_AFTER_CACHED_BLOCKS: usize = 4;
+const PAGE_INDEX_WHOLE_CHUNK_MAX_MEMORY_SHARE: u64 = 4;
+
+/// `reader` with the OffsetIndexes of the leaves `leaves` of the row groups `groups` read, those the page index
+/// planning read, where each is valid.
 fn with_offset_index(
     input: &PrefetchFile,
     reader: &parquet::arrow::arrow_reader::ArrowReaderMetadata,
     groups: &[(usize, Option<Vec<page_index::RowRange>>)],
     leaves: &[usize],
 ) -> Option<parquet::arrow::arrow_reader::ArrowReaderMetadata> {
-    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
-    use parquet::file::reader::Length;
-    let mut loader = ParquetMetaDataReader::new_with_metadata((**reader.metadata()).clone())
-        .with_column_index_policy(PageIndexPolicy::Skip)
-        .with_offset_index_policy(PageIndexPolicy::Optional);
-    loader.read_page_indexes(input).ok()?;
-    let metadata = loader.finish().ok()?;
+    use parquet::file::metadata::ParquetMetaDataBuilder;
+    let metadata = reader.metadata();
+    let mut offsets: Vec<Vec<Option<parquet::file::page_index::offset_index::OffsetIndexMetaData>>> = metadata
+        .row_groups()
+        .iter()
+        .map(|group| vec![None; group.num_columns()])
+        .collect();
     for (group, _) in groups {
         let row_group = metadata.row_group(*group);
         let rows = row_group.num_rows().max(0) as u64;
-        let index = metadata.page_index_for_row_group(*group);
         for &leaf in leaves {
-            let locations = index.offset_index(leaf)?.page_locations();
-            if !page_index::arrow_offset_index_is_valid(locations, rows, input.len(), row_group.column(leaf)) {
-                return None;
-            }
+            offsets[*group][leaf] = Some(page_index::arrow_offset_index(input, row_group.column(leaf), rows)?);
         }
     }
+    let provider: Arc<dyn parquet::file::metadata::page_index::PageIndexProvider> = Arc::new(OffsetIndexes(offsets));
+    let metadata = ParquetMetaDataBuilder::new_from_metadata((**metadata).clone())
+        .set_page_index(Some(provider))
+        .build();
     let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
         .with_schema(Arc::clone(reader.schema()))
         .with_skip_arrow_metadata(true);
     parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::new(metadata), options).ok()
+}
+
+/// The OffsetIndexes of a file the reader skips pages with, by row group and leaf.
+#[derive(Debug)]
+struct OffsetIndexes(Vec<Vec<Option<parquet::file::page_index::offset_index::OffsetIndexMetaData>>>);
+
+impl parquet::file::metadata::page_index::PageIndexProvider for OffsetIndexes {
+    fn has_offset_indexes(&self) -> bool {
+        true
+    }
+
+    fn has_column_indexes(&self) -> bool {
+        false
+    }
+
+    fn column_index(
+        &self,
+        _row_group: usize,
+        _column: usize,
+    ) -> Option<&parquet::file::page_index::column_index::ColumnIndexMetaData> {
+        None
+    }
+
+    fn offset_index(
+        &self,
+        row_group: usize,
+        column: usize,
+    ) -> Option<&parquet::file::page_index::offset_index::OffsetIndexMetaData> {
+        self.0.get(row_group)?.get(column)?.as_ref()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// The page size of a column chunk that does not say how many pages it has: what writers default to (parquet-mr,
@@ -3020,15 +3051,8 @@ impl PhysicalParquetScan {
             return Ok(());
         };
         let log = crate::logging::logs_parquet_prefetch(logger);
-        let Some((strategy, filter_heads)) = self.register(
-            &mut state.prefetch,
-            &info,
-            filters.as_deref(),
-            &input,
-            path,
-            log,
-            &mut read,
-        )?
+        let Some((strategy, filter_heads)) =
+            self.register(&mut state.prefetch, &info, filters.as_deref(), &input, log, &mut read)?
         else {
             state.row_group = Some(read);
             return Ok(());
@@ -3107,11 +3131,9 @@ impl PhysicalParquetScan {
         info: &GroupInfo,
         filters: Option<&ScanFilters>,
         input: &PrefetchFile,
-        path: &str,
         log: bool,
         read: &mut RowGroupRead,
     ) -> Result<Option<(prefetch::Strategy, usize)>> {
-        use parquet::file::reader::Length;
         use prefetch::Strategy;
         let metadata = &info.metadata;
         let group = metadata.row_group(info.group);
@@ -3199,11 +3221,23 @@ impl PhysicalParquetScan {
                 let (start, size) = chunk(leaf);
                 let pages = match &info.ranges {
                     Some(ranges) if descr.column(leaf).max_rep_level() == 0 => {
-                        page_index::page_ranges(path, input.len(), column, rows, ranges)
+                        page_index::page_ranges(input, column, rows, ranges)
                     }
                     _ => None,
                 };
                 match pages {
+                    // `ShouldReadChunkWhole`: a chunk the cache holds several small pieces of is probed again and
+                    // again; once a probe misses a page it is read whole, so that later reads of it hit the cache
+                    Some(pages)
+                        if heads.count_cached_blocks(start, size) >= PAGE_INDEX_WHOLE_CHUNK_AFTER_CACHED_BLOCKS
+                            && !pages.iter().all(|&(pos, len)| heads.is_cached(pos, len))
+                            && size
+                                <= crate::execution::temporary::current().limit() as u64
+                                    / PAGE_INDEX_WHOLE_CHUNK_MAX_MEMORY_SHARE =>
+                    {
+                        offset.get_or_insert(start);
+                        heads.add_absorbing(start, size, true, true)?;
+                    }
                     Some(pages) => {
                         let first_page = pages.first().map(|(pos, _)| *pos).filter(|&pos| pos >= start);
                         offset.get_or_insert(first_page.unwrap_or(start));
@@ -3436,7 +3470,9 @@ impl PhysicalOperator for PhysicalParquetScan {
             }
             let descr = metadata.file_metadata().schema_descr();
             let leaves: Vec<usize> = (0..descr.num_columns()).collect();
-            scanned += match plan_file(&self.scan, self.prune.as_ref(), &metadata, path, &leaves, None) {
+            let plan = PrefetchFile::open_unlogged(path)
+                .and_then(|input| plan_file(&self.scan, self.prune.as_ref(), &metadata, &input, path, &leaves, None));
+            scanned += match plan {
                 Ok(plan) => plan.groups.len(),
                 Err(_) => groups,
             };
