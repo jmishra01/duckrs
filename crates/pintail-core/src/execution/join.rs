@@ -826,6 +826,81 @@ struct FinishedBuild {
     /// a MARK join of a row `=`: the right sides of the conditions of every build row, and whether one of them can
     /// compare as unknown (`uncorrelated_condition_rows`, `uncorrelated_has_null`)
     mark_keys: OnceLock<(DataChunk, bool)>,
+    /// of integer keys close together, the group of each key by its value, which a probe key finds without a hash
+    dense: Option<DenseKeys>,
+}
+
+/// The groups of a build side's [`JoinKey::Word`] keys by their value, from the least on (as C++'s perfect hash
+/// join has the build rows by their key): a probe row's key is a place in an array, not a hash to look up.
+#[derive(Debug)]
+struct DenseKeys {
+    min: i64,
+    /// per value from `min` on, its partition (the top [`DENSE_PARTITION_BITS`]) and group plus one, or 0
+    slots: Vec<u32>,
+}
+
+/// The most values a [`DenseKeys`] spans, whatever the keys (4 bytes each).
+const DENSE_MAX_SPAN: u64 = 1 << 23;
+
+/// The values a [`DenseKeys`] may span per key: a slot of 4 bytes each, 64 bytes a key at most, about what a key
+/// takes in the hash table.
+const DENSE_SPAN_PER_KEY: u64 = 16;
+
+/// The bits of a [`DenseKeys`] slot that hold the partition, of [`PARTITIONS`].
+const DENSE_PARTITION_BITS: u32 = PARTITIONS.trailing_zeros();
+
+impl DenseKeys {
+    /// Of the keys of `partitions`, all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`] values per key
+    /// (and at least 4096) and at most [`DENSE_MAX_SPAN`].
+    fn new(partitions: &[Partition]) -> Option<Self> {
+        let group_bits = 32 - DENSE_PARTITION_BITS;
+        let mut keys = 0u64;
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        for partition in partitions {
+            if partition.keys.len() as u64 >= (1u64 << group_bits) - 1 {
+                return None;
+            }
+            for key in &partition.keys {
+                let JoinKey::Word(word) = key else {
+                    return None;
+                };
+                let value = *word as i64;
+                min = min.min(value);
+                max = max.max(value);
+                keys += 1;
+            }
+        }
+        if keys == 0 {
+            return None;
+        }
+        let span = (i128::from(max) - i128::from(min) + 1) as u128;
+        if span > u128::from((keys * DENSE_SPAN_PER_KEY).clamp(4096, DENSE_MAX_SPAN)) {
+            return None;
+        }
+        let mut slots = vec![0u32; span as usize];
+        for (index, partition) in partitions.iter().enumerate() {
+            for (group, key) in partition.keys.iter().enumerate() {
+                let JoinKey::Word(word) = key else {
+                    unreachable!("all words, checked above")
+                };
+                slots[(*word as i64).wrapping_sub(min) as usize] = ((index as u32) << group_bits) | (group as u32 + 1);
+            }
+        }
+        Some(Self { min, slots })
+    }
+
+    #[inline]
+    fn find(&self, word: u64) -> Option<(usize, usize)> {
+        let group_bits = 32 - DENSE_PARTITION_BITS;
+        let at = (word as i64).wrapping_sub(self.min) as u64;
+        match self.slots.get(at as usize) {
+            Some(&slot) if slot != 0 => Some((
+                (slot >> group_bits) as usize,
+                ((slot & ((1 << group_bits) - 1)) - 1) as usize,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// The distinct keys of the tables of a build side up to which [`FinishedBuild::find_all`] does not fetch ahead.
@@ -844,6 +919,16 @@ impl FinishedBuild {
     /// fetched for all of its rows first, so that their reads from memory overlap rather than wait one by one.
     fn find_all(&self, keys: &[Option<JoinKey>]) -> Vec<Option<(usize, usize)>> {
         const WINDOW: usize = 32;
+        if let Some(dense) = &self.dense {
+            return keys
+                .iter()
+                .map(|key| match key {
+                    Some(JoinKey::Word(word)) => dense.find(*word),
+                    Some(key) => self.find_hashed(key_hash(key), key),
+                    None => None,
+                })
+                .collect();
+        }
         let hashes: Vec<u64> = keys.iter().map(|key| key.as_ref().map_or(0, key_hash)).collect();
         if self.cached {
             return keys
@@ -1447,6 +1532,7 @@ impl PhysicalJoin {
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
         let partitions = Self::partitions(keys.into_iter().zip(segments).collect(), threads);
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
+        let dense = DenseKeys::new(&partitions);
         FinishedBuild {
             data: DataChunk::from_columns(std::mem::take(&mut build.columns), count),
             count,
@@ -1459,6 +1545,7 @@ impl PhysicalJoin {
             total_count,
             range: None,
             mark_keys: OnceLock::new(),
+            dense,
         }
     }
 

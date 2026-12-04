@@ -552,6 +552,30 @@ impl Vector {
         }
     }
 
+    /// Writes rows `0..rows` of a flat VARCHAR/BLOB vector whose rows are all valid (as [`Self::prepare_flat`] makes
+    /// it): the bytes `produce` puts in the buffer it is given for each row, or NULL where it gives `false`. The
+    /// string buffer and the strings are taken once, not for each row as by [`Self::set_str`].
+    pub fn write_strs(&mut self, rows: usize, mut produce: impl FnMut(usize, &mut Vec<u8>) -> bool) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            let mut bytes = Vec::new();
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                bytes.clear();
+                if produce(row, &mut bytes) {
+                    *slot = buffer.add(&bytes);
+                } else {
+                    nulls.push(row);
+                }
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
     /// Copies `bytes` into this vector's string buffer and stores the string at row `i`.
     pub fn set_str(&mut self, i: usize, bytes: &[u8]) {
         let s = self.string_buffer().add(bytes);

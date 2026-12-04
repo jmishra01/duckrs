@@ -271,6 +271,20 @@ fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
     macro_rules! hash_rows {
         ($t:ty) => {{
             let data = u.data::<$t>();
+            // without NULLs, the values or their indices read as slices, not each row through the selection
+            if u.validity.all_valid() {
+                match (&u.sel, u.sel.indices()) {
+                    (crate::vector::SelectionVector::Identity, _) => {
+                        out.extend(data[..rows].iter().map(|value| value.hash_value()));
+                        return Ok(out);
+                    }
+                    (_, Some(indices)) => {
+                        out.extend(indices[..rows].iter().map(|&index| data[index as usize].hash_value()));
+                        return Ok(out);
+                    }
+                    _ => {}
+                }
+            }
             for i in 0..rows {
                 let idx = u.sel.get(i);
                 out.push(if u.validity.is_valid(idx) {
