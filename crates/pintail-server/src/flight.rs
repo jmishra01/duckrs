@@ -199,6 +199,7 @@ pub struct Flight {
 
 /// Serves Flight SQL on `listener` until the task is dropped: with TLS when the server has `[tls]`.
 pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), String> {
+    server.start_background();
     let mut builder = tonic::transport::Server::builder();
     if let Some(tls) = &server.config.tls {
         let cert = std::fs::read(&tls.cert).map_err(|error| format!("{}: {error}", tls.cert.display()))?;

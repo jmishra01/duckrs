@@ -1699,7 +1699,10 @@ async fn a_user_without_a_password_logs_in_with_a_jwt() {
     config.oidc = Some(pintail_server::config::Oidc {
         issuer: "https://id.example".into(),
         audience: "pintail".into(),
-        jwks_path,
+        jwks_path: Some(jwks_path),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
         user_claim: "email".into(),
         leeway_secs: 0,
     });

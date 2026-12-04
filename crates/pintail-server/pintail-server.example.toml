@@ -69,20 +69,24 @@ listen = "127.0.0.1:31337"
 # path = "/var/log/pintail/audit.jsonl"
 # statements = "all"
 
-# Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
-# server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.
 # Token logins: a client may log in with a JWT that `issuer` signed for `audience` (Flight SQL: in the handshake, or
-# as the bearer token of every call). Its signature is checked with the provider's public keys, a JWKS document saved
-# as a file (the provider's jwks_uri), read again when a token names a key it lacks. `user_claim` names one of
-# [[users]]; a user may then have no password. Only RS256/384/512 and ES256/384 tokens are taken. Over the Postgres
-# protocol, a user without a password logs in with the JWT as its password.
+# as the bearer token of every call; Postgres: as the password of a user without one). `user_claim` names one of
+# [[users]], which may then have no password. Only RS256/384/512 and ES256/384 tokens are taken.
+# The provider's keys (its JWKS document) are fetched from its jwks_uri over HTTPS (Mozilla's roots, or the CAs of
+# jwks_ca_path) when the server starts serving, every jwks_refresh_secs, and when a token names a key they lack;
+# or read from a file, jwks_path. One of the two.
 # [oidc]
 # issuer = "https://login.example.com/"
 # audience = "pintail"
+# jwks_uri = "https://login.example.com/.well-known/jwks.json"
+# jwks_ca_path = "/etc/pintail/provider-ca.crt"
+# jwks_refresh_secs = 300
 # jwks_path = "/etc/pintail/jwks.json"
 # user_claim = "email"
 # leeway_secs = 60
 
+# Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
+# server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.
 # [tenants.sales]
 # max_connections = 20
 # max_running_queries = 4
