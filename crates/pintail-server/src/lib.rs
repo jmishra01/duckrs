@@ -28,6 +28,7 @@ pub use config::Config;
 use audit::Login;
 use futures::Sink;
 use metrics::{Metrics, QueryOutcome, Refusal};
+use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
 use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler};
@@ -534,6 +535,30 @@ pub fn hash_password(password: &str) -> (Vec<u8>, Vec<u8>) {
     (salt, salted)
 }
 
+/// The user a login names, if it may open the database it asks for: as Postgres, the user's name when it names none.
+fn login_user<'a>(
+    server: &'a Server,
+    login: &LoginInfo,
+    fail: impl Fn() -> PgWireError,
+) -> PgWireResult<&'a config::User> {
+    let name = login.user().unwrap_or_default();
+    let user = server.config.user(name).ok_or_else(&fail)?;
+    let database = login.database().unwrap_or(name);
+    if !config::valid_database_name(database) {
+        return Err(encode::server_error(
+            "3D000",
+            format!("database \"{database}\" is not a valid name"),
+        ));
+    }
+    if !user.may_open(database) {
+        return Err(encode::server_error(
+            "42501",
+            format!("permission denied for database \"{database}\""),
+        ));
+    }
+    Ok(user)
+}
+
 /// The users of the configuration, for SCRAM: a user may log in only to a database it is allowed to open.
 #[derive(Debug)]
 struct Users(Arc<Server>);
@@ -543,26 +568,47 @@ impl AuthSource for Users {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
         let name = login.user().unwrap_or_default();
         let fail = || encode::server_error("28P01", format!("password authentication failed for user \"{name}\""));
-        let user = self.0.config.user(name).ok_or_else(fail)?;
-        let database = login.database().unwrap_or(name);
-        if !config::valid_database_name(database) {
-            return Err(encode::server_error(
-                "3D000",
-                format!("database \"{database}\" is not a valid name"),
-            ));
-        }
-        if !user.may_open(database) {
-            return Err(encode::server_error(
-                "42501",
-                format!("permission denied for database \"{database}\""),
-            ));
-        }
+        let user = login_user(&self.0, login, fail)?;
         if !user.has_password() {
             return Err(fail());
         }
         let salt = config::from_hex(&user.salt).ok_or_else(fail)?;
         let salted = config::from_hex(&user.salted_password).ok_or_else(fail)?;
         Ok(Password::new(Some(salt), salted))
+    }
+}
+
+/// The token logins of `[oidc]` over the Postgres protocol, for a user without a password: the client sends its JWT
+/// as its password (cleartext, inside TLS), and the token's claim must name the user it logs in as.
+#[derive(Debug)]
+struct Tokens(Arc<Server>);
+
+#[async_trait::async_trait]
+impl AuthSource for Tokens {
+    async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+        Err(encode::server_error("28P01", "this user logs in with a token"))
+    }
+
+    async fn verify_password(&self, login: &LoginInfo, presented: &[u8]) -> PgWireResult<Option<()>> {
+        let name = login.user().unwrap_or_default();
+        let refused = |reason: &str| {
+            encode::server_error(
+                "28P01",
+                format!("token authentication failed for user \"{name}\": {reason}"),
+            )
+        };
+        let user = login_user(&self.0, login, || refused("no such user"))?;
+        let verifier = self
+            .0
+            .oidc
+            .as_ref()
+            .ok_or_else(|| refused("the server takes no tokens"))?;
+        let token = std::str::from_utf8(presented).map_err(|_| refused("not a JWT"))?;
+        let claimed = verifier.user(token.trim()).map_err(|reason| refused(&reason))?;
+        if claimed != user.name {
+            return Err(refused(&format!("the token is {claimed:?}'s")));
+        }
+        Ok(None)
     }
 }
 
@@ -602,10 +648,13 @@ impl PgWireServerHandlers for Handlers {
             // once already, so this can't fail on it; without binding, plain SCRAM still works.
             let _ = scram.configure_certificate(certificates);
         }
+        let parameters = Arc::new(parameters);
         Arc::new(Startup {
             server: self.server.clone(),
             session: self.session.clone(),
-            sasl: SASLAuthStartupHandler::new(Arc::new(parameters)).with_scram(scram),
+            sasl: SASLAuthStartupHandler::new(parameters.clone()).with_scram(scram),
+            token: CleartextPasswordAuthStartupHandler::new(Tokens(self.server.clone()), parameters),
+            by_token: AtomicBool::new(false),
         })
     }
 
@@ -624,6 +673,10 @@ struct Startup {
     server: Arc<Server>,
     session: Arc<session::Session>,
     sasl: SASLAuthStartupHandler<DefaultServerParameterProvider>,
+    /// the login of users without a password, with a JWT (`[oidc]`)
+    token: CleartextPasswordAuthStartupHandler<Tokens, Arc<DefaultServerParameterProvider>>,
+    /// whether this connection's user logs in with a token: chosen at its startup message, from the user it names
+    by_token: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -666,8 +719,14 @@ impl StartupHandler for Startup {
                 encode::server_error("53300", "sorry, too many clients already")
             })?;
             self.session.hold_connection(permit);
-            // the database's own quota, if it has one: as Postgres, the database is the user's name when not given
+            // a user without a password logs in with a token, sent as its password
             let user = startup.parameters.get("user").map(String::as_str);
+            let by_token = self.server.oidc.is_some()
+                && user
+                    .and_then(|name| self.server.config.user(name))
+                    .is_some_and(|user| !user.has_password());
+            self.by_token.store(by_token, Ordering::Relaxed);
+            // the database's own quota, if it has one: as Postgres, the database is the user's name when not given
             let database = startup
                 .parameters
                 .get("database")
@@ -696,7 +755,11 @@ impl StartupHandler for Startup {
         }
         // an unknown user, a database the user may not open, or a wrong password
         let was_ready = matches!(client.state(), PgWireConnectionState::ReadyForQuery);
-        let result = self.sasl.on_startup(client, message).await;
+        let result = if self.by_token.load(Ordering::Relaxed) {
+            self.token.on_startup(client, message).await
+        } else {
+            self.sasl.on_startup(client, message).await
+        };
         let metadata = client.metadata();
         let user = metadata.get("user").map(String::as_str);
         let database = metadata.get("database").map(String::as_str).or(user);

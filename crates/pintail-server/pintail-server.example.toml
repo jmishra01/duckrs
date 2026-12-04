@@ -74,7 +74,8 @@ listen = "127.0.0.1:31337"
 # Token logins: a client may log in with a JWT that `issuer` signed for `audience` (Flight SQL: in the handshake, or
 # as the bearer token of every call). Its signature is checked with the provider's public keys, a JWKS document saved
 # as a file (the provider's jwks_uri), read again when a token names a key it lacks. `user_claim` names one of
-# [[users]]; a user may then have no password. Only RS256/384/512 and ES256/384 tokens are taken.
+# [[users]]; a user may then have no password. Only RS256/384/512 and ES256/384 tokens are taken. Over the Postgres
+# protocol, a user without a password logs in with the JWT as its password.
 # [oidc]
 # issuer = "https://login.example.com/"
 # audience = "pintail"
