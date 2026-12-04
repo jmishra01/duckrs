@@ -13,6 +13,7 @@ mod encode;
 pub mod flight;
 mod flight_catalog;
 mod flight_service;
+mod flight_session_options;
 mod flight_sql_info;
 pub mod http;
 pub mod metrics;
