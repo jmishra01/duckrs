@@ -1660,14 +1660,19 @@ async fn a_tenants_quotas_hold_for_its_database_only() {
 
 /// A JWT for `email`, valid for `seconds` more, signed by `key`, and the JWKS document of `key` (key id `k1`).
 fn jwt(key: &ring::signature::EcdsaKeyPair, email: &str, seconds: i64) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let claims =
         serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + seconds, "email": email});
+    signed(key, &claims)
+}
+
+/// `claims` as a JWT signed by `key` (key id `k1`).
+fn signed(key: &ring::signature::EcdsaKeyPair, claims: &serde_json::Value) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let header = serde_json::json!({"alg": "ES256", "kid": "k1"});
     let message = format!("{}.{}", b64.encode(header.to_string()), b64.encode(claims.to_string()));
     let signature = key.sign(&ring::rand::SystemRandom::new(), message.as_bytes()).unwrap();
@@ -1706,6 +1711,7 @@ async fn a_user_without_a_password_logs_in_with_a_jwt() {
         jwks_refresh_secs: 300,
         user_claim: "email".into(),
         leeway_secs: 0,
+        databases_claim: None,
     });
     for name in ["carol@example.com", "dave@example.com"] {
         config.users.push(User {
@@ -1812,4 +1818,80 @@ async fn a_database_at_its_storage_quota_refuses_what_would_grow_it() {
         }
     }
     client.batch_execute("INSERT INTO u VALUES (1)").await.unwrap();
+}
+
+/// With `[oidc] databases_claim`, a token logs in a user `[[users]]` lacks, to the databases its claim lists; a
+/// user that `[[users]]` has keeps its own `databases`, and a token without the claim logs in no unlisted user.
+#[tokio::test]
+async fn a_token_lists_the_databases_of_a_user_the_configuration_lacks() {
+    let (key, jwks) = es256_key();
+    let dir = TempDir::new("pg-jwt-claim");
+    let jwks_path = dir.0.join("jwks.json");
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = test_config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: Some(jwks_path),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+        databases_claim: Some("pintail_databases".into()),
+    });
+    config.users.push(User {
+        name: "carol@example.com".into(),
+        salt: String::new(),
+        salted_password: String::new(),
+        databases: vec!["sales".into()],
+    });
+    let address = start_with(config).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = |email: &str, databases: serde_json::Value| {
+        let mut claims =
+            serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + 300, "email": email});
+        if !databases.is_null() {
+            claims["pintail_databases"] = databases;
+        }
+        signed(&key, &claims)
+    };
+    let erin = "erin@example.com";
+
+    // an unlisted user opens the databases its token lists, as an array or a string
+    for databases in [serde_json::json!(["hr", "sales"]), serde_json::json!("hr sales")] {
+        let client = connect_as(address, erin, &token(erin, databases.clone()), "sales")
+            .await
+            .unwrap();
+        assert_eq!(simple_rows(&client, "SELECT 1").await, [[Some("1".to_string())]]);
+        connect_as(address, erin, &token(erin, databases), "hr").await.unwrap();
+    }
+    let error = connect_as(address, erin, &token(erin, serde_json::json!(["hr"])), "sales")
+        .await
+        .unwrap_err();
+    assert!(error.contains("permission denied"), "{error}");
+    // "*" is not taken from a token
+    let error = connect_as(address, erin, &token(erin, serde_json::json!(["*"])), "sales")
+        .await
+        .unwrap_err();
+    assert!(error.contains("permission denied"), "{error}");
+    // without the claim, the user is not one of the server's
+    let error = connect_as(address, erin, &token(erin, serde_json::Value::Null), "sales")
+        .await
+        .unwrap_err();
+    assert!(error.contains("no such user"), "{error}");
+    // a listed user keeps its own databases, whatever its token lists
+    let carol = "carol@example.com";
+    connect_as(address, carol, &token(carol, serde_json::json!(["hr"])), "sales")
+        .await
+        .unwrap();
+    let error = connect_as(address, carol, &token(carol, serde_json::json!(["hr"])), "hr")
+        .await
+        .unwrap_err();
+    assert!(error.contains("permission denied"), "{error}");
+    // a user with a password still logs in with it
+    connect(address).await;
 }

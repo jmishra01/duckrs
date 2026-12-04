@@ -213,6 +213,31 @@ impl Server {
         });
     }
 
+    /// The user a token logs in: one of `[[users]]`, or, with `[oidc] databases_claim`, a user the configuration
+    /// lacks, who may open the databases its token lists.
+    fn token_user(&self, identity: &oidc::Identity) -> Option<config::User> {
+        if let Some(user) = self.config.user(&identity.name) {
+            return Some(user.clone());
+        }
+        let databases = identity.databases.clone()?;
+        Some(config::User {
+            name: identity.name.clone(),
+            salt: String::new(),
+            salted_password: String::new(),
+            databases,
+        })
+    }
+
+    /// Whether a token may log in a user `[[users]]` lacks: with `[oidc] databases_claim`.
+    fn takes_unlisted_token_users(&self) -> bool {
+        self.oidc.is_some()
+            && self
+                .config
+                .oidc
+                .as_ref()
+                .is_some_and(|oidc| oidc.databases_claim.is_some())
+    }
+
     /// The storage quotas of the databases that have one.
     fn quotas(&self) -> impl Iterator<Item = &Arc<quota::Quota>> {
         self.tenants.values().filter_map(|slots| slots.storage.as_ref())
@@ -591,7 +616,13 @@ fn login_user<'a>(
 ) -> PgWireResult<&'a config::User> {
     let name = login.user().unwrap_or_default();
     let user = server.config.user(name).ok_or_else(&fail)?;
-    let database = login.database().unwrap_or(name);
+    may_open(user, login)?;
+    Ok(user)
+}
+
+/// Whether `user` may open the database `login` asks for.
+fn may_open(user: &config::User, login: &LoginInfo) -> PgWireResult<()> {
+    let database = login.database().unwrap_or(&user.name);
     if !config::valid_database_name(database) {
         return Err(encode::server_error(
             "3D000",
@@ -604,7 +635,7 @@ fn login_user<'a>(
             format!("permission denied for database \"{database}\""),
         ));
     }
-    Ok(user)
+    Ok(())
 }
 
 /// The users of the configuration, for SCRAM: a user may log in only to a database it is allowed to open.
@@ -645,17 +676,18 @@ impl AuthSource for Tokens {
                 format!("token authentication failed for user \"{name}\": {reason}"),
             )
         };
-        let user = login_user(&self.0, login, || refused("no such user"))?;
         let verifier = self
             .0
             .oidc
             .as_ref()
             .ok_or_else(|| refused("the server takes no tokens"))?;
         let token = std::str::from_utf8(presented).map_err(|_| refused("not a JWT"))?;
-        let claimed = verifier.user(token.trim()).map_err(|reason| refused(&reason))?;
-        if claimed != user.name {
-            return Err(refused(&format!("the token is {claimed:?}'s")));
+        let identity = verifier.identity(token.trim()).map_err(|reason| refused(&reason))?;
+        if identity.name != name {
+            return Err(refused(&format!("the token is {:?}'s", identity.name)));
         }
+        let user = self.0.token_user(&identity).ok_or_else(|| refused("no such user"))?;
+        may_open(&user, login)?;
         Ok(None)
     }
 }
@@ -770,9 +802,11 @@ impl StartupHandler for Startup {
             // a user without a password logs in with a token, sent as its password
             let user = startup.parameters.get("user").map(String::as_str);
             let by_token = self.server.oidc.is_some()
-                && user
-                    .and_then(|name| self.server.config.user(name))
-                    .is_some_and(|user| !user.has_password());
+                && user.is_some_and(|name| match self.server.config.user(name) {
+                    Some(user) => !user.has_password(),
+                    // a user the configuration lacks may still come with a token that lists its databases
+                    None => self.server.takes_unlisted_token_users(),
+                });
             self.by_token.store(by_token, Ordering::Relaxed);
             // the database's own quota, if it has one: as Postgres, the database is the user's name when not given
             let database = startup

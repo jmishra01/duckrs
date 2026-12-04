@@ -264,21 +264,21 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Flight {
-    /// The user of `Basic` credentials, if the password is theirs.
-    fn check_login(&self, metadata: &MetadataMap) -> Result<String, Status> {
+    /// The user of `Basic` credentials, if the password is theirs, or of a JWT.
+    fn check_login(&self, metadata: &MetadataMap) -> Result<crate::config::User, Status> {
         if let Some(token) = header(metadata, "authorization").and_then(|value| value.strip_prefix("Bearer "))
             && let Some(verifier) = &self.server.oidc
             && crate::oidc::looks_like_jwt(token)
         {
-            let name = verifier
-                .user(token)
+            let identity = verifier
+                .identity(token)
                 .map_err(|reason| Status::unauthenticated(format!("bearer token refused: {reason}")))?;
-            if self.server.config.user(&name).is_none() {
-                return Err(Status::unauthenticated(format!(
-                    "bearer token refused: {name:?} is not one of the server's users"
-                )));
-            }
-            return Ok(name);
+            return self.server.token_user(&identity).ok_or_else(|| {
+                Status::unauthenticated(format!(
+                    "bearer token refused: {:?} is not one of the server's users",
+                    identity.name
+                ))
+            });
         }
         let refused = || Status::unauthenticated("wrong user name or password");
         let credentials = header(metadata, "authorization")
@@ -302,7 +302,7 @@ impl Flight {
         if !same(&salted, &stored) {
             return Err(refused());
         }
-        Ok(name.to_string())
+        Ok(user.clone())
     }
 
     /// The session of the call's bearer token. Closes the sessions idle too long first.
@@ -332,8 +332,8 @@ impl Flight {
                 session
             }
             None if jwt => {
-                let name = self.login(request)?;
-                self.open_session(name, request, token.to_string()).await?
+                let user = self.login(request)?;
+                self.open_session(user, request, token.to_string()).await?
             }
             None => {
                 return Err(Status::unauthenticated(
@@ -347,7 +347,7 @@ impl Flight {
 
     /// The user a call logs in: its Basic credentials, or its JWT with `[oidc]`. A login refused is logged and
     /// audited.
-    fn login<T>(&self, request: &Request<T>) -> Result<String, Status> {
+    fn login<T>(&self, request: &Request<T>) -> Result<crate::config::User, Status> {
         let metadata = request.metadata();
         self.check_login(metadata).inspect_err(|error| {
             let client = client_address(request);
@@ -362,13 +362,13 @@ impl Flight {
     /// under `token`, the bearer token its calls send.
     async fn open_session<T>(
         &self,
-        name: String,
+        user: crate::config::User,
         request: &Request<T>,
         token: String,
     ) -> Result<Arc<FlightSession>, Status> {
+        let name = user.name.clone();
         let metadata = request.metadata();
         let client = client_address(request);
-        let user = self.server.config.user(&name).expect("checked");
         let database = match header(metadata, "database") {
             Some(database) => database.to_string(),
             None => match user.databases.as_slice() {
@@ -1202,12 +1202,12 @@ impl FlightSqlService for Flight {
         &self,
         request: Request<Streaming<HandshakeRequest>>,
     ) -> Result<Response<Stream_<HandshakeResponse>>, Status> {
-        let name = self.login(&request)?;
+        let user = self.login(&request)?;
         let mut token = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
             .map_err(|_| Status::internal("no randomness for a session token"))?;
         let token = crate::config::to_hex(&token);
-        self.open_session(name, &request, token.clone()).await?;
+        self.open_session(user, &request, token.clone()).await?;
         let answer = HandshakeResponse {
             protocol_version: 0,
             payload: token.clone().into(),
