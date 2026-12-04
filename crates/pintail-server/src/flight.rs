@@ -198,6 +198,13 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
             .map_err(|error| format!("flight TLS: {error}"))?;
     }
     let sql_info = flight_sql_info::sql_info(server.config.limits.max_connections)?;
+    // what a client sends: a batch ingested or bound can be one message (Arrow C++'s client does not split it)
+    let max_message = server
+        .config
+        .flight
+        .as_ref()
+        .map_or(256, |flight| flight.max_message_mb)
+        .saturating_mul(1 << 20);
     let flight = Flight {
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
@@ -205,7 +212,9 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
-        .add_service(FlightServiceServer::new(crate::flight_service::Service(flight)))
+        .add_service(
+            FlightServiceServer::new(crate::flight_service::Service(flight)).max_decoding_message_size(max_message),
+        )
         .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
         .await
         .map_err(|error| format!("flight: {error}"))
