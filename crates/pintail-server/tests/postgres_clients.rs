@@ -1895,3 +1895,54 @@ async fn a_token_lists_the_databases_of_a_user_the_configuration_lacks() {
     // a user with a password still logs in with it
     connect(address).await;
 }
+
+/// A Postgres session a JWT logged in ends at its first statement after the token expires (`28000`, FATAL), as a
+/// Flight session does; a session a password logged in does not.
+#[tokio::test]
+async fn a_session_ends_when_its_token_expires() {
+    let (key, jwks) = es256_key();
+    let dir = TempDir::new("pg-jwt-expiry");
+    let jwks_path = dir.0.join("jwks.json");
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = test_config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: Some(jwks_path),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+        databases_claim: None,
+    });
+    config.users.push(User {
+        name: "carol@example.com".into(),
+        salt: String::new(),
+        salted_password: String::new(),
+        databases: vec!["sales".into()],
+    });
+    let address = start_with(config).await;
+    let carol = "carol@example.com";
+    let by_token = connect_as(address, carol, &jwt(&key, carol, 3), "sales").await.unwrap();
+    let by_password = connect(address).await;
+    assert_eq!(simple_rows(&by_token, "SELECT 1").await, [[Some("1".to_string())]]);
+
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    let error = by_token.simple_query("SELECT 1").await.unwrap_err();
+    assert_eq!(sqlstate(&error), "28000", "{error}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("expired"), "{message}");
+    // the connection is closed
+    let started = Instant::now();
+    while !by_token.is_closed() && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(by_token.is_closed());
+    assert_eq!(simple_rows(&by_password, "SELECT 1").await, [[Some("1".to_string())]]);
+    // a new token logs in again
+    let again = connect_as(address, carol, &jwt(&key, carol, 300), "sales")
+        .await
+        .unwrap();
+    assert_eq!(simple_rows(&again, "SELECT 1").await, [[Some("1".to_string())]]);
+}
