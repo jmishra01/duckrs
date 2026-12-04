@@ -85,6 +85,11 @@ impl StringBuffer {
         self.heap.add(bytes)
     }
 
+    /// [`Self::add`] of each of `strings`.
+    pub fn add_all<'a>(&self, strings: impl IntoIterator<Item = &'a [u8]>) -> Vec<StringT> {
+        self.heap.add_all(strings)
+    }
+
     /// Takes `bytes` into this buffer without copying them ([`StringHeap::adopt`]).
     pub fn adopt(&self, bytes: Vec<u8>) -> *const u8 {
         self.heap.adopt(bytes)

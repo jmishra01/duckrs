@@ -96,38 +96,59 @@ pub struct Transitions {
     skip_standard: [bool; 256],
     skip_quoted: [bool; 256],
     skip_comment: [bool; 256],
-    /// the bytes each run stops at, eight times over, for [`skip_run`]
-    stop_standard: Vec<u64>,
-    stop_quoted: Vec<u64>,
-    stop_comment: Vec<u64>,
+    /// the bytes each run stops at, for [`skip_run`]
+    stop_standard: Stops,
+    stop_quoted: Stops,
+    stop_comment: Stops,
 }
 
-/// The bytes a run stops at, each repeated over the eight bytes of a word.
-fn stops(skip: &[bool; 256]) -> Vec<u64> {
-    (0..=255u8)
-        .filter(|&b| !skip[b as usize])
-        .map(|b| u64::from(b) * 0x0101_0101_0101_0101)
-        .collect()
+/// The bytes a run stops at, for [`skip_run`] to look for eight at a time: every byte below `below` (where a run stops
+/// at `\n` or `\r`; it stops at the other control bytes there too, and goes on a byte at a time), and each of `words`,
+/// repeated over the eight bytes of a word.
+#[derive(Debug)]
+struct Stops {
+    below: u64,
+    words: Vec<u64>,
+}
+
+/// [`Stops`] of the bytes `skip` doesn't pass over.
+fn stops(skip: &[bool; 256]) -> Stops {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let stop = |b: u8| !skip[b as usize];
+    let below = if (0..=b'\r').any(stop) { b'\r' + 1 } else { 0 };
+    Stops {
+        below: u64::from(below) * LOW,
+        words: (below..=255u8)
+            .filter(|&b| stop(b))
+            .map(|b| u64::from(b) * LOW)
+            .collect(),
+    }
 }
 
 /// Where the run of bytes `skip` passes over, from `position`, ends: eight bytes at a time while none of them is
 /// one of `stops`, then a byte at a time.
 #[inline(always)]
-fn skip_run(data: &[u8], mut position: usize, skip: &[bool; 256], stops: &[u64]) -> usize {
+fn skip_run(data: &[u8], mut position: usize, skip: &[bool; 256], stops: &Stops) -> usize {
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
-    if stops.len() <= 6 {
+    if stops.words.len() <= 6 {
         while let Some(word) = data.get(position..position + 8) {
             let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
-            // a byte of `word ^ stop` is zero where the byte is that stop; the lowest such byte is found exactly
-            let mut found = 0;
-            for &stop in stops {
+            // a byte of `word ^ stop` is zero where the byte is that stop, and a byte of `word - below` borrows where
+            // the byte is below it; the lowest such byte is found exactly (a borrow only goes up)
+            let mut found = word.wrapping_sub(stops.below) & !word & HIGH;
+            for &stop in &stops.words {
                 let x = word ^ stop;
                 found |= x.wrapping_sub(LOW) & !x & HIGH;
             }
             if found != 0 {
                 position += (found.trailing_zeros() / 8) as usize;
-                break;
+                // (a control byte the run passes over: it goes on after it)
+                if skip[data[position] as usize] {
+                    position += 1;
+                    continue;
+                }
+                return position;
             }
             position += 8;
         }

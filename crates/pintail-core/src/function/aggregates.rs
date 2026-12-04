@@ -2405,6 +2405,34 @@ fn add_bignums(left: &Value, right: &Value) -> Result<Value> {
 }
 
 /// The sort key both `min`/`max` and DISTINCT compare values by.
+/// Values of `ty` order as the integers they are stored as do, as their sort keys order.
+fn ordered_as_stored(ty: &LogicalType) -> bool {
+    use LogicalTypeId::*;
+    matches!(
+        ty.id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+    )
+}
+
 pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
     let modifiers = OrderModifiers {
         order: OrderType::Ascending,
@@ -2562,6 +2590,52 @@ impl AggregateFunction {
                 let mut one = Vector::new(input.logical_type().clone(), 1);
                 one.set_value(0, &value)?;
                 let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+                *current = Some(Box::new((key, value)));
+            }
+        }
+        Ok(())
+    }
+
+    /// `update_extreme_strings` of values that order as they are stored: the best of each group in the chunk is
+    /// found by comparing the values, and only it gets a key, to compare with what the group has.
+    fn update_extreme_native<T: NativeType + PartialOrd + Copy>(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<()> {
+        let least = self.kind == AggregateKind::Min;
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        // the row of the chunk that is the best of its group so far, and its value; of equal ones the first
+        let mut best: Vec<Option<(usize, T)>> = vec![None; states.len()];
+        for &(row, group) in rows {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let value = data[index];
+            let take = best[group].is_none_or(|(_, have)| if least { value < have } else { value > have });
+            if take {
+                best[group] = Some((row, value));
+            }
+        }
+        for (group, best) in best.into_iter().enumerate() {
+            let Some((row, _)) = best else {
+                continue;
+            };
+            let AggregateState::Extreme(current) = &mut states[group] else {
+                unreachable!("a min/max state");
+            };
+            let value = input.get_value(row);
+            let mut one = Vector::new(input.logical_type().clone(), 1);
+            one.set_value(0, &value)?;
+            let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+            let wins = current
+                .as_ref()
+                .is_none_or(|extreme| if least { key < extreme.0 } else { key > extreme.0 });
+            if wins {
                 *current = Some(Box::new((key, value)));
             }
         }
@@ -2778,6 +2852,27 @@ impl AggregateFunction {
                     && rows.len() >= states.len() =>
             {
                 self.update_extreme_strings(input, count, rows, states)?;
+            }
+            // so are numbers, dates and times, whose keys order as their values do
+            Min | Max
+                if keys.is_none()
+                    && ordered_as_stored(input.logical_type())
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                match input.logical_type().physical_type() {
+                    PhysicalType::Int8 => self.update_extreme_native::<i8>(input, count, rows, states)?,
+                    PhysicalType::Int16 => self.update_extreme_native::<i16>(input, count, rows, states)?,
+                    PhysicalType::Int32 => self.update_extreme_native::<i32>(input, count, rows, states)?,
+                    PhysicalType::Int64 => self.update_extreme_native::<i64>(input, count, rows, states)?,
+                    PhysicalType::Int128 => self.update_extreme_native::<i128>(input, count, rows, states)?,
+                    PhysicalType::UInt8 => self.update_extreme_native::<u8>(input, count, rows, states)?,
+                    PhysicalType::UInt16 => self.update_extreme_native::<u16>(input, count, rows, states)?,
+                    PhysicalType::UInt32 => self.update_extreme_native::<u32>(input, count, rows, states)?,
+                    PhysicalType::UInt64 => self.update_extreme_native::<u64>(input, count, rows, states)?,
+                    PhysicalType::UInt128 => self.update_extreme_native::<u128>(input, count, rows, states)?,
+                    other => unreachable!("{other:?} is not ordered as stored"),
+                }
             }
             Min | Max => {
                 let encoded;
