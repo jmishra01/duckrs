@@ -265,17 +265,24 @@ pub fn plain_file_size(path: &str, compression: Compression) -> Option<u64> {
 
 /// Bytes `start..start + len` of the file at `path`, or as many of them as it has.
 pub fn read_range(path: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(len);
+    read_range_into(path, start, len, &mut data)?;
+    Ok(data)
+}
+
+/// [`read_range`], after what `data` holds: with room for them reserved by the caller, no other buffer is needed.
+pub fn read_range_into(path: &str, start: u64, len: usize, data: &mut Vec<u8>) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file =
         std::fs::File::open(expand_path(path)).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|e| io_error(format!("Cannot read file \"{path}\": {e}")))?;
-    let mut data = Vec::with_capacity(len);
+    let before = data.len();
     file.take(len as u64)
-        .read_to_end(&mut data)
+        .read_to_end(data)
         .map_err(|e| io_error(format!("Cannot read file \"{path}\": {e}")))?;
-    crate::execution::profiler::track_read(data.len());
-    Ok(data)
+    crate::execution::profiler::track_read(data.len() - before);
+    Ok(())
 }
 
 /// `GZIP_HEADER_MAXSIZE`: the largest member header the reader takes.

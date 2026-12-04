@@ -392,7 +392,10 @@ fn guarded<T>(path: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
 fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<File>> {
     let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
     let builder = guarded(path, || {
-        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| read_error(path, "Invalid Parquet file", e))
+        // the page counts of the column chunks, which say what reading one holds ([`read_charge`])
+        let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new().with_encoding_stats_as_mask(false);
+        ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)
+            .map_err(|e| read_error(path, "Invalid Parquet file", e))
     });
     // a footer the crate can't parse, but C++ can: see `lenient_metadata`
     let builder = builder.or_else(|error| {
@@ -1315,6 +1318,8 @@ fn ty_arrow_value(ty: &DataType) -> &DataType {
 pub struct ParquetScanState {
     file: usize,
     reader: Option<ParquetRecordBatchReader>,
+    /// what `reader` holds of the memory limit as it reads a row group ([`read_charge`])
+    memory: Option<crate::execution::temporary::Held>,
     /// for each column of the scan, the column of this file
     mapping: Vec<Option<usize>>,
     file_types: Vec<LogicalType>,
@@ -2116,6 +2121,7 @@ fn open_file(
                 .sum::<u64>()
         })
         .sum();
+    read_charge(state, &metadata, &groups, &read_leaves)?;
     // `file_row_group_number`: the row groups of the file by the row each starts at
     state.virtual_rows.set_row_group_starts(
         metadata
@@ -2194,6 +2200,66 @@ fn open_file(
     state.transforms = transforms;
     state.row = 0;
     Ok(bytes)
+}
+
+/// The page size of a column chunk that does not say how many pages it has: what writers default to (parquet-mr,
+/// Arrow).
+const DEFAULT_PAGE_SIZE: usize = 1 << 20;
+
+/// What reading a page of a column chunk holds: the page as it is in the file and decompressed. The page reader
+/// reads a chunk a page at a time; a chunk's pages are taken to be of one size, `encoding_stats` saying how many
+/// there are, or failing that, as many as fill [`DEFAULT_PAGE_SIZE`].
+fn page_bytes(column: &parquet::file::metadata::ColumnChunkMetaData) -> (usize, usize) {
+    let compressed = usize::try_from(column.compressed_size()).unwrap_or(0);
+    let uncompressed = usize::try_from(column.uncompressed_size()).unwrap_or(0);
+    let pages = column
+        .page_encoding_stats()
+        .map(|stats| {
+            stats
+                .iter()
+                .filter(|stat| stat.page_type != parquet::basic::PageType::DICTIONARY_PAGE)
+                .map(|stat| usize::try_from(stat.count).unwrap_or(0))
+                .sum::<usize>()
+        })
+        .filter(|&pages| pages > 0)
+        .unwrap_or_else(|| uncompressed.div_ceil(DEFAULT_PAGE_SIZE))
+        .max(1);
+    (compressed.div_ceil(pages), uncompressed.div_ceil(pages))
+}
+
+/// The reader of `state` holding of the memory limit what reading the row groups `groups` takes, a row group at a
+/// time: a page of each column it reads ([`page_bytes`]). C++ reads and decompresses those through its buffer
+/// allocator, which the pool counts (tag `ALLOCATOR`), and fails with "failed to allocate data" when it has no room.
+fn read_charge(
+    state: &mut ParquetScanState,
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    groups: &[usize],
+    leaves: &[usize],
+) -> Result<()> {
+    use crate::execution::temporary::{current, data_error};
+    let held = state
+        .memory
+        .get_or_insert_with(|| current().held(pintail_common::memory_tag::MemoryTag::Allocator));
+    held.set(0, String::new)?;
+    let Some(group) = groups.iter().copied().max_by_key(|&group| {
+        let group = metadata.row_group(group);
+        leaves
+            .iter()
+            .map(|&leaf| {
+                let (compressed, uncompressed) = page_bytes(group.column(leaf));
+                compressed + uncompressed
+            })
+            .sum::<usize>()
+    }) else {
+        return Ok(());
+    };
+    let group = metadata.row_group(group);
+    for &leaf in leaves {
+        let (compressed, uncompressed) = page_bytes(group.column(leaf));
+        let bytes = held.bytes() + compressed + uncompressed;
+        held.set(bytes, || data_error(compressed.max(uncompressed)))?;
+    }
+    Ok(())
 }
 
 /// A value cast to `ty`, as a cast of its column would.
@@ -2751,6 +2817,7 @@ impl PhysicalOperator for PhysicalParquetScan {
                 }
                 None => {
                     state.reader = None;
+                    state.memory = None;
                     if state.pending_groups.is_none() {
                         state.file += 1;
                     }
