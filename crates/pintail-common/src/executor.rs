@@ -460,23 +460,10 @@ pub fn unary_str_to_str_fallible(
 
 /// Shared driver for string-producing executors: `produce(i, buf)` fills `buf` with row `i`'s
 /// bytes and returns false for NULL.
-fn write_strings(
-    constant: bool,
-    result: &mut Vector,
-    count: usize,
-    mut produce: impl FnMut(usize, &mut Vec<u8>) -> bool,
-) {
+fn write_strings(constant: bool, result: &mut Vector, count: usize, produce: impl FnMut(usize, &mut Vec<u8>) -> bool) {
     let rows = if constant { 1 } else { count };
     result.prepare_flat(rows);
-    let mut buf = Vec::new();
-    for i in 0..rows {
-        buf.clear();
-        if produce(i, &mut buf) {
-            result.set_str(i, &buf);
-        } else {
-            result.set_null(i, true);
-        }
-    }
+    result.write_strs(rows, produce);
     if constant {
         result.set_constant();
     }

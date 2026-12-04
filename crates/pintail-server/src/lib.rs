@@ -12,6 +12,7 @@ pub mod config;
 mod encode;
 pub mod flight;
 mod flight_catalog;
+mod flight_sql_info;
 pub mod http;
 pub mod metrics;
 mod pgtypes;

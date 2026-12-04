@@ -25,20 +25,20 @@
 
 use crate::Server;
 use crate::flight_catalog::{self, KeySide};
+use crate::flight_sql_info;
 use crate::metrics::{QueryOutcome, Refusal};
 use crate::session::{Who, command, log_statement};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
-use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
+use arrow_flight::sql::metadata::{SqlInfoData, XdbcTypeInfoData};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
     ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionCancelQueryRequest, ActionCancelQueryResult,
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult,
     ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
     CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
-    SqlSupportedTransaction,
 };
 use arrow_flight::sql::{
     CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
@@ -196,10 +196,11 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
             .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
             .map_err(|error| format!("flight TLS: {error}"))?;
     }
+    let sql_info = flight_sql_info::sql_info(server.config.limits.max_connections)?;
     let flight = Flight {
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
-        sql_info: Arc::new(sql_info()?),
+        sql_info: Arc::new(sql_info),
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
@@ -207,26 +208,6 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
         .await
         .map_err(|error| format!("flight: {error}"))
-}
-
-/// What the server says of itself in `GetSqlInfo`.
-fn sql_info() -> Result<SqlInfoData, String> {
-    let mut info = SqlInfoDataBuilder::new();
-    info.append(SqlInfo::FlightSqlServerName, "PintailDB");
-    info.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-    info.append(SqlInfo::FlightSqlServerArrowVersion, "60");
-    info.append(SqlInfo::FlightSqlServerReadOnly, false);
-    info.append(SqlInfo::FlightSqlServerSql, true);
-    info.append(SqlInfo::FlightSqlServerSubstrait, false);
-    info.append(
-        SqlInfo::FlightSqlServerTransaction,
-        SqlSupportedTransaction::Transaction as i32,
-    );
-    info.append(SqlInfo::FlightSqlServerCancel, true);
-    info.append(SqlInfo::FlightSqlServerBulkIngestion, true);
-    info.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, true);
-    info.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
-    info.build().map_err(|error| error.to_string())
 }
 
 /// The status of an engine error: its message, and a code by its kind.

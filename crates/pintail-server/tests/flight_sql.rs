@@ -1159,3 +1159,68 @@ async fn prepared_statements_bind_every_arrow_type_ingest_reads() {
     let batch = metadata_batch(&mut client, info).await;
     assert_eq!(column::<Int64Array>(&batch, 0).value(0), 1);
 }
+
+/// What a JDBC driver's `DatabaseMetaData` reads of the SQL: keywords and functions from the engine, how names and
+/// NULLs behave, the limits the server sets.
+#[tokio::test]
+async fn sql_info_describes_the_sql() {
+    use arrow_flight::sql::{SqlInfo, SqlNullOrdering};
+    use pintail::arrow::array::{BooleanArray, Int32Array, ListArray, UInt32Array, UnionArray};
+    let mut config = config();
+    config.limits.max_connections = 7;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    let asked = [
+        SqlInfo::SqlKeywords,
+        SqlInfo::SqlNumericFunctions,
+        SqlInfo::SqlNullOrdering,
+        SqlInfo::SqlSearchStringEscape,
+        SqlInfo::SqlMaxConnections,
+        SqlInfo::SqlSupportsColumnAliasing,
+    ];
+    let info = client.get_sql_info(asked.to_vec()).await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), asked.len());
+    let names = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+    let values = batch.column(1).as_any().downcast_ref::<UnionArray>().unwrap();
+    // each answer, by the SqlInfo it answers
+    let answer = |info: SqlInfo| -> Arc<dyn Array> {
+        let row = (0..batch.num_rows())
+            .find(|&row| names.value(row) == info as u32)
+            .unwrap();
+        values.value(row)
+    };
+    let list = |info: SqlInfo| -> Vec<String> {
+        let items = answer(info).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        let items = items.as_any().downcast_ref::<StringArray>().unwrap();
+        items.iter().map(|item| item.unwrap().to_string()).collect()
+    };
+    let text = |info: SqlInfo| {
+        answer(info)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0)
+            .to_string()
+    };
+
+    let keywords = list(SqlInfo::SqlKeywords);
+    assert!(keywords.contains(&"SELECT".to_string()) && keywords.contains(&"PIVOT".to_string()));
+    let numeric = list(SqlInfo::SqlNumericFunctions);
+    assert!(
+        numeric.contains(&"ABS".to_string()) && numeric.contains(&"ATAN2".to_string()),
+        "{numeric:?}"
+    );
+    let ordering = answer(SqlInfo::SqlNullOrdering);
+    assert_eq!(
+        ordering.as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+        SqlNullOrdering::SqlNullsSortedAtEnd as i32
+    );
+    assert_eq!(text(SqlInfo::SqlSearchStringEscape), "\\");
+    let connections = answer(SqlInfo::SqlMaxConnections);
+    assert_eq!(connections.as_any().downcast_ref::<Int64Array>().unwrap().value(0), 7);
+    let aliasing = answer(SqlInfo::SqlSupportsColumnAliasing);
+    assert!(aliasing.as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
+}

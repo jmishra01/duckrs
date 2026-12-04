@@ -969,10 +969,10 @@ fn decompress_string<C: Packed>(args: &DataChunk, result: &mut Vector) -> Result
             }
             return;
         }
-        let length = (value & 0xff) as usize;
-        for i in 0..length {
-            out.push((value >> (8 * (C::SIZE - 1 - i))) as u8);
-        }
+        // the bytes from the highest down: the big-endian bytes of the value, from its first one on
+        let length = ((value & 0xff) as usize).min(C::SIZE - 1);
+        let bytes = value.to_be_bytes();
+        out.extend_from_slice(&bytes[16 - C::SIZE..][..length]);
     });
     Ok(())
 }
