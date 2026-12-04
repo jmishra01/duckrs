@@ -92,6 +92,8 @@ pub(crate) struct FlightSession {
     transaction: Mutex<Option<Bytes>>,
     /// the ticket of the query the session runs, while it runs: what `CancelFlightInfo` looks for
     running: Mutex<Option<Bytes>>,
+    /// the results of statements run when their `FlightInfo` was asked for, by handle, until their ticket is read
+    ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
 }
@@ -306,6 +308,51 @@ impl Flight {
 
 /// The actions of `DoAction` besides Flight SQL's own: each gives the body of its one result.
 impl Flight {
+    /// Runs a statement that returns no query rows (DDL, or rows changed) at once, when its `FlightInfo` is asked
+    /// for, as clients that read a statement's result only later, or never (ADBC's `execute`), expect: its result is
+    /// kept for its ticket's `DoGet`, which gives it once.
+    async fn run_now(
+        &self,
+        session: Arc<FlightSession>,
+        sql: String,
+        transaction: Option<Bytes>,
+        statement: RunNow,
+    ) -> Result<(TicketStatementQuery, Schema), Status> {
+        let server = self.server.clone();
+        let running = session.clone();
+        let batches = run(self.server.clone(), session.clone(), move |connection| {
+            running.check_transaction(&transaction)?;
+            let started = Instant::now();
+            running.statements.fetch_add(1, Ordering::Relaxed);
+            let result = statement(connection);
+            let kind = result.as_ref().err().map(|error| error.kind);
+            server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
+            let rows = result.as_ref().map_or(0, |result| result.row_count() as u64);
+            log_statement(&running.who, &command(&sql), started, rows, kind);
+            let result = result.map_err(|error| status(&error))?;
+            pintail::record_batches(&result, usize::MAX).map_err(|error| status(&error))
+        })
+        .await??;
+        let schema = batches
+            .first()
+            .map_or_else(Schema::empty, |batch| batch.schema().as_ref().clone());
+        let batches = if batches.is_empty() {
+            vec![RecordBatch::new_empty(Arc::new(schema.clone()))]
+        } else {
+            batches
+        };
+        let handle = session.next_handle.fetch_add(1, Ordering::Relaxed);
+        crate::lock(&session.ran).insert(handle, batches);
+        let mut statement_handle = vec![RAN];
+        statement_handle.extend_from_slice(&handle.to_le_bytes());
+        Ok((
+            TicketStatementQuery {
+                statement_handle: statement_handle.into(),
+            },
+            schema,
+        ))
+    }
+
     fn cancel_flight_info(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
         let session = self.session(request.metadata())?;
         let cancel = CancelFlightInfoRequest::decode(request.into_inner().body)
@@ -713,6 +760,55 @@ fn changed_rows(properties: Option<pintail::StatementProperties>, result: &pinta
     }
 }
 
+/// What a statement's `FlightInfo` does: a query runs when its ticket is read; anything else runs at once.
+enum Plan {
+    Query(Schema),
+    RunNow,
+}
+
+fn plan(statement: &pintail::PreparedStatement) -> Plan {
+    if statement.properties().return_type != StatementReturnType::QueryResult {
+        return Plan::RunNow;
+    }
+    Plan::Query(match statement.result_columns() {
+        Some((names, types)) => pintail::arrow_schema_of(names, types),
+        None => Schema::empty(),
+    })
+}
+
+/// A statement `run_now` runs on the session's connection.
+type RunNow = Box<dyn FnOnce(&mut Connection) -> pintail::Result<pintail::QueryResult> + Send>;
+
+/// The first byte of the handle of a statement run already: no protobuf message (a query's handle) starts with it.
+const RAN: u8 = 0xFF;
+
+/// The handle in the session of a result run already, if the ticket's handle is one.
+fn ran_handle(statement_handle: &[u8]) -> Option<u64> {
+    match statement_handle {
+        [RAN, rest @ ..] => Some(u64::from_le_bytes(rest.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// The `FlightInfo` of a statement's ticket.
+fn ticket_info(
+    ticket: TicketStatementQuery,
+    schema: &Schema,
+    descriptor: FlightDescriptor,
+) -> Result<Response<FlightInfo>, Status> {
+    let ticket = Ticket {
+        ticket: ticket.as_any().encode_to_vec().into(),
+    };
+    let info = FlightInfo::new()
+        .try_with_schema(schema)
+        .map_err(arrow_status)?
+        .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+        .with_descriptor(descriptor)
+        .with_total_records(-1)
+        .with_total_bytes(-1);
+    Ok(Response::new(info))
+}
+
 /// A FlightInfo whose one endpoint's ticket is `command`, of results with `schema`.
 fn info(
     command: &arrow_flight::sql::Any,
@@ -952,6 +1048,7 @@ impl FlightSqlService for Flight {
             next_handle: AtomicU64::new(1),
             transaction: Mutex::default(),
             running: Mutex::default(),
+            ran: Mutex::default(),
             _slot: slot,
         });
         tracing::info!(
@@ -980,33 +1077,33 @@ impl FlightSqlService for Flight {
     ) -> Result<Response<FlightInfo>, Status> {
         let session = self.session(request.metadata())?;
         let checking = session.clone();
-        let schema = run(self.server.clone(), session, {
-            let query = query.clone();
-            move |connection| -> Result<Schema, Status> {
-                checking.check_transaction(&query.transaction_id)?;
-                let statement = connection.prepare(&query.query).map_err(|error| status(&error))?;
-                Ok(match statement.result_columns() {
-                    Some((names, types)) => pintail::arrow_schema_of(names, types),
-                    None => Schema::empty(),
-                })
-            }
+        let planned = query.clone();
+        let plan = run(self.server.clone(), session.clone(), move |connection| -> Result<Plan, Status> {
+            checking.check_transaction(&planned.transaction_id)?;
+            let statement = connection.prepare(&planned.query).map_err(|error| status(&error))?;
+            Ok(plan(&statement))
         })
         .await??;
-        // the handle carries the statement and its transaction, so `DoGet` checks the transaction again
-        let ticket = TicketStatementQuery {
-            statement_handle: query.encode_to_vec().into(),
+        let ticket = match plan {
+            Plan::Query(schema) => {
+                // the handle carries the statement and its transaction, so `DoGet` checks the transaction again
+                let ticket = TicketStatementQuery {
+                    statement_handle: query.encode_to_vec().into(),
+                };
+                (ticket, schema)
+            }
+            Plan::RunNow => {
+                let sql = query.query.clone();
+                self.run_now(
+                    session,
+                    query.query,
+                    query.transaction_id,
+                    Box::new(move |connection| connection.query(&sql)),
+                )
+                .await?
+            }
         };
-        let ticket = Ticket {
-            ticket: ticket.as_any().encode_to_vec().into(),
-        };
-        let info = FlightInfo::new()
-            .try_with_schema(&schema)
-            .map_err(|error| Status::internal(error.to_string()))?
-            .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
-            .with_descriptor(request.into_inner())
-            .with_total_records(-1)
-            .with_total_bytes(-1);
-        Ok(Response::new(info))
+        ticket_info(ticket.0, &ticket.1, request.into_inner())
     }
 
     async fn do_get_statement(
@@ -1015,6 +1112,17 @@ impl FlightSqlService for Flight {
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let session = self.session(request.metadata())?;
+        if let Some(handle) = ran_handle(&ticket.statement_handle) {
+            let batches = crate::lock(&session.ran)
+                .remove(&handle)
+                .ok_or_else(|| Status::not_found("this statement's result was read already, or its session ended"))?;
+            let schema = batches[0].schema();
+            let stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .build(futures::stream::iter(batches.into_iter().map(Ok)))
+                .map(|item| item.map_err(Status::from));
+            return Ok(Response::new(Box::pin(stream)));
+        }
         let query = CommandStatementQuery::decode(ticket.statement_handle)
             .map_err(|_| Status::invalid_argument("a ticket that is not this server's"))?;
         let sql = query.query;
@@ -1137,11 +1245,28 @@ impl FlightSqlService for Flight {
         let session = self.session(request.metadata())?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
         session.check_transaction(&prepared.transaction)?;
-        let schema = match prepared.statement.result_columns() {
-            Some((names, types)) => pintail::arrow_schema_of(names, types),
-            None => Schema::empty(),
-        };
-        info(&query.as_any(), &schema, request.into_inner())
+        match plan(&prepared.statement) {
+            Plan::Query(schema) => info(&query.as_any(), &schema, request.into_inner()),
+            Plan::RunNow => {
+                let mut rows = crate::lock(&prepared.parameters).clone();
+                if rows.len() > 1 {
+                    return Err(Status::invalid_argument(
+                        "a prepared statement run with its FlightInfo takes one row of parameters; DoPut runs more",
+                    ));
+                }
+                let values = rows.pop().unwrap_or_default();
+                let (sql, transaction) = (prepared.sql.clone(), prepared.transaction.clone());
+                let (ticket, schema) = self
+                    .run_now(
+                        session,
+                        sql,
+                        transaction,
+                        Box::new(move |connection| connection.execute(&prepared.statement, &values)),
+                    )
+                    .await?;
+                ticket_info(ticket, &schema, request.into_inner())
+            }
+        }
     }
 
     async fn do_get_prepared_statement(
