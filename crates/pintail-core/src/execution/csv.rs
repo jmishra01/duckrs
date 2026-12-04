@@ -13,6 +13,7 @@ use crate::catalog::TableCatalogEntry;
 use crate::function::cast::{CastMode, cast_vector};
 use crate::function::dates::{strftime_text, strftime_text_nanos, strptime_micros};
 use crate::function::json::{Json, value_to_json};
+use pintail_common::memory_tag::MemoryTag;
 use pintail_common::types::{LogicalType, LogicalTypeId, Timestamp};
 use pintail_common::value::{Value, ValueData};
 use pintail_common::vector::{DataChunk, Vector};
@@ -393,6 +394,8 @@ pub fn new_line_identifier(dialect: &Dialect) -> &'static str {
 pub struct CsvScanState {
     file: usize,
     data: Option<Arc<Vec<u8>>>,
+    /// what `data` holds of the memory limit (`CSVBuffer::AllocateBuffer`, tag `CSV_READER`)
+    memory: Option<super::temporary::Held>,
     scanner: Option<ValueScanner>,
     /// the file being read, if sniffing it found other than the first
     current: Option<CsvFile>,
@@ -418,32 +421,77 @@ struct Stream {
     base: u64,
     size: u64,
     buffer: usize,
-    /// a row is scanned with at least this many bytes after its start, or the end of the file: twice the longest
-    /// line, so that a line longer than that is one, and an error
+    /// a row is scanned with at least this many bytes after its start, or the end of the file ([`Stream::new`])
     margin: usize,
 }
 
 impl Stream {
+    /// The stream of the file at `path` of `size` bytes, in buffers of `buffer` bytes, of lines of at most `line`.
+    /// A row is scanned with twice the longest line after its start, so that a line longer than that is one, and an
+    /// error; or, if that is more than half a buffer, with the longest line and its line end after it, so that the
+    /// file is still read a buffer at a time (C++ has `buffer_size` at least `max_line_size`). A line longer than
+    /// that is cut short, and an error too, which the scan of the whole file gives ([`first_error`]).
+    fn new(path: String, size: u64, buffer: usize, line: usize) -> Self {
+        let margin = line.saturating_mul(2).min((buffer / 2).max(line.saturating_add(3)));
+        Self {
+            path,
+            base: 0,
+            size,
+            buffer,
+            margin,
+        }
+    }
+
     fn at_end(&self, data: &[u8]) -> bool {
         self.base + data.len() as u64 >= self.size
+    }
+
+    /// What a buffer of the stream holds: a buffer, or the margin and a quarter of a buffer more, so that each
+    /// buffer scans rows that the one before didn't.
+    fn read_size(&self) -> usize {
+        self.buffer.max(self.margin.saturating_add(self.buffer / 4))
+    }
+
+    /// The bytes after `at` that the file has left, up to `len`.
+    fn left(&self, at: u64, len: usize) -> usize {
+        len.min(usize::try_from(self.size.saturating_sub(at)).unwrap_or(usize::MAX))
     }
 }
 
 /// Of a stream, the bytes after where the scanner is topped up from the file, those before it dropped, once fewer
-/// than its margin are left (or with `force`, if any are left to read).
-fn refill(stream: &mut Stream, data: &mut Arc<Vec<u8>>, scanner: &mut ValueScanner, force: bool) -> Result<()> {
+/// than its margin are left (or with `force`, if any are left to read). The bytes kept and those read go straight
+/// into one new buffer of [`Stream::read_size`] bytes, which `memory` holds of the limit with the old one until that
+/// goes (`CSVBuffer::Next`).
+fn refill(
+    stream: &mut Stream,
+    data: &mut Arc<Vec<u8>>,
+    scanner: &mut ValueScanner,
+    force: bool,
+    memory: &mut Option<super::temporary::Held>,
+) -> Result<()> {
     if stream.at_end(data) || (!force && data.len() - scanner.machine.position >= stream.margin) {
         return Ok(());
     }
     let cut = scanner.earliest();
-    let more = super::file_system::read_range(&stream.path, stream.base + data.len() as u64, stream.buffer)?;
-    let mut next = Vec::with_capacity(data.len() - cut + more.len());
+    let at = stream.base + data.len() as u64;
+    let keep = data.len() - cut;
+    let more = stream.left(at, stream.read_size().saturating_sub(keep).max(1));
+    let size = keep + more;
+    hold(memory, data.len() + size, stream.buffer)?;
+    let mut next = Vec::with_capacity(size);
     next.extend_from_slice(&data[cut..]);
-    next.extend_from_slice(&more);
+    super::file_system::read_range_into(&stream.path, at, more, &mut next)?;
     scanner.rebase(cut);
     stream.base += cut as u64;
     *data = Arc::new(next);
-    Ok(())
+    hold(memory, data.len(), stream.buffer)
+}
+
+/// `memory` holding `bytes` of the limit for a CSV reader's buffers (tag `CSV_READER`), or C++'s out-of-memory error
+/// for a buffer of `block` bytes.
+fn hold(memory: &mut Option<super::temporary::Held>, bytes: usize, block: usize) -> Result<()> {
+    let held = memory.get_or_insert_with(|| super::temporary::current().held(MemoryTag::CsvReader));
+    held.set(bytes, || super::temporary::block_error(block))
 }
 
 /// The error a scan of all the files, each read whole, finds first: that of a scan of parts or buffers of them,
@@ -658,6 +706,8 @@ pub struct CsvMorsels {
     data: MorselData,
     starts: Vec<usize>,
     end: usize,
+    /// what `data` holds of the limit, when it is in memory
+    _memory: Option<super::temporary::Held>,
 }
 
 /// Where the parts of a file are: in what sniffing read of it, or in the file, which each part reads of.
@@ -712,12 +762,20 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
     }
     // the file a buffer at a time, as the scan of it would read it: in what sniffing read, or from the file
     let buffer = buffer_size(options).max(1);
+    // the buffer being looked through, and the next one as it is read, held of the limit: without the room for
+    // them, the scan is one on one thread, which reads a buffer at a time and fails as C++ does if it has to
+    let scanning = std::cell::RefCell::new(None);
     let read = |at: usize| -> Option<Arc<Vec<u8>>> {
         match first.as_ref() {
             Some(data) => (at == 0).then(|| Arc::clone(data)),
-            None => super::file_system::read_range(&file.path, at as u64, buffer)
-                .ok()
-                .map(Arc::new),
+            None => {
+                let mut held = scanning.borrow_mut();
+                let previous = if at == 0 { 0 } else { buffer };
+                hold(&mut held, previous + buffer, buffer).ok()?;
+                let data = super::file_system::read_range(&file.path, at as u64, buffer).ok();
+                hold(&mut held, buffer, buffer).ok()?;
+                data.map(Arc::new)
+            }
         }
     };
     let head = read(0)?;
@@ -818,14 +876,21 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
     if starts.len() < 2 {
         return None;
     }
+    drop(scanning);
+    // a file sniffing read whole is held of the limit while the parts are scanned
+    let mut memory = None;
     let data = match first.take() {
-        Some(data) => MorselData::Memory(data),
+        Some(data) => {
+            hold(&mut memory, data.len(), buffer.max(data.len())).ok()?;
+            MorselData::Memory(data)
+        }
         None => MorselData::File(file.path.clone()),
     };
     Some(CsvMorsels {
         data,
         starts,
         end: size,
+        _memory: memory,
     })
 }
 
@@ -1065,9 +1130,12 @@ pub fn scan_morsel(
     let start = morsels.starts[index];
     let end = morsels.starts.get(index + 1).copied().unwrap_or(morsels.end);
     let read;
+    // the part's bytes, which a thread holds of the limit while it scans them
+    let mut memory = None;
     let data: &[u8] = match &morsels.data {
         MorselData::Memory(data) => &data[start..end],
         MorselData::File(path) => {
+            hold(&mut memory, end - start, end - start)?;
             read = super::file_system::read_range(path, start as u64, end - start)?;
             &read
         }
@@ -1147,17 +1215,19 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                 (Some(data), _) if !state.whole => data,
                 (_, Some(size)) => {
                     let buffer = buffer_size(&scan.options);
-                    state.stream = Some(Stream {
-                        path: file.path.clone(),
-                        base: 0,
-                        size,
-                        buffer,
-                        margin: scan.options.maximum_line_size().saturating_mul(2),
-                    });
-                    Arc::new(super::file_system::read_range(&file.path, 0, buffer)?)
+                    let stream = Stream::new(file.path.clone(), size, buffer, scan.options.maximum_line_size());
+                    let first = stream.left(0, stream.read_size());
+                    hold(&mut state.memory, first, buffer)?;
+                    state.stream = Some(stream);
+                    Arc::new(super::file_system::read_range(&file.path, 0, first)?)
                 }
                 _ => Arc::new(read_csv_file(&file.path, &scan.options)?),
             };
+            hold(
+                &mut state.memory,
+                data.len(),
+                buffer_size(&scan.options).max(data.len()),
+            )?;
             let bom = if data.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
             state.current = if state.file > 0 && scan.options.auto_detect && !scan.union_by_name {
                 Some(sniff_next_file(scan, file, &data)?)
@@ -1189,13 +1259,27 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
             if state
                 .stream
                 .as_ref()
-                .is_some_and(|stream| !stream.at_end(&data) && begin + stream.margin > data.len())
+                .is_some_and(|stream| !stream.at_end(&data) && begin >= data.len())
             {
                 state.stream = None;
                 state.whole = true;
                 let result = scan_file_chunk(scan, state);
                 state.whole = false;
                 return result;
+            }
+            // a first row too close to the end of the first buffer: the first buffer goes on, by a buffer
+            let mut data = data;
+            if let Some(stream) = &state.stream
+                && !stream.at_end(&data)
+                && begin + stream.margin > data.len()
+            {
+                let more = stream.left(data.len() as u64, stream.read_size());
+                hold(&mut state.memory, 2 * data.len() + more, stream.buffer)?;
+                let mut longer = Vec::with_capacity(data.len() + more);
+                longer.extend_from_slice(&data);
+                super::file_system::read_range_into(&stream.path, data.len() as u64, more, &mut longer)?;
+                data = Arc::new(longer);
+                hold(&mut state.memory, data.len(), stream.buffer)?;
             }
             state.line = count_lines(&data, 0, begin);
             let mut machine = machine;
@@ -1207,7 +1291,13 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
         let current = state.current.take();
         let mut stream = state.stream.take();
         if let Some(stream) = &mut stream {
-            refill(stream, &mut data, state.scanner.as_mut().expect("a scanner"), false)?;
+            refill(
+                stream,
+                &mut data,
+                state.scanner.as_mut().expect("a scanner"),
+                false,
+                &mut state.memory,
+            )?;
         }
         let margin = stream
             .as_ref()
@@ -1229,7 +1319,13 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
             // the rest of the file, past the buffer
             None if stream.as_ref().is_some_and(|stream| !stream.at_end(&data)) => {
                 let mut stream = stream.expect("just checked");
-                refill(&mut stream, &mut data, state.scanner.as_mut().expect("a scanner"), true)?;
+                refill(
+                    &mut stream,
+                    &mut data,
+                    state.scanner.as_mut().expect("a scanner"),
+                    true,
+                    &mut state.memory,
+                )?;
                 state.data = Some(data);
                 state.current = current;
                 state.stream = Some(stream);
@@ -1238,6 +1334,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                 count_bytes(state, 0, true);
                 state.file += 1;
                 state.stream = None;
+                state.memory = None;
             }
         }
     }

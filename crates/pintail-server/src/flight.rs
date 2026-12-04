@@ -25,20 +25,21 @@
 
 use crate::Server;
 use crate::flight_catalog::{self, KeySide};
+use crate::flight_session_options as options;
+use crate::flight_sql_info;
 use crate::metrics::{QueryOutcome, Refusal};
 use crate::session::{Who, command, log_statement};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
-use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
+use arrow_flight::sql::metadata::{SqlInfoData, XdbcTypeInfoData};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
     ActionBeginTransactionRequest, ActionBeginTransactionResult, ActionCancelQueryRequest, ActionCancelQueryResult,
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult,
     ActionEndTransactionRequest, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
     CommandGetTables, CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
-    SqlSupportedTransaction,
 };
 use arrow_flight::sql::{
     CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys, CommandGetPrimaryKeys,
@@ -196,37 +197,27 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
             .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
             .map_err(|error| format!("flight TLS: {error}"))?;
     }
+    let sql_info = flight_sql_info::sql_info(server.config.limits.max_connections)?;
+    // what a client sends: a batch ingested or bound can be one message (Arrow C++'s client does not split it)
+    let max_message = server
+        .config
+        .flight
+        .as_ref()
+        .map_or(256, |flight| flight.max_message_mb)
+        .saturating_mul(1 << 20);
     let flight = Flight {
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
-        sql_info: Arc::new(sql_info()?),
+        sql_info: Arc::new(sql_info),
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
-        .add_service(FlightServiceServer::new(flight))
+        .add_service(
+            FlightServiceServer::new(crate::flight_service::Service(flight)).max_decoding_message_size(max_message),
+        )
         .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
         .await
         .map_err(|error| format!("flight: {error}"))
-}
-
-/// What the server says of itself in `GetSqlInfo`.
-fn sql_info() -> Result<SqlInfoData, String> {
-    let mut info = SqlInfoDataBuilder::new();
-    info.append(SqlInfo::FlightSqlServerName, "PintailDB");
-    info.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-    info.append(SqlInfo::FlightSqlServerArrowVersion, "60");
-    info.append(SqlInfo::FlightSqlServerReadOnly, false);
-    info.append(SqlInfo::FlightSqlServerSql, true);
-    info.append(SqlInfo::FlightSqlServerSubstrait, false);
-    info.append(
-        SqlInfo::FlightSqlServerTransaction,
-        SqlSupportedTransaction::Transaction as i32,
-    );
-    info.append(SqlInfo::FlightSqlServerCancel, true);
-    info.append(SqlInfo::FlightSqlServerBulkIngestion, true);
-    info.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, true);
-    info.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
-    info.build().map_err(|error| error.to_string())
 }
 
 /// The status of an engine error: its message, and a code by its kind.
@@ -299,6 +290,82 @@ impl Flight {
         );
         // a session that runs a query has another reference, which keeps it until the query ends
         crate::lock(&self.server.flight_sessions).retain(|_, session| session.idle() < idle);
+    }
+}
+
+/// The actions of `DoAction` besides Flight SQL's own: each gives the body of its one result.
+impl Flight {
+    fn cancel_flight_info(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(request.metadata())?;
+        let cancel = CancelFlightInfoRequest::decode(request.into_inner().body)
+            .map_err(|_| Status::invalid_argument("a CancelFlightInfo that is no CancelFlightInfoRequest"))?;
+        let info = cancel
+            .info
+            .ok_or_else(|| Status::invalid_argument("a CancelFlightInfo without its FlightInfo"))?;
+        Ok(CancelFlightInfoResult {
+            status: session.cancel(&info) as i32,
+        }
+        .encode_to_vec())
+    }
+
+    /// Runs `USE` for the `catalog` and `schema` asked for; an option it can't set is named in the result.
+    async fn set_session_options(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(request.metadata())?;
+        let asked = options::SetSessionOptionsRequest::decode(request.into_inner().body)
+            .map_err(|_| Status::invalid_argument("a SetSessionOptions that is no SetSessionOptionsRequest"))?;
+        let refused = run(self.server.clone(), session, move |connection| {
+            let current = connection
+                .query("SELECT current_database()")
+                .map(|result| result.value(0, 0).try_to_string().unwrap_or_default())
+                .unwrap_or_default();
+            let (statements, mut refused) = options::use_statements(&asked.session_options, &current, quoted);
+            for (name, sql) in statements {
+                // a database or schema the session hasn't got
+                if connection.query(&sql).is_err() {
+                    refused.insert(name, options::SetError::InvalidValue);
+                }
+            }
+            refused
+        })
+        .await?;
+        let errors = refused
+            .into_iter()
+            .map(|(name, error)| (name, options::SetSessionOptionsError { value: error as i32 }))
+            .collect();
+        Ok(options::SetSessionOptionsResult { errors }.encode_to_vec())
+    }
+
+    async fn get_session_options(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(request.metadata())?;
+        options::GetSessionOptionsRequest::decode(request.into_inner().body)
+            .map_err(|_| Status::invalid_argument("a GetSessionOptions that is no GetSessionOptionsRequest"))?;
+        let current = run(self.server.clone(), session, |connection| {
+            let result = connection.query("SELECT current_database(), current_schema()")?;
+            Ok::<_, pintail::Error>([0, 1].map(|column| result.value(column, 0).try_to_string().unwrap_or_default()))
+        })
+        .await?
+        .map_err(|error| status(&error))?;
+        let [catalog, schema] = current;
+        let session_options = HashMap::from([
+            (options::CATALOG.to_string(), options::SessionOptionValue::text(catalog)),
+            (options::SCHEMA.to_string(), options::SessionOptionValue::text(schema)),
+        ]);
+        Ok(options::GetSessionOptionsResult { session_options }.encode_to_vec())
+    }
+
+    /// Ends the session: its token stops working at once, and its connection (and any transaction it has open,
+    /// rolled back) closes when the query it runs, if one, ends.
+    fn close_session(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(request.metadata())?;
+        options::CloseSessionRequest::decode(request.into_inner().body)
+            .map_err(|_| Status::invalid_argument("a CloseSession that is no CloseSessionRequest"))?;
+        crate::lock(&self.server.flight_sessions).retain(|_, other| !Arc::ptr_eq(other, &session));
+        let status = if crate::lock(&session.running).is_some() {
+            options::CloseStatus::Closing
+        } else {
+            options::CloseStatus::Closed
+        };
+        Ok(options::CloseSessionResult { status: status as i32 }.encode_to_vec())
     }
 }
 
@@ -1463,32 +1530,39 @@ impl FlightSqlService for Flight {
         &self,
         request: Request<Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
-        if request.get_ref().r#type != CANCEL_FLIGHT_INFO {
-            return Err(Status::invalid_argument(format!(
-                "no such action: {:?}",
-                request.get_ref().r#type
-            )));
-        }
-        let session = self.session(request.metadata())?;
-        let cancel = CancelFlightInfoRequest::decode(request.into_inner().body)
-            .map_err(|_| Status::invalid_argument("a CancelFlightInfo that is no CancelFlightInfoRequest"))?;
-        let info = cancel
-            .info
-            .ok_or_else(|| Status::invalid_argument("a CancelFlightInfo without its FlightInfo"))?;
-        let answer = CancelFlightInfoResult {
-            status: session.cancel(&info) as i32,
+        let body = match request.get_ref().r#type.as_str() {
+            CANCEL_FLIGHT_INFO => self.cancel_flight_info(request)?,
+            options::SET_SESSION_OPTIONS => self.set_session_options(request).await?,
+            options::GET_SESSION_OPTIONS => self.get_session_options(request).await?,
+            options::CLOSE_SESSION => self.close_session(request)?,
+            other => return Err(Status::invalid_argument(format!("no such action: {other:?}"))),
         };
-        let result = arrow_flight::Result {
-            body: answer.encode_to_vec().into(),
-        };
+        let result = arrow_flight::Result { body: body.into() };
         Ok(Response::new(Box::pin(futures::stream::iter([Ok(result)]))))
     }
 
     async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
-        Some(vec![Ok(ActionType {
-            r#type: CANCEL_FLIGHT_INFO.to_string(),
-            description: "Interrupt the query of a FlightInfo, if the session runs it".to_string(),
-        })])
+        let action = |kind: &str, description: &str| {
+            Ok(ActionType {
+                r#type: kind.to_string(),
+                description: description.to_string(),
+            })
+        };
+        Some(vec![
+            action(
+                CANCEL_FLIGHT_INFO,
+                "Interrupt the query of a FlightInfo, if the session runs it",
+            ),
+            action(
+                options::SET_SESSION_OPTIONS,
+                "Set the session's current catalog (database) and schema",
+            ),
+            action(
+                options::GET_SESSION_OPTIONS,
+                "The session's current catalog (database) and schema",
+            ),
+            action(options::CLOSE_SESSION, "End the session now"),
+        ])
     }
 
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}

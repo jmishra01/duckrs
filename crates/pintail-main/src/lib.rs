@@ -3230,6 +3230,8 @@ impl ClientContext {
             ));
         }
         let _casts = pintail_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
+        // binds names as running the statement does: with the schemas `USE` and `SET schema` give
+        let _search_path = pintail_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         self.prepare_statement(statements.remove(0))
     }
 

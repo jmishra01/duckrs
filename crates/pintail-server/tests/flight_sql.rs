@@ -32,6 +32,7 @@ fn config() -> Config {
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
+            max_message_mb: 256,
         }),
         users: vec![
             User {
@@ -1158,4 +1159,324 @@ async fn prepared_statements_bind_every_arrow_type_ingest_reads() {
     let info = select.execute().await.unwrap();
     let batch = metadata_batch(&mut client, info).await;
     assert_eq!(column::<Int64Array>(&batch, 0).value(0), 1);
+}
+
+/// What a JDBC driver's `DatabaseMetaData` reads of the SQL: keywords and functions from the engine, how names and
+/// NULLs behave, the limits the server sets.
+#[tokio::test]
+async fn sql_info_describes_the_sql() {
+    use arrow_flight::sql::{SqlInfo, SqlNullOrdering};
+    use pintail::arrow::array::{BooleanArray, Int32Array, ListArray, UInt32Array, UnionArray};
+    let mut config = config();
+    config.limits.max_connections = 7;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    let asked = [
+        SqlInfo::SqlKeywords,
+        SqlInfo::SqlNumericFunctions,
+        SqlInfo::SqlNullOrdering,
+        SqlInfo::SqlSearchStringEscape,
+        SqlInfo::SqlMaxConnections,
+        SqlInfo::SqlSupportsColumnAliasing,
+    ];
+    let info = client.get_sql_info(asked.to_vec()).await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), asked.len());
+    let names = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+    let values = batch.column(1).as_any().downcast_ref::<UnionArray>().unwrap();
+    // each answer, by the SqlInfo it answers
+    let answer = |info: SqlInfo| -> Arc<dyn Array> {
+        let row = (0..batch.num_rows())
+            .find(|&row| names.value(row) == info as u32)
+            .unwrap();
+        values.value(row)
+    };
+    let list = |info: SqlInfo| -> Vec<String> {
+        let items = answer(info).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        let items = items.as_any().downcast_ref::<StringArray>().unwrap();
+        items.iter().map(|item| item.unwrap().to_string()).collect()
+    };
+    let text = |info: SqlInfo| {
+        answer(info)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0)
+            .to_string()
+    };
+
+    let keywords = list(SqlInfo::SqlKeywords);
+    assert!(keywords.contains(&"SELECT".to_string()) && keywords.contains(&"PIVOT".to_string()));
+    let numeric = list(SqlInfo::SqlNumericFunctions);
+    assert!(
+        numeric.contains(&"ABS".to_string()) && numeric.contains(&"ATAN2".to_string()),
+        "{numeric:?}"
+    );
+    let ordering = answer(SqlInfo::SqlNullOrdering);
+    assert_eq!(
+        ordering.as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+        SqlNullOrdering::SqlNullsSortedAtEnd as i32
+    );
+    assert_eq!(text(SqlInfo::SqlSearchStringEscape), "\\");
+    let connections = answer(SqlInfo::SqlMaxConnections);
+    assert_eq!(connections.as_any().downcast_ref::<Int64Array>().unwrap().value(0), 7);
+    let aliasing = answer(SqlInfo::SqlSupportsColumnAliasing);
+    assert!(aliasing.as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
+}
+
+/// `GetSchema` gives a query's schema without running it, and `PollFlightInfo` the query's `FlightInfo`, complete:
+/// the calls ADBC's `ExecuteSchema` and incremental execution make.
+#[tokio::test]
+async fn get_schema_and_poll_flight_info_answer_for_a_query() {
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+    use arrow_flight::{FlightDescriptor, IpcMessage};
+    use pintail::arrow::datatypes::Schema;
+    use prost::Message;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE t (id INTEGER, name VARCHAR)".into(), None)
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {}", client.token().unwrap());
+    let descriptor = |sql: &str| {
+        let command = CommandStatementQuery {
+            query: sql.into(),
+            transaction_id: None,
+        };
+        let mut request = tonic::Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+        request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+        request
+    };
+
+    // a query that would fail if it ran: the schema comes from preparing it alone
+    let sql = "SELECT id, name, error('ran') AS e FROM t";
+    let result = client
+        .inner_mut()
+        .get_schema(descriptor(sql))
+        .await
+        .unwrap()
+        .into_inner();
+    let schema = Schema::try_from(IpcMessage(result.schema)).unwrap();
+    let names: Vec<&str> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(names, ["id", "name", "e"]);
+    assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+
+    let poll = client
+        .inner_mut()
+        .poll_flight_info(descriptor("SELECT 42 AS answer"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(poll.flight_descriptor.is_none(), "complete at once");
+    assert_eq!(poll.progress, Some(1.0));
+    let info = poll.info.unwrap();
+    assert_eq!(info.clone().try_decode_schema().unwrap().field(0).name(), "answer");
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 42);
+
+    // the session's token is still needed
+    let mut anonymous = tonic::Request::new(FlightDescriptor::new_cmd(
+        CommandStatementQuery {
+            query: "SELECT 1".into(),
+            transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec(),
+    ));
+    anonymous
+        .metadata_mut()
+        .insert("authorization", "Bearer nobody".parse().unwrap());
+    let error = client.inner_mut().get_schema(anonymous).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated, "{error}");
+}
+
+/// Flight's session actions, with their messages written out here as `Flight.proto` has them (apart from the
+/// server's own), so the test checks the wire form too.
+mod session_messages {
+    use std::collections::HashMap;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Value {
+        #[prost(oneof = "Kind", tags = "1, 2")]
+        pub kind: Option<Kind>,
+    }
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Kind {
+        #[prost(string, tag = "1")]
+        Text(String),
+        #[prost(bool, tag = "2")]
+        Bool(bool),
+    }
+    /// `SetSessionOptionsRequest` and `GetSessionOptionsResult`
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Options {
+        #[prost(map = "string, message", tag = "1")]
+        pub options: HashMap<String, Value>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Error {
+        #[prost(int32, tag = "1")]
+        pub value: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SetResult {
+        #[prost(map = "string, message", tag = "1")]
+        pub errors: HashMap<String, Error>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct CloseResult {
+        #[prost(int32, tag = "1")]
+        pub status: i32,
+    }
+}
+
+/// ADBC's current catalog and schema are the session's options, and `CloseSession` ends the session at once.
+#[tokio::test]
+async fn session_options_set_the_schema_and_close_session_ends_it() {
+    use arrow_flight::Action;
+    use prost::Message;
+    use session_messages::{CloseResult, Kind, Options, SetResult, Value};
+    use std::collections::HashMap;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE SCHEMA staging".into(), None)
+        .await
+        .unwrap();
+    client
+        .execute_update("CREATE TABLE staging.raw AS SELECT 7 AS n".into(), None)
+        .await
+        .unwrap();
+    async fn act(client: &mut FlightSqlServiceClient<Channel>, kind: &str, body: Vec<u8>) -> Vec<u8> {
+        let action = Action {
+            r#type: kind.into(),
+            body: body.into(),
+        };
+        let results: Vec<arrow_flight::Result> = client.do_action(action).await.unwrap().try_collect().await.unwrap();
+        results[0].body.to_vec()
+    }
+    let text = |value: &str| Value {
+        kind: Some(Kind::Text(value.into())),
+    };
+    let current = |bytes: Vec<u8>| -> HashMap<String, String> {
+        Options::decode(&*bytes)
+            .unwrap()
+            .options
+            .into_iter()
+            .map(|(name, value)| match value.kind {
+                Some(Kind::Text(text)) => (name, text),
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect()
+    };
+
+    let options = current(act(&mut client, "GetSessionOptions", Vec::new()).await);
+    assert_eq!(options["catalog"], "memory");
+    assert_eq!(options["schema"], "main");
+
+    let set = Options {
+        options: HashMap::from([("schema".to_string(), text("staging"))]),
+    };
+    let result = SetResult::decode(&*act(&mut client, "SetSessionOptions", set.encode_to_vec()).await).unwrap();
+    assert!(result.errors.is_empty(), "{result:?}");
+    assert_eq!(
+        current(act(&mut client, "GetSessionOptions", Vec::new()).await)["schema"],
+        "staging"
+    );
+    // a table of the schema, unqualified
+    let (_, batches) = query(&mut client, "SELECT n FROM raw").await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+
+    // a schema there isn't, a value that is no string, an option there isn't: each named, with why
+    let set = Options {
+        options: HashMap::from([
+            ("schema".to_string(), text("nowhere")),
+            (
+                "catalog".to_string(),
+                Value {
+                    kind: Some(Kind::Bool(true)),
+                },
+            ),
+            ("timezone".to_string(), text("UTC")),
+        ]),
+    };
+    let result = SetResult::decode(&*act(&mut client, "SetSessionOptions", set.encode_to_vec()).await).unwrap();
+    let why = |name: &str| result.errors[name].value;
+    // INVALID_VALUE 2, INVALID_NAME 1
+    assert_eq!((why("schema"), why("catalog"), why("timezone")), (2, 2, 1));
+    assert_eq!(
+        current(act(&mut client, "GetSessionOptions", Vec::new()).await)["schema"],
+        "staging"
+    );
+
+    // CLOSED 1; the token then opens nothing
+    let closed = CloseResult::decode(&*act(&mut client, "CloseSession", Vec::new()).await).unwrap();
+    assert_eq!(closed.status, 1);
+    let error = client.execute("SELECT 1".into(), None).await.unwrap_err();
+    assert!(error.to_string().contains("no such session"), "{error}");
+}
+
+/// A client that sends a batch as one message, as Arrow C++'s Flight client does, may send one past gRPC's usual 4 MiB:
+/// the server takes messages up to `[flight] max_message_mb`, and refuses a bigger one.
+#[tokio::test]
+async fn ingest_takes_a_batch_sent_as_one_large_message() {
+    use arrow_flight::FlightDescriptor;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::sql::{
+        CommandStatementIngest, ProstMessageExt, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+    };
+    use pintail::arrow::datatypes::{Field, Schema};
+    use prost::Message;
+    let mut config = config();
+    config.flight.as_mut().unwrap().max_message_mb = 32;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    let bearer = format!("Bearer {}", client.token().unwrap());
+    // one batch of `rows` BIGINTs, sent unsplit
+    let put = |rows: i64| {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..rows))]).unwrap();
+        let command = CommandStatementIngest {
+            table_definition_options: Some(TableDefinitionOptions {
+                if_not_exist: TableNotExistOption::Create as i32,
+                if_exists: TableExistsOption::Append as i32,
+            }),
+            table: "big".into(),
+            ..Default::default()
+        };
+        let stream = FlightDataEncoderBuilder::new()
+            .with_max_flight_data_size(usize::MAX)
+            .with_flight_descriptor(Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec())))
+            .build(futures::stream::iter([Ok(batch)]))
+            .map(|data| data.unwrap());
+        let mut request = tonic::Request::new(stream);
+        request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+        request
+    };
+    use futures::StreamExt;
+    // 12 MB of values in one message
+    let results: Vec<arrow_flight::PutResult> = client
+        .inner_mut()
+        .do_put(put(1_500_000))
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    let (_, batches) = query(&mut client, "SELECT count(*) AS c FROM big").await.unwrap();
+    assert_eq!(column::<Int64Array>(&batches[0], 0).value(0), 1_500_000);
+
+    // 40 MB, past the 32 MiB set
+    let refused = client.inner_mut().do_put(put(5_000_000)).await;
+    let error = match refused {
+        Err(error) => error,
+        Ok(response) => response.into_inner().try_collect::<Vec<_>>().await.unwrap_err(),
+    };
+    assert!(error.message().contains("too large"), "{error}");
 }
