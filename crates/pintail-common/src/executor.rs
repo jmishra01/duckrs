@@ -499,6 +499,37 @@ pub fn binary_str<R: NativeType>(
     nulls.into_iter().for_each(|i| result.set_null(i, true));
 }
 
+/// [`binary_str`] for an `f` that can fail: the first error stops it and is returned.
+pub fn binary_str_fallible<R: NativeType>(
+    left: &Vector,
+    right: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mut f: impl FnMut(&[u8], &[u8]) -> Result<R>,
+) -> Result<()> {
+    let (lu, ru) = (left.to_unified(count), right.to_unified(count));
+    let constant = left.vector_type() == VectorType::Constant && right.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    if constant {
+        prepare_constant(result);
+    } else {
+        result.prepare_flat(count);
+    }
+    let mut nulls = Vec::new();
+    {
+        let out = result.data_mut::<R>();
+        for (i, slot) in out.iter_mut().enumerate().take(rows) {
+            if lu.is_valid(i) && ru.is_valid(i) {
+                *slot = f(lu.str_at(i), ru.str_at(i))?;
+            } else {
+                nulls.push(i);
+            }
+        }
+    }
+    nulls.into_iter().for_each(|i| result.set_null(i, true));
+    Ok(())
+}
+
 /// The rows of `input[0..count]` for which `pred` holds (NULLs never match), as a selection
 /// and its length (`UnaryExecutor::Select`). Filters use this to slice their chunk.
 pub fn select<A: NativeType>(
