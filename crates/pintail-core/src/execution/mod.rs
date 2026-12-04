@@ -33,6 +33,7 @@ pub mod parquet_writer;
 pub mod physical;
 pub mod profiler;
 pub mod result_stream;
+pub mod scan_read_ahead;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;

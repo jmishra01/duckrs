@@ -517,6 +517,7 @@ impl Binder<'_> {
                 disabled: self.bool_setting("disable_parquet_prefetching", false),
                 strategy: prefetch_strategy,
                 column_gap: self.parquet_prefetch_column_gap(),
+                read_ahead: self.read_ahead_config(),
             },
         };
         let scan = LogicalOperator::new(
@@ -1389,6 +1390,54 @@ impl Binder<'_> {
             .as_i128()
             .and_then(|n| u64::try_from(n).ok())?;
         Some(gap.min(crate::execution::parquet::prefetch::GAP_MAX))
+    }
+
+    /// The integer setting `name`, where it is set to one.
+    fn i64_setting(&self, name: &str) -> Option<i64> {
+        let value = self.session.as_ref().and_then(|session| (session.setting)(name).ok())?;
+        if value.is_null() {
+            return None;
+        }
+        crate::execution::parquet::cast_value(&value, &LogicalType::BIGINT)
+            .ok()?
+            .as_i128()
+            .and_then(|n| i64::try_from(n).ok())
+    }
+
+    /// The unsigned integer setting `name`, where it is set to one.
+    fn u64_setting(&self, name: &str) -> Option<u64> {
+        let value = self.session.as_ref().and_then(|session| (session.setting)(name).ok())?;
+        if value.is_null() {
+            return None;
+        }
+        crate::execution::parquet::cast_value(&value, &LogicalType::UBIGINT)
+            .ok()?
+            .as_i128()
+            .and_then(|n| u64::try_from(n).ok())
+    }
+
+    /// `ScanReadAhead::Create`'s settings: `read_ahead_depth`, `async_threads` (`GetSystemMaxAsyncThreads` where it
+    /// isn't set), `threads` and `debug_file_descriptor_limit`.
+    fn read_ahead_config(&self) -> crate::execution::scan_read_ahead::ReadAheadConfig {
+        use crate::execution::scan_read_ahead::{ReadAheadConfig, default_async_threads};
+        let threads = self
+            .i64_setting("threads")
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1)
+            .max(1);
+        let async_threads = self
+            .i64_setting("async_threads")
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| {
+                // `GetSystemMaxAsyncThreads`: of the machine's threads, whatever `threads` is set to
+                default_async_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
+            });
+        ReadAheadConfig {
+            depth: self.i64_setting("read_ahead_depth").unwrap_or(-1),
+            async_threads,
+            threads,
+            file_descriptor_limit: self.u64_setting("debug_file_descriptor_limit").unwrap_or(0),
+        }
     }
 
     /// The BOOLEAN setting `name`, or `default` where it isn't set.
