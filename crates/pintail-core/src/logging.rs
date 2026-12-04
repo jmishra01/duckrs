@@ -1490,6 +1490,29 @@ pub fn log_parquet_prefetch(target: Option<&Arc<LogTarget>>, entry: &ParquetPref
     );
 }
 
+/// `DUCKDB_LOG(context, <type>, ...)` of a log type whose message is a STRUCT of `fields`, at the type's level, with
+/// the logger of the statement `target` is. Errors of logging do not fail what logs.
+pub fn log_struct(target: Option<&Arc<LogTarget>>, name: &str, fields: Vec<(&str, Value)>) {
+    let Some(target) = target else {
+        return;
+    };
+    let Some((name, level)) = lookup_log_type(name) else {
+        return;
+    };
+    let logger = target.logger.lock().expect("not poisoned").clone();
+    if !logger.should_log(name, level) {
+        return;
+    }
+    let message = Value::struct_value(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let _ = logger.log(
+        &target.manager,
+        name,
+        level,
+        &message.try_to_string().unwrap_or_default(),
+        false,
+    );
+}
+
 /// `DUCKDB_LOG(context, PhysicalOperatorLogType, ...)` of a table scan, with the logger of the statement it runs
 /// in. Errors of logging do not fail the scan.
 pub fn log_physical_operator(target: Option<&Arc<LogTarget>>, class: &str, event: &str, info: &[(&str, String)]) {

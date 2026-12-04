@@ -86,6 +86,8 @@ pub struct PrefetchOptions {
     pub strategy: StrategyOption,
     /// `parquet_prefetch_column_gap`, if set
     pub column_gap: Option<u64>,
+    /// `read_ahead_depth`, `async_threads` and the open file limit: how far the scan reads ahead
+    pub read_ahead: crate::execution::scan_read_ahead::ReadAheadConfig,
 }
 
 /// `ReadThroughputEstimator`: a least-squares fit of the time of the reads on their sizes.
@@ -168,6 +170,45 @@ impl CostModel {
     }
 }
 
+/// The handle a scan reads a file through (`CachingFileHandle` of a scan): its `FileSystem` OPEN and CLOSE logged
+/// where the file is opened with a logger, and `debug_local_file_system_delay_ms` waited before each read.
+#[derive(Debug)]
+pub struct ScanHandle {
+    file: File,
+    path: String,
+    logger: Option<Arc<crate::logging::LogTarget>>,
+    delay: std::time::Duration,
+}
+
+impl ScanHandle {
+    fn open(path: &str, logger: Option<Arc<crate::logging::LogTarget>>) -> Result<Self> {
+        let delay = crate::execution::file_system::local_delay();
+        crate::execution::file_system::apply_local_delay(delay);
+        let file =
+            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        crate::logging::log_file_system_to(logger.as_ref(), path, "OPEN", None);
+        Ok(Self {
+            file,
+            path: path.to_string(),
+            logger,
+            delay,
+        })
+    }
+}
+
+impl std::ops::Deref for ScanHandle {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for ScanHandle {
+    fn drop(&mut self) {
+        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "CLOSE", None);
+    }
+}
+
 /// `ReadHead`: a range of the file read with one read.
 #[derive(Debug)]
 struct ReadHead {
@@ -184,18 +225,38 @@ impl ReadHead {
     }
 }
 
+/// The read of a head on an async thread.
+pub type FetchTask = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// `ReadAndRecord`: reads `[pos, pos + len)` of `file`, logged and timed for the cost model.
+fn timed_read(
+    file: &ScanHandle,
+    logger: Option<&Arc<crate::logging::LogTarget>>,
+    estimator: &Mutex<ThroughputEstimator>,
+    pos: u64,
+    len: u64,
+) -> Result<Bytes> {
+    crate::execution::file_system::apply_local_delay(file.delay);
+    let start = Instant::now();
+    let data = read_range(file, &file.path, pos, len)?;
+    crate::logging::log_file_system_to(logger, &file.path, "READ", Some((len as i64, pos)));
+    estimator.lock().add_sample(start.elapsed().as_secs_f64(), len);
+    Ok(data)
+}
+
 /// `ReadAheadBuffer` of a file: its read heads, and those that registered ranges still merge into.
 #[derive(Debug)]
 pub struct ReadAhead {
     path: String,
-    file: Arc<File>,
+    file: Arc<ScanHandle>,
     len: u64,
     /// in the order they were registered (C++ puts each in front: its index from the back)
     heads: Vec<ReadHead>,
     /// `merge_set`: the heads ranges merge into, in the order of the set
     merge: Vec<usize>,
     gap: u64,
-    estimator: ThroughputEstimator,
+    /// the reads timed so far, of every reader of the file a scan reopened it for
+    estimator: Arc<Mutex<ThroughputEstimator>>,
     /// what the fetched heads hold of the memory limit
     held: Option<crate::execution::temporary::Held>,
     /// the `FileSystem` log of the reads, kept from when the file was opened
@@ -205,7 +266,7 @@ pub struct ReadAhead {
 }
 
 impl ReadAhead {
-    pub fn new(path: &str, file: Arc<File>, len: u64, logger: Option<Arc<crate::logging::LogTarget>>) -> Self {
+    pub fn new(path: &str, file: Arc<ScanHandle>, len: u64, logger: Option<Arc<crate::logging::LogTarget>>) -> Self {
         Self {
             path: path.to_string(),
             file,
@@ -213,7 +274,7 @@ impl ReadAhead {
             heads: Vec::new(),
             merge: Vec::new(),
             gap: DEFAULT_ACCEPTED_COLUMN_GAP,
-            estimator: ThroughputEstimator::default(),
+            estimator: Arc::default(),
             held: None,
             logger,
             cache: None,
@@ -231,7 +292,7 @@ impl ReadAhead {
     }
 
     pub fn estimate(&self) -> Option<(f64, f64)> {
-        self.estimator.estimate()
+        self.estimator.lock().estimate()
     }
 
     /// `ReadHeadComparator`: `a` comes before `b`, with the gap between them.
@@ -361,11 +422,54 @@ impl ReadAhead {
 
     /// `ReadAndRecord`: reads `[pos, pos + len)` of the file, logged and timed for the cost model.
     fn io(&mut self, pos: u64, len: u64) -> Result<Bytes> {
-        let start = Instant::now();
-        let data = read_range(&self.file, &self.path, pos, len)?;
-        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "READ", Some((len as i64, pos)));
-        self.estimator.add_sample(start.elapsed().as_secs_f64(), len);
-        Ok(data)
+        timed_read(&self.file, self.logger.as_ref(), &self.estimator, pos, len)
+    }
+
+    /// `CollectIOTasks` of one head: a task that fetches head `at` on an async thread, its bytes charged to the
+    /// memory limit here; none where it is fetched already.
+    pub fn fetch_task(heads: &Arc<Mutex<ReadAhead>>, at: usize) -> Result<Option<(u64, FetchTask)>> {
+        let mut this = heads.lock();
+        let head = &mut this.heads[at];
+        if head.data.is_some() {
+            return Ok(None);
+        }
+        let (location, size) = (head.location, head.size);
+        let absorb = std::mem::take(&mut head.absorb);
+        if location + size > this.len {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "Prefetch registered requested for bytes outside file",
+            ));
+        }
+        if this.cache.is_none() {
+            let held = this.held.get_or_insert_with(|| {
+                crate::execution::temporary::current().held(pintail_common::memory_tag::MemoryTag::ExternalFileCache)
+            });
+            let bytes = held.bytes() + size as usize;
+            held.set(bytes, || crate::execution::temporary::block_error(size as usize))?;
+        }
+        let file = Arc::clone(&this.file);
+        let logger = this.logger.clone();
+        let estimator = Arc::clone(&this.estimator);
+        let cache = this.cache.clone();
+        let heads = Arc::clone(heads);
+        let task: FetchTask = Box::new(move || {
+            let mut io = |pos: u64, len: u64| timed_read(&file, logger.as_ref(), &estimator, pos, len);
+            let data = match cache {
+                Some((cache, cached)) => cache.read(&cached, location, size, &absorb, &mut io)?,
+                None => io(location, size)?,
+            };
+            let mut this = heads.lock();
+            // the head is where it was: the heads are only cleared once the job that registered them is done
+            if let Some(head) = this.heads.get_mut(at)
+                && head.location == location
+                && head.data.is_none()
+            {
+                head.data = Some(data);
+            }
+            Ok(())
+        });
+        Ok(Some((size, task)))
     }
 
     /// Reads `[pos, pos + len)` that no head holds: from the cache where it caches the file.
@@ -373,6 +477,7 @@ impl ReadAhead {
         match self.cache.clone() {
             Some((cache, file)) => cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len)),
             None => {
+                crate::execution::file_system::apply_local_delay(self.file.delay);
                 let data = read_range(&self.file, &self.path, pos, len)?;
                 crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "READ", Some((len as i64, pos)));
                 Ok(data)
@@ -510,7 +615,7 @@ const MAX_FOOTER_PREFETCH: u64 = 262144;
 /// they hold what it reads, and read directly where they don't.
 #[derive(Debug, Clone)]
 pub struct PrefetchFile {
-    file: Arc<File>,
+    file: Arc<ScanHandle>,
     len: u64,
     pub heads: Arc<Mutex<ReadAhead>>,
     /// the page index as it was read, shared by the readers of the file
@@ -529,11 +634,11 @@ struct IndexBuffers {
 
 impl PrefetchFile {
     pub fn open(path: &str) -> Result<Self> {
-        let file =
-            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        let logger = crate::logging::current_file_logger();
+        let file = ScanHandle::open(path, logger.clone())?;
         let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let file = Arc::new(file);
-        let mut heads = ReadAhead::new(path, Arc::clone(&file), len, crate::logging::current_file_logger());
+        let mut heads = ReadAhead::new(path, Arc::clone(&file), len, logger);
         // `CachingFileSystem::OpenFile`: the instance's cache, of the statement or of the query's pool
         let cache = crate::storage::external_file_cache::current()
             .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache());
@@ -563,8 +668,7 @@ impl PrefetchFile {
 
     /// The file at `path` read neither through the cache nor logged: for what the profiler counts.
     pub fn open_unlogged(path: &str) -> Result<Self> {
-        let file =
-            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        let file = ScanHandle::open(path, None)?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let file = Arc::new(file);
         Ok(Self {
@@ -638,12 +742,18 @@ impl PrefetchFile {
 
     /// A reader of the same file, with read heads of its own.
     pub fn reopen(&self) -> Self {
-        let (path, logger, cache) = {
+        let (path, logger, cache, estimator) = {
             let heads = self.heads.lock();
-            (heads.path.clone(), heads.logger.clone(), heads.cache.clone())
+            (
+                heads.path.clone(),
+                heads.logger.clone(),
+                heads.cache.clone(),
+                Arc::clone(&heads.estimator),
+            )
         };
         let mut heads = ReadAhead::new(&path, Arc::clone(&self.file), self.len, logger);
         heads.cache = cache;
+        heads.estimator = estimator;
         Self {
             heads: Arc::new(Mutex::new(heads)),
             file: Arc::clone(&self.file),
@@ -723,7 +833,8 @@ mod tests {
     use super::*;
 
     fn heads(gap: u64) -> ReadAhead {
-        let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let file = Arc::new(ScanHandle::open(exe.to_str().unwrap(), None).unwrap());
         let mut heads = ReadAhead::new("test", file, 1 << 30, None);
         heads.set_gap(gap);
         heads

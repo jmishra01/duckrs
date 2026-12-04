@@ -15,6 +15,7 @@ mod dict_fsst_compress;
 pub mod encode;
 pub mod encryption;
 pub mod external_file_cache;
+pub mod file_limits;
 mod float_codecs;
 mod fsst;
 mod index_data;

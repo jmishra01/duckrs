@@ -1364,6 +1364,12 @@ pub struct ParquetScanState {
     row_group: Option<RowGroupRead>,
     /// what [`open_file`] found of the row group it made a reader of
     group_info: Option<GroupInfo>,
+    /// the read-ahead of the scan, once it was asked for (`MultiFileGlobalState::read_ahead`)
+    read_ahead: Option<Option<Arc<ReadAheadScan>>>,
+    /// with read-ahead: the job being decoded
+    job: Option<Box<ScanJob>>,
+    /// with read-ahead: the batch index of the next job
+    batch: usize,
 }
 
 /// `ParquetPrefetchMetrics` and `PrefetchCostModelState` of a scan: what the row groups filtered so far say of
@@ -1409,6 +1415,13 @@ struct GroupInfo {
     skipped: bool,
     /// the rows of it the page index keeps, where it leaves some out
     ranges: Option<Vec<page_index::RowRange>>,
+}
+
+/// What [`PhysicalParquetScan::register_row_group`] registered of a row group: how many of its read heads are
+/// fetched ahead, and the filters and row group it is probed with first.
+struct Registered {
+    fetch: usize,
+    probe: Option<(Arc<ScanFilters>, usize)>,
 }
 
 /// The filters of a scan (`ParquetReaderScanState::scan_filters`): the conjuncts on one column each, by that
@@ -1516,6 +1529,9 @@ struct OpenedFile {
     schema: arrow::datatypes::SchemaRef,
     special: Vec<Special>,
     reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
+    /// where read-ahead opened the file: counted against the open file budget while its jobs hold it
+    /// (`read_ahead_open_file`)
+    open: Option<Arc<crate::execution::scan_read_ahead::OpenFile>>,
 }
 
 /// The rows of a file a reader gives, as runs of consecutive file row numbers.
@@ -2161,6 +2177,41 @@ fn validate_column_metadata(path: &str, metadata: &ParquetMetaData, reads: impl 
     Ok(())
 }
 
+/// `CreateReader` + `InitializeReader`: file `file` of the scan opened, its metadata read, and the builder of its
+/// readers.
+fn open_reader(
+    scan: &ParquetScanData,
+    file: usize,
+    path: &str,
+) -> Result<(OpenedFile, ParquetRecordBatchReaderBuilder<PrefetchFile>)> {
+    let input = PrefetchFile::open(path)?;
+    let typed = open_builder_on(&input, path)?;
+    if scan.metadata_cache {
+        cache_metadata(path, Arc::clone(typed.metadata()));
+    }
+    let strip = scan.utf8_validation.repairs() || has_interval(typed.parquet_schema().root_schema());
+    let builder = if strip {
+        open_builder_as_bytes(&input, path, scan.utf8_validation.repairs())?
+    } else {
+        open_builder_on(&input, path)?
+    };
+    let special = special_columns(&builder, scan.geoparquet_conversion)?;
+    let builder = with_schema_hints(&input, path, builder, &special, scan.int96_as)?;
+    let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+        .with_schema(Arc::clone(builder.schema()))
+        .with_skip_arrow_metadata(true);
+    let reader = parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::clone(builder.metadata()), options);
+    let opened = OpenedFile {
+        file,
+        input,
+        schema: Arc::clone(typed.schema()),
+        special,
+        reader: reader.ok(),
+        open: None,
+    };
+    Ok((opened, builder))
+}
+
 fn open_file(
     scan: &ParquetScanData,
     filter: Option<&crate::planner::expression::BoundExpr>,
@@ -2185,31 +2236,7 @@ fn open_file(
             (opened, builder)
         }
         None => {
-            let input = PrefetchFile::open(path)?;
-            let typed = open_builder_on(&input, path)?;
-            if scan.metadata_cache {
-                cache_metadata(path, Arc::clone(typed.metadata()));
-            }
-            let strip = scan.utf8_validation.repairs() || has_interval(typed.parquet_schema().root_schema());
-            let builder = if strip {
-                open_builder_as_bytes(&input, path, scan.utf8_validation.repairs())?
-            } else {
-                open_builder_on(&input, path)?
-            };
-            let special = special_columns(&builder, scan.geoparquet_conversion)?;
-            let builder = with_schema_hints(&input, path, builder, &special, scan.int96_as)?;
-            let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
-                .with_schema(Arc::clone(builder.schema()))
-                .with_skip_arrow_metadata(true);
-            let reader =
-                parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::clone(builder.metadata()), options);
-            let opened = OpenedFile {
-                file: state.file,
-                input,
-                schema: Arc::clone(typed.schema()),
-                special,
-                reader: reader.ok(),
-            };
+            let (opened, builder) = open_reader(scan, state.file, path)?;
             state.opened = Some(opened.clone());
             (opened, builder)
         }
@@ -2955,6 +2982,33 @@ impl PhysicalParquetScan {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        if let Some(read_ahead) = &shared.read_ahead {
+            let Some(mut job) = self.acquire(read_ahead, index)? else {
+                return Ok(());
+            };
+            let result = (|| {
+                if !self.start_job(read_ahead, &mut job)? {
+                    return Ok(());
+                }
+                let path = &self.scan.files[job.state.file];
+                loop {
+                    let Some(reader) = job.state.reader.as_mut() else {
+                        return Ok(());
+                    };
+                    let Some(batch) = guarded(path, || Ok(reader.next()))? else {
+                        return Ok(());
+                    };
+                    let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
+                    if batch.num_rows() > 0
+                        && let Some(chunk) = self.batch_output(&mut job.state, &batch, path)?
+                    {
+                        emit(chunk)?;
+                    }
+                }
+            })();
+            self.finish_job(read_ahead, job);
+            return result;
+        }
         let (file, group) = shared.morsels[index];
         let path = &self.scan.files[file];
         if join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
@@ -3028,8 +3082,25 @@ impl PhysicalParquetScan {
         path: &str,
         logger: Option<&Arc<crate::logging::LogTarget>>,
     ) -> Result<()> {
-        let Some(info) = state.group_info.take() else {
+        let Some(registered) = self.register_row_group(state, logger)? else {
             return Ok(());
+        };
+        if let Some(opened) = &state.opened {
+            opened.input.heads.lock().fetch_range(0..registered.fetch)?;
+        }
+        self.probe_row_group(state, path, logger, registered.probe)
+    }
+
+    /// `RegisterRowGroupReads`: the strategy of the row group [`open_file`] made a reader of, and the ranges it
+    /// reads registered; how many of the read heads are fetched ahead, and the filters the row group is probed
+    /// with first where its payload is read once a row passes. `None` where it is not prefetched.
+    fn register_row_group(
+        &self,
+        state: &mut ParquetScanState,
+        logger: Option<&Arc<crate::logging::LogTarget>>,
+    ) -> Result<Option<Registered>> {
+        let Some(info) = state.group_info.take() else {
+            return Ok(None);
         };
         let filters = self
             .filter
@@ -3048,31 +3119,44 @@ impl PhysicalParquetScan {
         let input = state.opened.as_ref().map(|opened| opened.input.clone());
         let Some(input) = input.filter(|_| !info.skipped && !state.prefetch.off) else {
             state.row_group = Some(read);
-            return Ok(());
+            return Ok(None);
         };
         let log = crate::logging::logs_parquet_prefetch(logger);
         let Some((strategy, filter_heads)) =
             self.register(&mut state.prefetch, &info, filters.as_deref(), &input, log, &mut read)?
         else {
             state.row_group = Some(read);
-            return Ok(());
+            return Ok(None);
         };
-        {
-            let mut heads = input.heads.lock();
-            let count = if strategy.lazy() {
+        let fetch = {
+            let heads = input.heads.lock();
+            read.gap = heads.gap();
+            if strategy.lazy() {
                 filter_heads
             } else {
                 heads.head_count()
-            };
-            heads.fetch_range(0..count)?;
-            read.gap = heads.gap();
-        }
+            }
+        };
         read.strategy = Some(strategy);
         state.row_group = Some(read);
-        let Some(filters) = filters.filter(|_| strategy.lazy()) else {
+        Ok(Some(Registered {
+            fetch,
+            probe: filters.filter(|_| strategy.lazy()).map(|filters| (filters, info.group)),
+        }))
+    }
+
+    /// The filter columns of a row group read first, by a reader of their own; a row group none of whose rows
+    /// pass is not read further.
+    fn probe_row_group(
+        &self,
+        state: &mut ParquetScanState,
+        path: &str,
+        logger: Option<&Arc<crate::logging::LogTarget>>,
+        probe: Option<(Arc<ScanFilters>, usize)>,
+    ) -> Result<()> {
+        let Some((filters, group)) = probe else {
             return Ok(());
         };
-        // the filter columns, read by a reader of their own
         let columns = self
             .scan
             .schema
@@ -3095,7 +3179,7 @@ impl PhysicalParquetScan {
             &mut probe,
             path,
             None,
-            Some(info.group),
+            Some(group),
             Some(&probe_columns),
         )?;
         while let Some(reader) = probe.reader.as_mut() {
@@ -3420,6 +3504,447 @@ impl PhysicalParquetScan {
     }
 }
 
+/// The row groups a scan read ahead claims, in the order of their rows (`MultiFileGlobalState`'s file and
+/// `ParquetReadGlobalState::row_group_index`).
+#[derive(Debug)]
+enum Cursor {
+    /// the morsels of a parallel scan, a job each: the batch index is the morsel's
+    Morsels {
+        morsels: Vec<(usize, Option<usize>)>,
+        next: usize,
+    },
+    /// the files of the scan, read as the scan gets to them: the row groups of the file not claimed yet
+    Files {
+        file: usize,
+        pending: Option<std::collections::VecDeque<usize>>,
+        next_batch: usize,
+    },
+}
+
+/// A file of a scan read ahead (`MultiFileFileState`): being opened on an async thread, open with its row groups,
+/// ruled out by the filters, or failed to open.
+enum FileOpen {
+    Opening,
+    Open { opened: OpenedFile, groups: usize },
+    Skipped,
+    Failed(Error),
+}
+
+/// The files of a scan read ahead opened or opening ahead of its jobs, and a way to wait for one to settle
+/// (`async_open_settled`).
+#[derive(Default)]
+struct FileOpens {
+    states: Mutex<HashMap<usize, FileOpen>>,
+    settled: parking_lot::Condvar,
+}
+
+/// A job of a scan read ahead (`MultiFileScanJobState`): a row group of a file, opened, its reads registered and
+/// scheduled.
+struct ScanJob {
+    state: ParquetScanState,
+    group: Option<usize>,
+    /// the bytes of the row group, counted once it is decoded (`pending_bytes_scanned`)
+    bytes: u64,
+    /// the filters it is probed with first, and its row group
+    probe: Option<(Arc<ScanFilters>, usize)>,
+    /// what the shared prefetch knowledge counted when it was given to the job
+    before: (usize, usize),
+}
+
+/// What a scan that reads ahead shares between the threads that claim and decode its jobs.
+struct ReadAheadScan {
+    read_ahead: crate::execution::scan_read_ahead::ScanReadAhead<ScanJob>,
+    cursor: Mutex<Cursor>,
+    /// the files opening or open ahead of the jobs, until the cursor is past them
+    files: Arc<FileOpens>,
+    /// what the row groups decoded so far tell prefetching (C++ has it per scan state, recycled by the jobs)
+    prefetch: Mutex<ScanPrefetch>,
+    logger: Option<Arc<crate::logging::LogTarget>>,
+    top_n: bool,
+}
+
+impl std::fmt::Debug for ReadAheadScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadAheadScan")
+            .field("read_ahead", &self.read_ahead)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ScanJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanJob")
+            .field("file", &self.state.file)
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PhysicalParquetScan {
+    /// `InitializeReadAhead`: the read-ahead of the scan over `cursor`, if the settings have one.
+    fn read_ahead_scan(&self, cursor: Cursor) -> Option<Arc<ReadAheadScan>> {
+        let logger = self.logger.clone().or_else(crate::logging::current_file_logger);
+        let read_ahead =
+            crate::execution::scan_read_ahead::ScanReadAhead::create(self.scan.prefetch.read_ahead, logger.clone())?;
+        Some(Arc::new(ReadAheadScan {
+            read_ahead,
+            cursor: Mutex::new(cursor),
+            files: Arc::new(FileOpens::default()),
+            prefetch: Mutex::new(ScanPrefetch::default()),
+            logger,
+            top_n: top_n_filters(self.filter.as_ref()).next().is_some(),
+        }))
+    }
+
+    /// `ClaimNextJobInternal`: the batch index, file and row group of the next job, and its file as it was opened
+    /// (none where the filters rule the file out); none once all are claimed. The files are opened ahead on the
+    /// async threads, and the front one waited for here, in the order of the claims.
+    #[allow(clippy::type_complexity)]
+    fn claim(&self, read_ahead: &ReadAheadScan) -> Result<Option<(usize, usize, Option<usize>, Option<OpenedFile>)>> {
+        let count = self.scan.files.len();
+        let mut cursor = read_ahead.cursor.lock();
+        match &mut *cursor {
+            Cursor::Morsels { morsels, next } => {
+                let Some(&(file, group)) = morsels.get(*next) else {
+                    return Ok(None);
+                };
+                let batch = *next;
+                *next += 1;
+                // the files before are no longer claimed: the jobs that have them keep them open
+                read_ahead.files.states.lock().retain(|&at, _| at >= file);
+                self.schedule_file_opens(read_ahead, file, count)?;
+                let opened = self.wait_for_open(read_ahead, file)?.map(|(opened, _)| opened);
+                Ok(Some((batch, file, group, opened)))
+            }
+            Cursor::Files {
+                file,
+                pending,
+                next_batch,
+            } => loop {
+                if *file >= count {
+                    return Ok(None);
+                }
+                if pending.is_none() {
+                    self.schedule_file_opens(read_ahead, *file, count)?;
+                    let Some((_, groups)) = self.wait_for_open(read_ahead, *file)? else {
+                        read_ahead.files.states.lock().remove(file);
+                        *file += 1;
+                        continue;
+                    };
+                    // a file without row groups is opened whole, for what opening it checks
+                    *pending = Some(if groups == 0 && !read_ahead.top_n {
+                        std::collections::VecDeque::from([usize::MAX])
+                    } else {
+                        (0..groups).collect()
+                    });
+                }
+                let Some(group) = pending.as_mut().and_then(std::collections::VecDeque::pop_front) else {
+                    *pending = None;
+                    // `FinishFile`: the jobs that have the file keep it open
+                    read_ahead.files.states.lock().remove(file);
+                    *file += 1;
+                    continue;
+                };
+                let opened = self.wait_for_open(read_ahead, *file)?.map(|(opened, _)| opened);
+                let batch = *next_batch;
+                *next_batch += 1;
+                return Ok(Some((batch, *file, (group != usize::MAX).then_some(group), opened)));
+            },
+        }
+    }
+
+    /// `ScheduleFileOpens`: the files from `from` on not opened yet are opened on the async threads, the first of
+    /// them always, so the scan gets on, and then as many as the read-ahead keeps open ahead of it.
+    fn schedule_file_opens(&self, read_ahead: &ReadAheadScan, from: usize, count: usize) -> Result<()> {
+        let mut states = read_ahead.files.states.lock();
+        let mut at = from;
+        let mut ahead = 0;
+        let mut progress = false;
+        while !progress || read_ahead.read_ahead.can_schedule_open(ahead) {
+            if at >= count {
+                return Ok(());
+            }
+            let file = at;
+            at += 1;
+            match states.get(&file) {
+                None => {
+                    // `TrySkipFileFromFilters`
+                    if join_filters_rule_out(&self.scan, self.filter.as_ref(), &self.scan.files[file])? {
+                        states.insert(file, FileOpen::Skipped);
+                        continue;
+                    }
+                    states.insert(file, FileOpen::Opening);
+                    self.schedule_open(read_ahead, file);
+                    ahead += 1;
+                    progress = true;
+                }
+                Some(FileOpen::Opening | FileOpen::Open { .. }) => {
+                    ahead += 1;
+                    progress = true;
+                }
+                Some(FileOpen::Skipped | FileOpen::Failed(_)) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `OpenMarkedFileAsync`: opens file `file` on an async thread, with what the statement's thread has of the
+    /// logger, the file cache, the memory limit and the file system delay. An error fails the scan.
+    fn schedule_open(&self, read_ahead: &ReadAheadScan, file: usize) {
+        let scan = Arc::clone(&self.scan);
+        let files = Arc::clone(&read_ahead.files);
+        let cancelled = Arc::clone(&read_ahead.files);
+        let errors = read_ahead.read_ahead.executor();
+        let open = Arc::new(crate::execution::scan_read_ahead::OpenFile::new());
+        let logger = crate::logging::current_file_logger();
+        let cache = crate::storage::external_file_cache::current();
+        let memory = crate::execution::temporary::current();
+        let delay = u64::try_from(crate::execution::file_system::local_delay().as_millis()).unwrap_or(u64::MAX);
+        let work = move || {
+            let path = &scan.files[file];
+            let run = || -> Result<(OpenedFile, usize)> {
+                let (metadata, _) = read_metadata(path)?;
+                let (mut opened, _) = open_reader(&scan, file, path)?;
+                opened.open = Some(open);
+                Ok((opened, metadata.num_row_groups()))
+            };
+            let run = || match &logger {
+                Some(logger) => crate::logging::with_file_logging(logger, run),
+                None => run(),
+            };
+            let run = || match cache {
+                Some(cache) => crate::storage::external_file_cache::with_cache(cache, run),
+                None => run(),
+            };
+            let result = crate::execution::temporary::with_memory(memory, || {
+                crate::execution::file_system::with_local_delay(delay, run)
+            });
+            let state = match result {
+                Ok((opened, groups)) => FileOpen::Open { opened, groups },
+                Err(error) => {
+                    errors.push_error(error.clone());
+                    FileOpen::Failed(error)
+                }
+            };
+            files.states.lock().insert(file, state);
+            files.settled.notify_all();
+        };
+        let cancel = move || {
+            // the open never runs: the waiters stop instead of waiting for it
+            let error = Error::new(ErrorKind::Interrupt, crate::execution::interrupt::INTERRUPT_MESSAGE);
+            cancelled.states.lock().insert(file, FileOpen::Failed(error));
+            cancelled.settled.notify_all();
+        };
+        read_ahead
+            .read_ahead
+            .schedule_file_open(Box::new(work), Box::new(cancel));
+    }
+
+    /// `WaitForAsyncOpen`: file `file` as it was opened, and its row groups; none where the filters rule it out.
+    /// The tasks queued run here meanwhile, as the open may wait behind them.
+    fn wait_for_open(&self, read_ahead: &ReadAheadScan, file: usize) -> Result<Option<(OpenedFile, usize)>> {
+        loop {
+            match read_ahead.files.states.lock().get(&file) {
+                Some(FileOpen::Open { opened, groups }) => return Ok(Some((opened.clone(), *groups))),
+                Some(FileOpen::Skipped) => return Ok(None),
+                Some(FileOpen::Failed(error)) => return Err(error.clone()),
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Internal,
+                        "a file of a scan read ahead was claimed before it was opened",
+                    ));
+                }
+                Some(FileOpen::Opening) => {}
+            }
+            // without the lock: the task run may be an open, which settles under it
+            if read_ahead.read_ahead.try_run_pending_task() {
+                continue;
+            }
+            {
+                let mut states = read_ahead.files.states.lock();
+                if matches!(states.get(&file), Some(FileOpen::Opening)) {
+                    // the open is running: until it settles, at most 10 ms, which bounds how late an interrupt is
+                    // seen
+                    read_ahead
+                        .files
+                        .settled
+                        .wait_for(&mut states, std::time::Duration::from_millis(10));
+                }
+            }
+            crate::execution::interrupt::check()?;
+        }
+    }
+
+    /// `ProduceJob`: claims the next job, opens its row group, registers its reads, and gives them to schedule.
+    fn produce_job(&self, read_ahead: &ReadAheadScan) -> Result<crate::execution::scan_read_ahead::Produced<ScanJob>> {
+        use crate::execution::scan_read_ahead::{IoTask, Produced};
+        let Some((batch, file, group, opened)) = self.claim(read_ahead)? else {
+            return Ok(Produced::Done);
+        };
+        let path = &self.scan.files[file];
+        let logger = read_ahead.logger.as_ref();
+        let mut job = ScanJob {
+            state: ParquetScanState {
+                file,
+                ..ParquetScanState::default()
+            },
+            group,
+            bytes: 0,
+            probe: None,
+            before: (0, 0),
+        };
+        let Some(opened) = opened else {
+            // the filters rule the file out
+            return Ok(Produced::Job(batch, job, Vec::new()));
+        };
+        if read_ahead.top_n
+            && let Some(group) = group
+            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group)
+        {
+            let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
+            crate::logging::log_physical_operator(logger, "ParquetReader", "SkipRowGroup", &info);
+            return Ok(Produced::Job(batch, job, Vec::new()));
+        }
+        // the file as it was opened, with read heads of this job's own
+        job.state.opened = Some(OpenedFile {
+            input: opened.input.reopen(),
+            ..opened
+        });
+        job.bytes = open_file(
+            &self.scan,
+            self.prune.as_ref(),
+            &mut job.state,
+            path,
+            logger,
+            group,
+            None,
+        )?;
+        self.mark_opened(file);
+        let mut io = Vec::new();
+        if !self.scan.prefetch.disabled && group.is_some() {
+            {
+                let shared = read_ahead.prefetch.lock();
+                let prefetch = &mut job.state.prefetch;
+                prefetch.off = shared.off;
+                prefetch.row_groups_executed = shared.row_groups_executed;
+                prefetch.row_groups_with_matches = shared.row_groups_with_matches;
+                prefetch.eliminated = shared.eliminated.clone();
+                prefetch.cost_model = shared.cost_model.clone();
+                job.before = (shared.row_groups_executed, shared.row_groups_with_matches);
+            }
+            if let Some(registered) = self.register_row_group(&mut job.state, logger)? {
+                if let Some(opened) = &job.state.opened {
+                    for at in 0..registered.fetch {
+                        if let Some((bytes, work)) = prefetch::ReadAhead::fetch_task(&opened.input.heads, at)? {
+                            io.push(IoTask { bytes, work });
+                        }
+                    }
+                }
+                job.probe = registered.probe;
+            }
+        }
+        Ok(Produced::Job(batch, job, io))
+    }
+
+    /// `Process` as a job's row group starts: a row group queued before the dynamic filters got where they are is
+    /// checked again, and its filter columns probed. False where the job has no rows to give.
+    fn start_job(&self, read_ahead: &ReadAheadScan, job: &mut ScanJob) -> Result<bool> {
+        if job.state.reader.is_none() {
+            return Ok(false);
+        }
+        let path = &self.scan.files[job.state.file];
+        let logger = read_ahead.logger.as_ref();
+        if read_ahead.top_n
+            && let Some(group) = job.group
+            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group)
+        {
+            job.state.reader = None;
+            job.state.memory = None;
+            self.finish_row_group(&mut job.state, path, logger);
+            return Ok(false);
+        }
+        if let Some(profiler) = crate::execution::profiler::current() {
+            profiler.add_bytes_scanned(self, job.bytes);
+        }
+        let probe = job.probe.take();
+        self.probe_row_group(&mut job.state, path, logger, probe)?;
+        Ok(job.state.reader.is_some())
+    }
+
+    /// `FinishRowGroup` of a job, and what its row group told prefetching kept for the jobs after.
+    fn finish_job(&self, read_ahead: &ReadAheadScan, mut job: ScanJob) {
+        let path = &self.scan.files[job.state.file];
+        job.state.reader = None;
+        job.state.memory = None;
+        self.finish_row_group(&mut job.state, path, read_ahead.logger.as_ref());
+        if self.scan.prefetch.disabled || job.group.is_none() {
+            return;
+        }
+        let prefetch = &job.state.prefetch;
+        let mut shared = read_ahead.prefetch.lock();
+        shared.off |= prefetch.off;
+        shared.row_groups_executed += prefetch.row_groups_executed.saturating_sub(job.before.0);
+        shared.row_groups_with_matches += prefetch.row_groups_with_matches.saturating_sub(job.before.1);
+        if shared.eliminated.len() < prefetch.eliminated.len() {
+            shared.eliminated.resize(prefetch.eliminated.len(), false);
+        }
+        for (to, eliminated) in shared.eliminated.iter_mut().zip(&prefetch.eliminated) {
+            *to |= *eliminated;
+        }
+        shared.cost_model = prefetch.cost_model.clone();
+    }
+
+    /// The job of batch index `batch`, its reads done.
+    fn acquire(&self, read_ahead: &ReadAheadScan, batch: usize) -> Result<Option<ScanJob>> {
+        let job = read_ahead
+            .read_ahead
+            .acquire_job(batch, &mut || self.produce_job(read_ahead))?;
+        Ok(job.map(|job| job.payload))
+    }
+
+    /// `MultiFileScan` with read-ahead: the next chunk of the jobs in their order.
+    fn get_data_read_ahead(
+        &self,
+        state: &mut ParquetScanState,
+        read_ahead: &Arc<ReadAheadScan>,
+    ) -> Result<Option<DataChunk>> {
+        loop {
+            if state.job.is_none() {
+                let Some(mut job) = self.acquire(read_ahead, state.batch)? else {
+                    read_ahead.read_ahead.cancel_and_drain();
+                    return Ok(None);
+                };
+                state.batch += 1;
+                if !self.start_job(read_ahead, &mut job)? {
+                    self.finish_job(read_ahead, job);
+                    continue;
+                }
+                state.job = Some(Box::new(job));
+            }
+            let job = state.job.as_mut().expect("just set");
+            let path = &self.scan.files[job.state.file];
+            let next = match job.state.reader.as_mut() {
+                Some(reader) => guarded(path, || Ok(reader.next()))?,
+                None => None,
+            };
+            match next {
+                Some(batch) => {
+                    let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
+                    if batch.num_rows() > 0
+                        && let Some(chunk) = self.batch_output(&mut job.state, &batch, path)?
+                    {
+                        return Ok(Some(chunk));
+                    }
+                }
+                None => {
+                    let job = state.job.take().expect("a job");
+                    self.finish_job(read_ahead, *job);
+                }
+            }
+        }
+    }
+}
+
 /// What the threads of a parallel scan share: its morsels, in the order of their rows.
 struct ParallelParquetScan {
     /// a file and a row group of it, or the whole of a file without row groups, which is opened for what opening
@@ -3431,6 +3956,8 @@ struct ParallelParquetScan {
     file_logger: Option<Arc<crate::logging::LogTarget>>,
     /// what the row groups read so far tell prefetching (C++ has it per thread)
     prefetch: Mutex<ScanPrefetch>,
+    /// the scan's read-ahead, a job per morsel
+    read_ahead: Option<Arc<ReadAheadScan>>,
 }
 
 impl PhysicalOperator for PhysicalParquetScan {
@@ -3503,11 +4030,16 @@ impl PhysicalOperator for PhysicalParquetScan {
         let count = morsels.len();
         let file_logger = crate::logging::current_file_logger();
         let logger = self.logger.clone().or_else(|| file_logger.clone());
+        let read_ahead = self.read_ahead_scan(Cursor::Morsels {
+            morsels: morsels.clone(),
+            next: 0,
+        });
         let shared = ParallelParquetScan {
             morsels,
             logger,
             file_logger,
             prefetch: Mutex::new(ScanPrefetch::default()),
+            read_ahead,
         };
         Some((Box::new(shared), count))
     }
@@ -3525,6 +4057,19 @@ impl PhysicalOperator for PhysicalParquetScan {
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut ParquetScanState = state.downcast_mut().expect("parquet scan state");
+        let read_ahead = state
+            .read_ahead
+            .get_or_insert_with(|| {
+                self.read_ahead_scan(Cursor::Files {
+                    file: 0,
+                    pending: None,
+                    next_batch: 0,
+                })
+            })
+            .clone();
+        if let Some(read_ahead) = read_ahead {
+            return self.get_data_read_ahead(state, &read_ahead);
+        }
         loop {
             let Some(path) = self.scan.files.get(state.file) else {
                 return Ok(None);

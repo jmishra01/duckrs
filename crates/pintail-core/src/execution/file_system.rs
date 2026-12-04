@@ -11,6 +11,34 @@ fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message)
 }
 
+thread_local! {
+    static LOCAL_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with `debug_local_file_system_delay_ms` the delay of the local files it opens and reads.
+pub fn with_local_delay<T>(delay_ms: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_DELAY_MS.with(|delay| delay.set(self.0));
+        }
+    }
+    let _restore = Restore(LOCAL_DELAY_MS.with(|delay| delay.replace(delay_ms)));
+    f()
+}
+
+/// `GetLocalFileSystemDelay`: of the statement running on this thread.
+pub fn local_delay() -> std::time::Duration {
+    std::time::Duration::from_millis(LOCAL_DELAY_MS.with(std::cell::Cell::get))
+}
+
+/// `ApplyLocalFileSystemDelay`
+pub fn apply_local_delay(delay: std::time::Duration) {
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
+}
+
 /// `FileSystem::HasGlob`.
 pub fn has_glob(text: &str) -> bool {
     text.contains(['*', '?', '['])

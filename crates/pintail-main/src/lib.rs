@@ -3056,24 +3056,32 @@ impl ClientContext {
             let profiler = profiled.map(|_| Arc::new(pintail_core::execution::profiler::OperatorProfiler::default()));
             let outcome = pintail_core::execution::profiler::with_profiler(profiler.clone(), || {
                 let cache = self.external_file_cache();
-                pintail_core::storage::external_file_cache::with_cache(cache, || {
-                    pintail_core::logging::with_file_logging(&target, || {
-                        let old_casting = pintail_core::function::cast_rules::set_old_implicit_casting(
-                            self.setting_text("old_implicit_casting") == "true",
-                        );
-                        let casts =
-                            pintail_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
-                        let result = match self
-                            .verify_no_parameters(statement)
-                            .and_then(|()| self.verification_statement(statement))
-                        {
-                            Ok(Some(replacement)) => self.run_statement(&replacement),
-                            Ok(None) => self.run_statement(statement),
-                            Err(error) => Err(error),
-                        };
-                        drop(casts);
-                        pintail_core::function::cast_rules::set_old_implicit_casting(old_casting);
-                        result
+                let delay = self
+                    .setting("debug_local_file_system_delay_ms")
+                    .and_then(|value| value.as_i128())
+                    .and_then(|value| u64::try_from(value).ok())
+                    .unwrap_or(0);
+                pintail_core::execution::file_system::with_local_delay(delay, || {
+                    pintail_core::storage::external_file_cache::with_cache(cache, || {
+                        pintail_core::logging::with_file_logging(&target, || {
+                            let old_casting = pintail_core::function::cast_rules::set_old_implicit_casting(
+                                self.setting_text("old_implicit_casting") == "true",
+                            );
+                            let casts = pintail_core::function::cast_rules::RegisteredCastsGuard::set(
+                                &self.home.user_functions,
+                            );
+                            let result = match self
+                                .verify_no_parameters(statement)
+                                .and_then(|()| self.verification_statement(statement))
+                            {
+                                Ok(Some(replacement)) => self.run_statement(&replacement),
+                                Ok(None) => self.run_statement(statement),
+                                Err(error) => Err(error),
+                            };
+                            drop(casts);
+                            pintail_core::function::cast_rules::set_old_implicit_casting(old_casting);
+                            result
+                        })
                     })
                 })
             });
