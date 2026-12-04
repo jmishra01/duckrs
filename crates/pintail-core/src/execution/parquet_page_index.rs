@@ -6,7 +6,8 @@
 //! out every row a filter on one column is true for are not read. The rows of the pages that may match, intersected
 //! over the filtered columns, are what the reader is told to read of the row group.
 
-use super::{ParquetScanData, ThriftReader, ThriftValue, read_thrift_struct, statistic_text, try_cast_value};
+use super::prefetch::PrefetchFile;
+use super::{ParquetScanData, ThriftReader, ThriftValue, statistic_text, try_cast_value};
 use crate::catalog::ColumnZone;
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
@@ -30,40 +31,85 @@ struct PageLocation {
     first_row_index: i64,
 }
 
+/// The Thrift struct `[offset, offset + length)` of the page index of `input`.
+fn index_struct(input: &PrefetchFile, offset: i64, length: i32) -> Option<ThriftValue> {
+    let bytes = input.page_index_bytes(u64::try_from(offset).ok()?, u64::try_from(length).ok()?)?;
+    ThriftReader { bytes: &bytes, at: 0 }.structure()
+}
+
 /// The pages of a column chunk, by its OffsetIndex; `None` where it has none, or it cannot be read.
-fn offset_index(file: &mut File, chunk: &ColumnChunkMetaData) -> Option<Vec<PageLocation>> {
+fn offset_index(input: &PrefetchFile, chunk: &ColumnChunkMetaData) -> Option<Vec<PageLocation>> {
     let (offset, length) = (chunk.offset_index_offset()?, chunk.offset_index_length()?);
     if offset <= 0 || length <= 0 {
         return None;
     }
-    let index = read_thrift_struct(file, offset, length)?;
-    index
-        .field(1)?
-        .items()
-        .iter()
-        .map(|location| {
-            Some(PageLocation {
-                offset: location.field(1)?.int()?,
-                compressed_page_size: location.field(2)?.int()?,
-                first_row_index: location.field(3)?.int()?,
+    let parsed = input.offset_index(offset as u64, || {
+        index_struct(input, offset, length)?
+            .field(1)?
+            .items()
+            .iter()
+            .map(|location| {
+                Some([
+                    location.field(1)?.int()?,
+                    location.field(2)?.int()?,
+                    location.field(3)?.int()?,
+                ])
             })
-        })
-        .collect()
+            .collect()
+    })?;
+    Some(
+        parsed
+            .iter()
+            .map(|&[offset, compressed_page_size, first_row_index]| PageLocation {
+                offset,
+                compressed_page_size,
+                first_row_index,
+            })
+            .collect(),
+    )
+}
+
+/// The OffsetIndex of `chunk` as the `parquet` crate keeps it, where it is valid for a row group of `rows` rows.
+pub(super) fn arrow_offset_index(
+    input: &PrefetchFile,
+    chunk: &ColumnChunkMetaData,
+    rows: u64,
+) -> Option<parquet::file::page_index::offset_index::OffsetIndexMetaData> {
+    use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation as ArrowLocation};
+    let locations = offset_index(input, chunk)?;
+    if !offset_index_is_valid(&locations, rows, input_len(input), chunk) {
+        return None;
+    }
+    Some(OffsetIndexMetaData {
+        page_locations: locations
+            .iter()
+            .map(|location| {
+                Some(ArrowLocation {
+                    offset: location.offset,
+                    compressed_page_size: i32::try_from(location.compressed_page_size).ok()?,
+                    first_row_index: location.first_row_index,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?,
+        unencoded_byte_array_data_bytes: None,
+    })
+}
+
+fn input_len(input: &PrefetchFile) -> u64 {
+    parquet::file::reader::Length::len(input)
 }
 
 /// `ColumnReader::RegisterPrefetch` with a page index: the byte ranges of `chunk` the rows `ranges` of its row
 /// group of `rows` rows are read from, what is before its first data page (the dictionary) and the pages that
 /// hold one of them. `None` where it has no OffsetIndex that can be used.
 pub(super) fn page_ranges(
-    path: &str,
-    file_size: u64,
+    input: &PrefetchFile,
     chunk: &ColumnChunkMetaData,
     rows: u64,
     ranges: &[RowRange],
 ) -> Option<Vec<(u64, u64)>> {
-    let mut file = File::open(path).ok()?;
-    let locations = offset_index(&mut file, chunk)?;
-    if !offset_index_is_valid(&locations, rows, file_size, chunk) {
+    let locations = offset_index(input, chunk)?;
+    if !offset_index_is_valid(&locations, rows, input_len(input), chunk) {
         return None;
     }
     let chunk_start = chunk_offset(chunk);
@@ -138,24 +184,6 @@ fn offset_index_is_valid(locations: &[PageLocation], rows: u64, file_size: u64, 
         }
     }
     true
-}
-
-/// [`offset_index_is_valid`] of an offset index the `parquet` crate read.
-pub(super) fn arrow_offset_index_is_valid(
-    locations: &[parquet::file::page_index::offset_index::PageLocation],
-    rows: u64,
-    file_size: u64,
-    chunk: &ColumnChunkMetaData,
-) -> bool {
-    let locations: Vec<PageLocation> = locations
-        .iter()
-        .map(|location| PageLocation {
-            offset: location.offset,
-            compressed_page_size: location.compressed_page_size as i64,
-            first_row_index: location.first_row_index,
-        })
-        .collect();
-    offset_index_is_valid(&locations, rows, file_size, chunk)
 }
 
 /// `PageRowCount`.
@@ -337,6 +365,94 @@ impl PageIndexColumns {
     }
 }
 
+/// `PreparePageIndexInternal`: what of the page index row group `group` reads is read ahead. The page index of the
+/// whole file is read once where it fits the accepted column gap `gap`; otherwise the ColumnIndexes of the filter
+/// columns are, and with them the OffsetIndexes of the columns the scan reads where the bytes between the two are
+/// within the gap.
+#[allow(clippy::too_many_arguments)]
+fn prefetch_index(
+    columns: &PageIndexColumns,
+    metadata: &ParquetMetaData,
+    group: &RowGroupMetaData,
+    filter: &BoundExpr,
+    input: &PrefetchFile,
+    path: &str,
+    gap: u64,
+    read_leaves: &[usize],
+) -> Result<()> {
+    let span = |begin: Option<i64>, length: Option<i32>| match (begin, length) {
+        (Some(begin), Some(length)) if begin >= 0 && length > 0 => Some((begin as u64, begin as u64 + length as u64)),
+        _ => None,
+    };
+    let widen = |range: &mut Option<(u64, u64)>, (begin, end): (u64, u64)| {
+        *range = Some(range.map_or((begin, end), |(b, e)| (b.min(begin), e.max(end))));
+    };
+    let mut column_range = None;
+    for (column, _) in column_filters(filter) {
+        let Some(leaf) = columns.leaves.get(column).copied().flatten() else {
+            continue;
+        };
+        let chunk = group.column(leaf);
+        if let (Some(index), Some(_)) = (
+            span(chunk.column_index_offset(), chunk.column_index_length()),
+            span(chunk.offset_index_offset(), chunk.offset_index_length()),
+        ) {
+            widen(&mut column_range, index);
+        }
+    }
+    let Some(column_range) = column_range else {
+        return Ok(());
+    };
+    let mut offset_range = None;
+    for &leaf in read_leaves {
+        let chunk = group.column(leaf);
+        if let Some(index) = span(chunk.offset_index_offset(), chunk.offset_index_length()) {
+            widen(&mut offset_range, index);
+        }
+    }
+    let file_size = input_len(input);
+    if column_range.1 > file_size || offset_range.is_some_and(|(_, end)| end > file_size) {
+        // "Page index lies outside the file": `PreparePageIndex` ignores the index, as one that cannot be read
+        let _ = path;
+        return Ok(());
+    }
+    // `TryAttachPageIndexBuffer`: the span of the page index of all row groups, worth one read where it is no larger
+    // than a coalesced read
+    let mut whole = None;
+    for row_group in metadata.row_groups() {
+        for chunk in row_group.columns() {
+            for index in [
+                span(chunk.column_index_offset(), chunk.column_index_length()),
+                span(chunk.offset_index_offset(), chunk.offset_index_length()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                widen(&mut whole, index);
+            }
+        }
+    }
+    if let Some((begin, end)) = whole.filter(|&(begin, end)| end > begin && end <= file_size)
+        && end - begin <= gap
+    {
+        input.attach_page_index(begin, end - begin);
+        if input.page_index_attached() {
+            return Ok(());
+        }
+    }
+    let (index_begin, index_end) = offset_range.map_or(column_range, |(begin, end)| {
+        (column_range.0.min(begin), column_range.1.max(end))
+    });
+    let covered = (column_range.1 - column_range.0) + offset_range.map_or(0, |(begin, end)| end - begin);
+    let between = (index_end - index_begin).saturating_sub(covered);
+    if between <= gap {
+        input.prefetch_page_index(index_begin, index_end - index_begin);
+    } else {
+        input.prefetch_page_index(column_range.0, column_range.1 - column_range.0);
+    }
+    Ok(())
+}
+
 /// `ParquetReader::PreparePageIndex` of row group `group`: the rows of it that may match `filter`, or `None` where
 /// the page index rules no page out (or it is unusable). `file_size` is that of the file `file` at `path`.
 #[allow(clippy::too_many_arguments)]
@@ -346,16 +462,18 @@ pub(super) fn row_ranges(
     metadata: &ParquetMetaData,
     group: &RowGroupMetaData,
     filter: &BoundExpr,
-    file: &mut File,
+    input: &PrefetchFile,
     path: &str,
-    file_size: u64,
+    gap: u64,
     read_leaves: &[usize],
 ) -> Result<Option<Vec<RowRange>>> {
     if !scan.page_pruning.use_page_index || group.num_rows() <= 0 {
         return Ok(None);
     }
+    let file_size = input_len(input);
     let rows = group.num_rows() as u64;
     let descr = metadata.file_metadata().schema_descr();
+    prefetch_index(columns, metadata, group, filter, input, path, gap, read_leaves)?;
     let mut ranges: Option<Vec<RowRange>> = None;
     let mut any_pruned = false;
     for (column, exprs) in column_filters(filter) {
@@ -370,7 +488,7 @@ pub(super) fn row_ranges(
         let (Some(offset), Some(length)) = (chunk.column_index_offset(), chunk.column_index_length()) else {
             continue;
         };
-        let Some(index) = read_thrift_struct(file, offset, length) else {
+        let Some(index) = index_struct(input, offset, length) else {
             return Ok(None);
         };
         let pages = index.field(1).map(ThriftValue::items).unwrap_or(&[]).len();
@@ -400,7 +518,7 @@ pub(super) fn row_ranges(
             })
             .collect();
         any_pruned |= may_match.iter().any(|may| !may);
-        let Some(locations) = offset_index(file, chunk) else {
+        let Some(locations) = offset_index(input, chunk) else {
             return Ok(None);
         };
         if !offset_index_is_valid(&locations, rows, file_size, chunk) || locations.len() != may_match.len() {
@@ -419,7 +537,7 @@ pub(super) fn row_ranges(
         return Ok(None);
     }
     if !ranges.is_empty() {
-        verify_pages(path, metadata, group, file, file_size, read_leaves, &ranges)?;
+        verify_pages(path, metadata, group, input, file_size, read_leaves, &ranges)?;
     }
     Ok(Some(ranges))
 }
@@ -430,12 +548,14 @@ fn verify_pages(
     path: &str,
     metadata: &ParquetMetaData,
     group: &RowGroupMetaData,
-    file: &mut File,
+    input: &PrefetchFile,
     file_size: u64,
     read_leaves: &[usize],
     ranges: &[RowRange],
 ) -> Result<()> {
     let descr = metadata.file_metadata().schema_descr();
+    // the headers of the pages are what the reader checks as it reads them: not reads of the file of their own
+    let mut file = None;
     for &leaf in read_leaves {
         let column = descr.column(leaf);
         if column.max_rep_level() != 0 {
@@ -443,7 +563,7 @@ fn verify_pages(
         }
         let chunk = group.column(leaf);
         let rows = chunk.num_values().max(0) as u64;
-        let Some(locations) = offset_index(file, chunk) else {
+        let Some(locations) = offset_index(input, chunk) else {
             continue;
         };
         if !offset_index_is_valid(&locations, group.num_rows().max(0) as u64, file_size, chunk) {
@@ -456,6 +576,12 @@ fn verify_pages(
             if !overlaps {
                 continue;
             }
+            if file.is_none() {
+                file = File::open(path).ok();
+            }
+            let Some(file) = file.as_mut() else {
+                continue;
+            };
             let Some(values) = data_page_values(file, location.offset as u64) else {
                 continue;
             };

@@ -649,8 +649,13 @@ fn on_set(setting: &SettingDefinition, value: Value) -> Result<Value> {
                 }
             }
         }
-        // `ExternalFileCacheLocalMaxBlockSizeSetting::OnSet`
-        "external_file_cache_local_max_block_size" => {
+        // `ExternalFileCache{LocalMax,RemoteMax,RemoteMin}BlockSizeSetting::OnSet` (`ValidateExternalFileCacheBlockSize`)
+        "external_file_cache_local_max_block_size"
+        | "external_file_cache_remote_max_block_size"
+        | "external_file_cache_remote_min_block_size" => {
+            if value.is_null() {
+                return invalid(format!("{} setting cannot be NULL", setting.name));
+            }
             if value.as_i128() == Some(0) {
                 return invalid(format!("Invalid option for {}: value must be positive", setting.name));
             }

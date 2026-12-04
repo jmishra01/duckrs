@@ -2010,6 +2010,9 @@ test/sql/copy/parquet/multi_file/multi_file_filter_mixed.test
 test/sql/copy/parquet/multi_file/multi_file_filter_struct.test
 test/sql/copy/parquet/multi_file_conversion_error.test
 test/sql/copy/parquet/multi_file_max_files_for_stats.test
+test/sql/copy/parquet/page_index/page_index_cache.test
+test/sql/copy/parquet/page_index/page_index_cache_budget.test
+test/sql/copy/parquet/page_index/page_index_cache_disabled.test
 test/sql/copy/parquet/page_index/page_index_prefetch.test
 test/sql/copy/parquet/page_index/page_index_read.test
 test/sql/copy/parquet/page_index/page_index_reference.test
@@ -4564,6 +4567,9 @@ test/sql/storage/distinct_statistics_storage.test
 test/sql/storage/extended_string_stats.test
 test/sql/storage/extensions/extension_default.test
 test/sql/storage/extensions/extension_views.test
+test/sql/storage/external_file_cache/external_file_cache_block_size.test
+test/sql/storage/external_file_cache/external_file_cache_metadata_memory.test
+test/sql/storage/external_file_cache/external_file_cache_validate.test
 test/sql/storage/external_file_cache/local_file_rewrite_same_second.test
 test/sql/storage/fetch_consecutive_rows.test
 test/sql/storage/filter_pushdown_struct.test

@@ -2316,6 +2316,46 @@ impl ClientContext {
         Some(zone)
     }
 
+    /// The instance's external file cache, with the settings of this session (`enable_external_file_cache`,
+    /// `cache_local_files`, `validate_external_file_cache` and the block sizes).
+    fn external_file_cache(&self) -> Arc<pintail_core::storage::external_file_cache::ExternalFileCache> {
+        use pintail_core::storage::external_file_cache::{CacheConfig, RequestSizing, Validation};
+        let defaults = CacheConfig::default();
+        let flag = |name: &str, default: bool| match self.setting_text(name).as_str() {
+            "true" => true,
+            "false" => false,
+            _ => default,
+        };
+        let size = |name: &str, default: u64| {
+            self.setting(name)
+                .and_then(|value| value.as_i128())
+                .and_then(|value| u64::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(default)
+        };
+        let config = CacheConfig {
+            enabled: flag("enable_external_file_cache", defaults.enabled),
+            cache_local_files: flag("cache_local_files", defaults.cache_local_files),
+            validation: Validation::from_name(&self.setting_text("validate_external_file_cache")),
+            local_max_block_size: size(
+                "external_file_cache_local_max_block_size",
+                defaults.local_max_block_size,
+            ),
+            remote_max_block_size: size(
+                "external_file_cache_remote_max_block_size",
+                defaults.remote_max_block_size,
+            ),
+            remote_min_block_size: size(
+                "external_file_cache_remote_min_block_size",
+                defaults.remote_min_block_size,
+            ),
+            request_sizing: RequestSizing::from_name(&self.setting_text("external_file_cache_request_sizing")),
+        };
+        let cache = self.home.buffer_pool.external_file_cache();
+        cache.configure(config);
+        cache
+    }
+
     /// What spilling operators may hold, from `memory_limit`, and where they spill to, from
     /// `temp_directory` (by default `.tmp`, or next to the database file) and `max_temp_directory_size`.
     fn query_memory(&self) -> Result<Arc<pintail_core::execution::temporary::QueryMemory>> {
@@ -2495,6 +2535,16 @@ impl ClientContext {
             settings: Box::new(move || settings::list_settings(&list_db.settings.read(), &list_session)),
             secrets: Some(self.secret_view()),
             memory: Some(self.home.buffer_pool.clone()),
+            external_file_cache: Some({
+                let pool = self.home.buffer_pool.clone();
+                Arc::new(move || {
+                    pool.external_file_cache()
+                        .information()
+                        .into_iter()
+                        .map(|block| (block.path, block.nr_bytes, block.location, block.loaded, block.spilled))
+                        .collect()
+                })
+            }),
             external_resources: Some(Arc::new(external_resources::ExternalResourceView {
                 db: self.home.clone(),
                 autoload: self.setting_text("autoload_known_extensions") == "true"
@@ -3005,23 +3055,26 @@ impl ClientContext {
             self.last_profile = None;
             let profiler = profiled.map(|_| Arc::new(pintail_core::execution::profiler::OperatorProfiler::default()));
             let outcome = pintail_core::execution::profiler::with_profiler(profiler.clone(), || {
-                pintail_core::logging::with_file_logging(&target, || {
-                    let old_casting = pintail_core::function::cast_rules::set_old_implicit_casting(
-                        self.setting_text("old_implicit_casting") == "true",
-                    );
-                    let casts =
-                        pintail_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
-                    let result = match self
-                        .verify_no_parameters(statement)
-                        .and_then(|()| self.verification_statement(statement))
-                    {
-                        Ok(Some(replacement)) => self.run_statement(&replacement),
-                        Ok(None) => self.run_statement(statement),
-                        Err(error) => Err(error),
-                    };
-                    drop(casts);
-                    pintail_core::function::cast_rules::set_old_implicit_casting(old_casting);
-                    result
+                let cache = self.external_file_cache();
+                pintail_core::storage::external_file_cache::with_cache(cache, || {
+                    pintail_core::logging::with_file_logging(&target, || {
+                        let old_casting = pintail_core::function::cast_rules::set_old_implicit_casting(
+                            self.setting_text("old_implicit_casting") == "true",
+                        );
+                        let casts =
+                            pintail_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
+                        let result = match self
+                            .verify_no_parameters(statement)
+                            .and_then(|()| self.verification_statement(statement))
+                        {
+                            Ok(Some(replacement)) => self.run_statement(&replacement),
+                            Ok(None) => self.run_statement(statement),
+                            Err(error) => Err(error),
+                        };
+                        drop(casts);
+                        pintail_core::function::cast_rules::set_old_implicit_casting(old_casting);
+                        result
+                    })
                 })
             });
             self.end_statement_logging();
