@@ -14,6 +14,7 @@ mod dict_fsst_analyze;
 mod dict_fsst_compress;
 pub mod encode;
 pub mod encryption;
+pub mod external_file_cache;
 mod float_codecs;
 mod fsst;
 mod index_data;

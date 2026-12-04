@@ -62,7 +62,8 @@ impl BufferManager {
             state: Mutex::default(),
             provisional: Mutex::default(),
         });
-        pool.register(Arc::downgrade(&buffer));
+        let evictable: Arc<dyn super::buffer_pool::EvictableCache> = buffer.clone();
+        pool.register(Arc::downgrade(&evictable));
         buffer
     }
 
@@ -177,9 +178,11 @@ impl BufferManager {
         }
         Ok(block)
     }
+}
 
+impl super::buffer_pool::EvictableCache for BufferManager {
     /// The blocks in memory that nobody holds, with when each was last used.
-    pub(super) fn evictable(&self, mut found: impl FnMut(u64, u64)) {
+    fn evictable(&self, found: &mut dyn FnMut(u64, u64)) {
         for (&id, cached) in &self.state.lock().cached {
             if Arc::strong_count(&cached.block) == 1 {
                 found(cached.last_use, id);
@@ -188,7 +191,7 @@ impl BufferManager {
     }
 
     /// Evicts block `id` if it is in memory and nobody holds it.
-    pub(super) fn evict(&self, id: u64) {
+    fn evict(&self, id: u64) {
         let mut state = self.state.lock();
         if state
             .cached

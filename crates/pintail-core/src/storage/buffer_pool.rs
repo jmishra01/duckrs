@@ -10,7 +10,7 @@
 //! C++ keeps every buffer in blocks that the pool can evict. Here the cached blocks of the files can
 //! be evicted; what operators hold can't, and they spill it themselves when the pool says no.
 
-use super::buffer_manager::BufferManager;
+use super::external_file_cache::ExternalFileCache;
 use super::temporary_memory_manager::{TemporaryMemoryContext, TemporaryMemoryManager};
 use parking_lot::{Mutex, RwLock};
 use pintail_common::memory_tag::{MEMORY_TAG_COUNT, MemoryInformation, MemoryTag, MemoryUsage};
@@ -86,8 +86,10 @@ pub struct BufferPool {
     evicted: [AtomicU64; MEMORY_TAG_COUNT],
     /// when cached blocks were last used, across all files, for which goes first
     clock: AtomicU64,
-    /// the block caches of the files that take from this pool, which it evicts from
-    caches: Mutex<Vec<Weak<BufferManager>>>,
+    /// the block caches that take from this pool, which it evicts from: the files' and the external file cache
+    caches: Mutex<Vec<Weak<dyn EvictableCache>>>,
+    /// `DatabaseInstance::GetExternalFileCache`: made when it is first asked for
+    external_file_cache: std::sync::OnceLock<Arc<ExternalFileCache>>,
     /// `temp_directory`, where it is set: without one, nothing can be offloaded
     temporary_directory: RwLock<Option<PathBuf>>,
     /// `GetTemporaryMemoryManager`: what each operator may hold before it spills
@@ -108,6 +110,7 @@ impl BufferPool {
             evicted: std::array::from_fn(|_| AtomicU64::new(0)),
             clock: AtomicU64::new(0),
             caches: Mutex::default(),
+            external_file_cache: std::sync::OnceLock::new(),
             temporary_directory: RwLock::default(),
             temporary_memory: Arc::default(),
             connections: AtomicUsize::new(1),
@@ -183,13 +186,34 @@ impl BufferPool {
          temp_directory='/path/to/tmp.tmp'"
     }
 
+    /// `ExternalFileCache::Get`: the external file cache of the instance.
+    pub fn external_file_cache(self: &Arc<Self>) -> Arc<ExternalFileCache> {
+        let cache = self.external_file_cache.get_or_init(|| {
+            let cache = ExternalFileCache::new(Arc::downgrade(self));
+            let evictable: Arc<dyn EvictableCache> = cache.clone();
+            self.register(Arc::downgrade(&evictable));
+            cache
+        });
+        Arc::clone(cache)
+    }
+
+    /// Counts `bytes` of `tag` whatever the limit, without evicting: what C++ reserves of the pool for bookkeeping
+    /// (`TempBufferPoolReservation::Resize`).
+    pub fn account(&self, tag: MemoryTag, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.total.fetch_add(bytes, Ordering::Relaxed);
+        self.used[tag.index()].fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// A tick of the clock that orders the use of cached blocks.
     pub(super) fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The block cache of a file takes from this pool from now on.
-    pub(super) fn register(&self, cache: Weak<BufferManager>) {
+    /// A block cache takes from this pool from now on.
+    pub(super) fn register(&self, cache: Weak<dyn EvictableCache>) {
         let mut caches = self.caches.lock();
         caches.retain(|cache| cache.strong_count() > 0);
         caches.push(cache);
@@ -317,7 +341,7 @@ impl BufferPool {
     }
 
     /// The caches that are still there.
-    fn live_caches(&self) -> Vec<Arc<BufferManager>> {
+    fn live_caches(&self) -> Vec<Arc<dyn EvictableCache>> {
         self.caches.lock().iter().filter_map(Weak::upgrade).collect()
     }
 
@@ -332,7 +356,7 @@ impl BufferPool {
         let caches = self.live_caches();
         let mut victims = Vec::new();
         for (cache, buffer) in caches.iter().enumerate() {
-            buffer.evictable(|last_use, block| victims.push((last_use, cache, block)));
+            buffer.evictable(&mut |last_use, block| victims.push((last_use, cache, block)));
         }
         victims.sort_unstable();
         let target = (limit - limit / 10).saturating_sub(bytes);
@@ -344,6 +368,14 @@ impl BufferPool {
         }
         fits(self)
     }
+}
+
+/// A cache of blocks that take from the pool and that it may evict when it needs room.
+pub trait EvictableCache: Send + Sync + std::fmt::Debug {
+    /// Each block that nobody holds, with when it was last used: `found(last_use, id)`.
+    fn evictable(&self, found: &mut dyn FnMut(u64, u64));
+    /// Evicts block `id`, if it is still there and nobody holds it.
+    fn evict(&self, id: u64);
 }
 
 impl MemoryUsage for BufferPool {

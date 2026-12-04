@@ -3740,6 +3740,43 @@ impl Binder<'_> {
                 .bind_rows(table_ref, &name, names, types, rows)
                 .map(|op| table_function_rows(op, &name));
         }
+        // `DuckDBExternalFileCacheFunction`: a row per block the instance's external file cache holds
+        if name == "duckdb_external_file_cache"
+            && call.args.is_empty()
+            && call.name.qualification.iter().all(String::is_empty)
+        {
+            let entries = self
+                .session
+                .as_ref()
+                .and_then(|session| session.external_file_cache.as_ref())
+                .map(|rows| rows())
+                .unwrap_or_default();
+            let rows = entries
+                .into_iter()
+                .map(|(path, nr_bytes, location, loaded, spilled)| {
+                    vec![
+                        Value::varchar(path),
+                        Value::bigint(nr_bytes as i64),
+                        Value::bigint(location as i64),
+                        Value::boolean(loaded),
+                        Value::boolean(spilled),
+                    ]
+                })
+                .collect();
+            let names = ["path", "nr_bytes", "location", "loaded", "spilled"]
+                .map(str::to_string)
+                .to_vec();
+            let types = vec![
+                LogicalType::VARCHAR,
+                LogicalType::BIGINT,
+                LogicalType::BIGINT,
+                LogicalType::BOOLEAN,
+                LogicalType::BOOLEAN,
+            ];
+            return self
+                .bind_rows(table_ref, &name, names, types, rows)
+                .map(|op| table_function_rows(op, &name));
+        }
         // `DuckDBTemporaryFilesFunction` (`StandardBufferManager::GetTemporaryFiles`): the files in
         // `temp_directory` that hold spilled data, those of queries running now (pintail removes a query's
         // when it is done) and the `.block` files
