@@ -8,7 +8,7 @@ use crate::planner::expression::BoundExpr;
 use pintail_common::types::{Date, Interval, LogicalType, LogicalTypeId, Timestamp};
 use pintail_common::value::{Value, ValueData};
 use pintail_common::vector::{DataChunk, Vector};
-use pintail_common::{Error, ErrorKind, Result};
+use pintail_common::{Error, ErrorKind, Result, executor};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use unicode_segmentation::UnicodeSegmentation;
@@ -333,7 +333,9 @@ fn sha256_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `damerau_levenshtein`: true transpositions, over bytes as in C++.
 /// The Damerau-Levenshtein distance of the characters of two strings.
-fn damerau(a: &[char], b: &[char]) -> i64 {
+/// `DamerauLevenshteinDistance`, with an interrupt check (and with it the query's `max_execution_time`) before
+/// each row of the table, as C++ checks.
+fn damerau<T: Copy + Eq + std::hash::Hash>(a: &[T], b: &[T]) -> Result<i64> {
     let (n, m) = (a.len(), b.len());
     let big = n + m;
     let mut table = vec![vec![0usize; m + 2]; n + 2];
@@ -347,8 +349,9 @@ fn damerau(a: &[char], b: &[char]) -> i64 {
         table[1][j + 1] = j;
     }
     // the last row each character was seen in
-    let mut last: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    let mut last: std::collections::HashMap<T, usize> = std::collections::HashMap::new();
     for i in 1..=n {
+        pintail_common::interrupt::check()?;
         let mut last_match = 0;
         for j in 1..=m {
             let (k, l) = (last.get(&b[j - 1]).copied().unwrap_or(0), last_match);
@@ -363,16 +366,13 @@ fn damerau(a: &[char], b: &[char]) -> i64 {
         }
         last.insert(a[i - 1], i);
     }
-    table[n + 1][m + 1] as i64
+    Ok(table[n + 1][m + 1] as i64)
 }
 
+/// `DamerauLevenshteinFunction`
 fn damerau_levenshtein(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
-        if row[0].is_null() || row[1].is_null() {
-            return Ok(Value::null(LogicalType::BIGINT));
-        }
-        let chars = |value: &Value| text(value).map(|s| s.chars().collect::<Vec<char>>());
-        Ok(Value::bigint(damerau(&chars(&row[0])?, &chars(&row[1])?)))
+    executor::binary_str_fallible::<i64>(args.column(0), args.column(1), result, args.len(), |a, b| {
+        super::strings::by_letters(a, b, damerau, damerau)
     })
 }
 
@@ -1865,7 +1865,11 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
             };
             Ok(bound_function(&lower, children, v, callback))
         }
-        "damerau_levenshtein" => simple(2, 2, LogicalType::BIGINT, damerau_levenshtein, children),
+        "damerau_levenshtein" => overloaded(
+            vec![vec![LogicalType::VARCHAR, LogicalType::VARCHAR]],
+            LogicalType::BIGINT,
+            damerau_levenshtein,
+        ),
         "jaccard" => simple(2, 2, d, jaccard, children),
         "jaro_similarity" => simple(2, 3, d, jaro_similarity, children),
         "jaro_winkler_similarity" => simple(2, 3, d, jaro_winkler_similarity, children),
