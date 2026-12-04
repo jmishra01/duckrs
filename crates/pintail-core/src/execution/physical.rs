@@ -1201,7 +1201,10 @@ impl PhysicalTableScan {
                     .collect();
                 let chunk = DataChunk::from_columns(columns, count);
                 let (sel, matched) = select(conjunct, &chunk)?;
-                kept.extend((0..matched).map(|i| (start + sel.get(i)) as u32));
+                match sel.indices() {
+                    Some(indices) => kept.extend(indices[..matched].iter().map(|&i| start as u32 + i)),
+                    None => kept.extend((0..matched).map(|i| (start + sel.get(i)) as u32)),
+                }
             }
             if kept.len() < selection.len() {
                 let kept = Arc::new(kept);
@@ -3690,7 +3693,12 @@ impl PhysicalOperator for PhysicalOrder {
                 return spill.finish(rows, &self.orders);
             }
         }
-        let sorted = super::workers::install(|| sort_collection(&data, &self.orders))?;
+        // on the workers, the sort uses them all; a query on one thread sorts on its own thread
+        let sorted = if super::temporary::current().threads() > 1 {
+            super::workers::install(|| sort_collection(&data, &self.orders))?
+        } else {
+            sort_collection(&data, &self.orders)?
+        };
         *data = sorted;
         if let Some((limit, offset)) = self.top {
             *data = rows_of_collection(&data, offset, limit);
@@ -4273,6 +4281,8 @@ struct AggregateSinkState {
     runs: Vec<OrderedRun>,
     /// how many groups `parts` and `runs` have, some of them the same group
     part_groups: usize,
+    /// how many times the table went into `parts`: after once, each group is in them once
+    flushes: usize,
 }
 
 impl AggregateSinkState {
@@ -4299,6 +4309,7 @@ impl AggregateSinkState {
             parts: Vec::new(),
             runs: Vec::new(),
             part_groups: 0,
+            flushes: 0,
         }
     }
 
@@ -4848,7 +4859,10 @@ impl PhysicalAggregate {
                 }
                 state.runs[first..].reverse();
             }
-            None => self.partition_table(table, states, &mut state.parts),
+            None => {
+                self.partition_table(table, states, &mut state.parts);
+                state.flushes += 1;
+            }
         }
         state.part_groups += groups;
         state.group_count = 0;
@@ -5299,6 +5313,23 @@ impl PhysicalOperator for PhysicalAggregate {
                 }
                 locals.push(state);
             }
+            // one thread's table that went into its partitions once has each group once there: they are the
+            // output as they are, without a table to find them in again
+            let empty = states[0].group_count == 0
+                && states[0].table.as_ref().is_none_or(GroupTable::is_empty)
+                && states[0].parts.is_empty()
+                && states[0].runs.is_empty();
+            if serial && empty && locals.len() == 1 && locals[0].flushes == 1 && locals[0].runs.is_empty() {
+                let local = locals.pop().expect("one state");
+                let output = self.output_parts(local)?;
+                if let Some(spill) = &self.spill {
+                    spill.spilled.store(false, Ordering::Relaxed);
+                    spill.pending.lock().clear();
+                    spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
+                }
+                *self.output.lock() = output;
+                return Ok(());
+            }
             let groups: usize = locals.iter().map(AggregateSinkState::groups).sum();
             if serial && locals.len() > 1 && groups >= PARTITIONED_MERGE_GROUPS {
                 let output = self.merge_partitioned(locals)?;
@@ -5599,6 +5630,24 @@ impl PhysicalAggregate {
             }
         }
         Ok(())
+    }
+
+    /// The output of the groups of one state that are each in its partitions once, partition by partition, in the
+    /// order they are there: the order a table they went into would give them in.
+    fn output_parts(&self, local: AggregateSinkState) -> Result<Vec<DataChunk>> {
+        let set = &self.grouping_sets[0];
+        let types = local.group_values.types().to_vec();
+        let mut output = Vec::new();
+        for part in local.parts.into_iter().flatten() {
+            if part.hashes.is_empty() {
+                continue;
+            }
+            let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
+            state.group_count = part.hashes.len();
+            state.states = part.states;
+            self.set_output_of(set, &state, part.values.into_iter(), &mut output)?;
+        }
+        Ok(output)
     }
 
     /// [`Self::merge_partitioned`] of states whose groups are in partitions (`RadixPartitionedHashTable::Finalize`):
