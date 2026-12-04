@@ -182,6 +182,8 @@ pub struct Flight {
     next_session: Arc<AtomicI32>,
     /// what `GetSqlInfo` answers
     sql_info: Arc<SqlInfoData>,
+    /// how query results are written: their compression
+    ipc_options: arrow_ipc::writer::IpcWriteOptions,
     /// what `GetXdbcTypeInfo` answers
     xdbc_types: Arc<XdbcTypeInfoData>,
 }
@@ -198,6 +200,14 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
             .map_err(|error| format!("flight TLS: {error}"))?;
     }
     let sql_info = flight_sql_info::sql_info(server.config.limits.max_connections)?;
+    let ipc_options = ipc_options(
+        server
+            .config
+            .flight
+            .as_ref()
+            .map(|flight| flight.compression)
+            .unwrap_or_default(),
+    )?;
     // what a client sends: a batch ingested or bound can be one message (Arrow C++'s client does not split it)
     let max_message = server
         .config
@@ -209,6 +219,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> Result<(), Str
         server,
         next_session: Arc::new(AtomicI32::new(FIRST_SESSION)),
         sql_info: Arc::new(sql_info),
+        ipc_options,
         xdbc_types: Arc::new(flight_catalog::xdbc_type_info()?),
     };
     builder
@@ -447,6 +458,7 @@ impl Flight {
             }
         });
         let stream = FlightDataEncoderBuilder::new()
+            .with_options(self.ipc_options.clone())
             .with_schema(schema)
             .build(batches)
             .map(|item| item.map_err(Status::from));
@@ -718,6 +730,20 @@ fn info(
         .with_total_records(-1)
         .with_total_bytes(-1);
     Ok(Response::new(info))
+}
+
+/// How query results are written, with `[flight] compression`.
+fn ipc_options(compression: crate::config::Compression) -> Result<arrow_ipc::writer::IpcWriteOptions, String> {
+    use crate::config::Compression;
+    use arrow_ipc::CompressionType;
+    let codec = match compression {
+        Compression::None => None,
+        Compression::Lz4 => Some(CompressionType::LZ4_FRAME),
+        Compression::Zstd => Some(CompressionType::ZSTD),
+    };
+    arrow_ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(codec)
+        .map_err(|error| format!("flight compression: {error}"))
 }
 
 /// A `DoGet` answer of one batch.
