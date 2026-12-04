@@ -202,3 +202,32 @@ fn string_executors() {
     assert!(eq.get_value(1).is_null());
     assert_eq!(eq.get_value(2), Value::boolean(false));
 }
+
+#[test]
+fn binary_str_fallible_skips_nulls_and_stops_at_an_error() {
+    let mut left = Vector::new(LogicalType::VARCHAR, 3);
+    left.set_value(0, &Value::varchar("abc")).unwrap();
+    left.set_null(1, true);
+    left.set_value(2, &Value::varchar("a long string that will not be inlined"))
+        .unwrap();
+    let right = Vector::constant(&Value::varchar("xy"));
+    let mut lengths = Vector::new(LogicalType::BIGINT, 1);
+    binary_str_fallible(&left, &right, &mut lengths, 3, |a, b| Ok((a.len() + b.len()) as i64)).unwrap();
+    assert_eq!(lengths.get_value(0), Value::bigint(5));
+    assert!(lengths.get_value(1).is_null());
+    assert_eq!(lengths.get_value(2), Value::bigint(40));
+
+    let mut calls = 0;
+    let err = binary_str_fallible::<i64>(&left, &right, &mut lengths, 3, |_, _| {
+        calls += 1;
+        Err(crate::Error::new(crate::ErrorKind::Interrupt, "Interrupted!"))
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(err.kind, crate::ErrorKind::Interrupt);
+
+    let mut constant = Vector::new(LogicalType::BIGINT, 1);
+    binary_str_fallible(&right, &right, &mut constant, 3, |a, b| Ok((a.len() * b.len()) as i64)).unwrap();
+    assert_eq!(constant.vector_type(), VectorType::Constant);
+    assert_eq!(constant.get_value(0), Value::bigint(4));
+}

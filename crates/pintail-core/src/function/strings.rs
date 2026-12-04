@@ -10,7 +10,7 @@ use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
 use pintail_common::vector::{DataChunk, UnifiedFormat, Vector};
-use pintail_common::{Error, ErrorKind, Result};
+use pintail_common::{Error, ErrorKind, Result, executor};
 use unicode_segmentation::UnicodeSegmentation;
 
 fn invalid_input(message: impl Into<String>) -> Error {
@@ -495,21 +495,42 @@ fn unhex(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// `EditDistance`.
-fn levenshtein(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let left: Vec<char> = text(&row[0]).chars().collect();
-        let right: Vec<char> = text(&row[1]).chars().collect();
-        let mut previous: Vec<usize> = (0..=right.len()).collect();
-        for (i, l) in left.iter().enumerate() {
-            let mut current = vec![i + 1];
-            for (j, r) in right.iter().enumerate() {
-                let substitute = previous[j] + usize::from(l != r);
-                current.push(substitute.min(previous[j + 1] + 1).min(current[j] + 1));
-            }
-            previous = current;
+/// Runs `ascii` on the bytes of two strings that are both ASCII and `chars` on their characters otherwise, as C++
+/// compares bytes only when both are ASCII (`StringIsAscii`, `GetStringCharacters`).
+pub(super) fn by_letters<R>(
+    a: &[u8],
+    b: &[u8],
+    ascii: impl FnOnce(&[u8], &[u8]) -> R,
+    chars: impl FnOnce(&[char], &[char]) -> R,
+) -> R {
+    if a.is_ascii() && b.is_ascii() {
+        return ascii(a, b);
+    }
+    let letters = |s: &[u8]| String::from_utf8_lossy(s).chars().collect::<Vec<char>>();
+    chars(&letters(a), &letters(b))
+}
+
+/// `LevenshteinDistance`: two rows of the distance table, with an interrupt check (and with it the query's
+/// `max_execution_time`) before each row, as C++ checks.
+fn levenshtein_distance<T: PartialEq>(left: &[T], right: &[T]) -> Result<i64> {
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (i, l) in left.iter().enumerate() {
+        pintail_common::interrupt::check()?;
+        current[0] = i + 1;
+        for (j, r) in right.iter().enumerate() {
+            let substitute = previous[j] + usize::from(l != r);
+            current[j + 1] = substitute.min(previous[j + 1] + 1).min(current[j] + 1);
         }
-        Ok(Value::bigint(previous[right.len()] as i64))
+        std::mem::swap(&mut previous, &mut current);
+    }
+    Ok(previous[right.len()] as i64)
+}
+
+/// `LevenshteinFunction`
+fn levenshtein(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    executor::binary_str_fallible::<i64>(args.column(0), args.column(1), result, args.len(), |a, b| {
+        by_letters(a, b, levenshtein_distance, levenshtein_distance)
     })
 }
 
