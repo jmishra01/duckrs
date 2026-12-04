@@ -28,6 +28,7 @@ fn test_config() -> Config {
         log: Default::default(),
         backup: None,
         audit: None,
+        tenants: Default::default(),
         flight: None,
         users: vec![User {
             name: "alice".into(),
@@ -1577,4 +1578,80 @@ async fn the_audit_log_has_logins_statements_and_sessions() {
         .filter_map(|line| line["sql"].as_str())
         .collect();
     assert_eq!(sql, ["CREATE TABLE u (n INTEGER);"]);
+}
+
+/// `[tenants.sales]` quotas hold for database `sales` only: its sessions, its running queries, and its settings.
+/// Another database keeps `[limits]`, and runs while `sales` is at its quota.
+#[tokio::test]
+async fn a_tenants_quotas_hold_for_its_database_only() {
+    use pintail_server::config::Tenant;
+    let mut config = test_config();
+    config.users[0].databases = vec!["sales".into(), "hr".into()];
+    config.limits.queue_timeout_ms = 500;
+    config.tenants.insert(
+        "sales".into(),
+        Tenant {
+            max_connections: Some(2),
+            max_running_queries: Some(1),
+            statement_timeout_ms: Some(1_500),
+            memory_limit: Some("512MB".into()),
+            threads: Some(2),
+        },
+    );
+    let address = start_with(config).await;
+    let busy = connect(address).await;
+    let other = connect(address).await;
+    let hr = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();
+    for client in [&busy, &other, &hr] {
+        simple_rows(client, "SELECT 0").await;
+    }
+
+    // its settings, and not the other database's
+    let setting = async |client: &Client, name: &str| {
+        simple_rows(client, &format!("SELECT current_setting('{name}')")).await[0][0].clone()
+    };
+    assert_eq!(setting(&other, "threads").await.as_deref(), Some("2"));
+    assert_eq!(setting(&other, "max_execution_time").await.as_deref(), Some("1500"));
+    let hr_timeout = setting(&hr, "max_execution_time").await;
+    assert!(matches!(hr_timeout.as_deref(), None | Some("0")), "{hr_timeout:?}");
+    assert_ne!(
+        setting(&other, "memory_limit").await,
+        setting(&hr, "memory_limit").await
+    );
+
+    // a third session of `sales` is refused; `hr` still takes one
+    let error = connect_as(address, "alice", PASSWORD, "sales").await.unwrap_err();
+    assert!(error.contains("too many clients") && error.contains("sales"), "{error}");
+    let hr2 = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();
+
+    // one query of `sales` runs at once; `hr`'s run beside it
+    let long = tokio::spawn(async move {
+        let result = busy
+            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
+            .await
+            .map(drop)
+            .map_err(|error| sqlstate(&error));
+        (busy, result)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let error = other.simple_query("SELECT 1").await.unwrap_err();
+    assert_eq!(sqlstate(&error), "53000", "{error:?}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("tenants.sales.max_running_queries = 1"), "{message}");
+    assert_eq!(simple_rows(&hr2, "SELECT 2").await, [[Some("2".to_string())]]);
+    // the tenant's statement timeout ends the long query
+    let (busy, result) = long.await.unwrap();
+    assert_eq!(result, Err("57014".to_string()));
+    assert_eq!(simple_rows(&other, "SELECT 3").await, [[Some("3".to_string())]]);
+
+    // a session that ends gives its place back
+    drop(busy);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match connect_as(address, "alice", PASSWORD, "sales").await {
+            Ok(_) => break,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

@@ -97,6 +97,8 @@ pub(crate) struct FlightSession {
     ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
+    /// one of its database's `[tenants]` `max_connections`, if it has a quota
+    _tenant_slot: Option<OwnedSemaphorePermit>,
 }
 
 /// A statement a client prepared, and the rows of parameter values it bound last: one for a query, one per run for
@@ -921,7 +923,7 @@ async fn run<T: Send + 'static>(
         session: session.clone(),
     };
     let permit = server
-        .query_permit()
+        .query_permit(&session.who.database)
         .await
         .map_err(|error| Status::resource_exhausted(error.to_string()))?;
     let done = tokio::task::spawn_blocking(move || {
@@ -1050,9 +1052,29 @@ impl FlightSqlService for Flight {
                 "too many sessions: limits.max_connections reached",
             ));
         };
+        let Ok(tenant_slot) = self.server.tenant_connection(&database) else {
+            self.server.metrics.refused(Refusal::TooMany);
+            tracing::warn!(
+                target: "pintail_server::session", client = %client, database = %database,
+                "client refused: the database's max_connections reached"
+            );
+            let reason = Some("the database's max_connections reached");
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Refused,
+                reason,
+            );
+            return Err(Status::resource_exhausted(format!(
+                "too many sessions of database {database:?}: tenants.{database}.max_connections reached"
+            )));
+        };
         let permit = self
             .server
-            .query_permit()
+            .query_permit(&database)
             .await
             .map_err(|error| Status::resource_exhausted(error.to_string()))?;
         let server = self.server.clone();
@@ -1088,6 +1110,7 @@ impl FlightSqlService for Flight {
             running: Mutex::default(),
             ran: Mutex::default(),
             _slot: slot,
+            _tenant_slot: tenant_slot,
         });
         tracing::info!(
             target: "pintail_server::session",

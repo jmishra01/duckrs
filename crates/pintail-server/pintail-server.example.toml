@@ -69,6 +69,15 @@ listen = "127.0.0.1:31337"
 # path = "/var/log/pintail/audit.jsonl"
 # statements = "all"
 
+# Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
+# server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.
+# [tenants.sales]
+# max_connections = 20
+# max_running_queries = 4
+# statement_timeout_ms = 60000
+# memory_limit = "2GB"
+# threads = 4
+
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales
 [[users]]
