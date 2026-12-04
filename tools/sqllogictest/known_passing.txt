@@ -2010,7 +2010,7 @@ test/sql/copy/parquet/multi_file/multi_file_filter_mixed.test
 test/sql/copy/parquet/multi_file/multi_file_filter_struct.test
 test/sql/copy/parquet/multi_file_conversion_error.test
 test/sql/copy/parquet/multi_file_max_files_for_stats.test
-test/sql/copy/parquet/page_index/page_index_cache_budget.test
+test/sql/copy/parquet/page_index/page_index_prefetch.test
 test/sql/copy/parquet/page_index/page_index_read.test
 test/sql/copy/parquet/page_index/page_index_reference.test
 test/sql/copy/parquet/page_index/page_index_robustness.test
@@ -2096,7 +2096,16 @@ test/sql/copy/parquet/parquet_negative_chunk_size.test
 test/sql/copy/parquet/parquet_no_stats.test
 test/sql/copy/parquet/parquet_nullbyte.test
 test/sql/copy/parquet/parquet_pandas_date.test
+test/sql/copy/parquet/parquet_prefetch_cost_model.test
+test/sql/copy/parquet/parquet_prefetch_first_group_cost.test
+test/sql/copy/parquet/parquet_prefetch_footer_once.test
+test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test
 test/sql/copy/parquet/parquet_prefetch_overlapping_ranges.test
+test/sql/copy/parquet/parquet_prefetch_projection.test
+test/sql/copy/parquet/parquet_prefetch_row_group_outcome.test
+test/sql/copy/parquet/parquet_prefetch_shared_column_chunks.test
+test/sql/copy/parquet/parquet_prefetch_strategy_option.test
+test/sql/copy/parquet/parquet_prefetch_tracked_memory.test
 test/sql/copy/parquet/parquet_pruned_file_stats.test
 test/sql/copy/parquet/parquet_pruned_first_file_cardinality.test
 test/sql/copy/parquet/parquet_read_options.test
@@ -2134,6 +2143,7 @@ test/sql/copy/parquet/read_ahead/readahead_open_error.test
 test/sql/copy/parquet/read_ahead/readahead_order_preservation.test
 test/sql/copy/parquet/read_ahead/readahead_parked_job_progress.test
 test/sql/copy/parquet/read_ahead/readahead_starved_consumers.test
+test/sql/copy/parquet/read_ahead/recheck_prefetch_log.test
 test/sql/copy/parquet/read_parquet_parameter.test
 test/sql/copy/parquet/read_single_parquet_file.test
 test/sql/copy/parquet/read_single_parquet_file_late_materialization.test

@@ -114,6 +114,7 @@ impl Binder<'_> {
         let mut bound_schema: Option<Vec<(String, LogicalType)>> = None;
         let mut column_statistics: Vec<GivenStatistics> = Vec::new();
         let mut allow_empty = false;
+        let mut prefetch_strategy = crate::execution::parquet::prefetch::StrategyOption::Auto;
         let mut files_for_stats = 0;
         let (mut can_have_nan, mut explicit_cardinality) = (None, None);
         let (mut copy_names, mut copy_types): (Option<Vec<String>>, Option<Vec<LogicalType>>) = (None, None);
@@ -169,17 +170,22 @@ impl Binder<'_> {
                         .as_i128()
                         .and_then(|n| u64::try_from(n).ok());
                 }
-                // prefetching is the crate's: the strategy only has to be one C++ knows
+                // `ParquetPrefetchStrategyOptionFromString`
                 "prefetch_strategy" => {
+                    use crate::execution::parquet::prefetch::StrategyOption;
                     if value.is_null() {
                         return Err(binder_error("Parquet prefetch_strategy cannot be empty!"));
                     }
                     let text = value.try_to_string()?;
-                    if !matches!(text.to_lowercase().as_str(), "auto" | "whole_group") {
-                        return Err(binder_error(format!(
-                            "Unrecognized prefetch_strategy '{text}' (supported: 'auto', 'whole_group')"
-                        )));
-                    }
+                    prefetch_strategy = match text.to_lowercase().as_str() {
+                        "auto" => StrategyOption::Auto,
+                        "whole_group" => StrategyOption::WholeGroup,
+                        _ => {
+                            return Err(binder_error(format!(
+                                "Unrecognized prefetch_strategy '{text}' (supported: 'auto', 'whole_group')"
+                            )));
+                        }
+                    };
                 }
                 "can_have_nan" => {
                     if value.is_null() {
@@ -507,6 +513,11 @@ impl Binder<'_> {
             page_pruning: self.parquet_page_pruning(can_have_nan),
             explicit_cardinality,
             metadata_cache: self.bool_setting("parquet_metadata_cache", false),
+            prefetch: crate::execution::parquet::prefetch::PrefetchOptions {
+                disabled: self.bool_setting("disable_parquet_prefetching", false),
+                strategy: prefetch_strategy,
+                column_gap: self.parquet_prefetch_column_gap(),
+            },
         };
         let scan = LogicalOperator::new(
             LogicalOperatorKind::ParquetScan {
@@ -1365,6 +1376,19 @@ impl Binder<'_> {
     /// `GeoParquetFileMetadata::IsGeoParquetConversionEnabled`: the `enable_geoparquet_conversion` setting.
     fn geoparquet_conversion(&self) -> bool {
         self.bool_setting("enable_geoparquet_conversion", true)
+    }
+
+    /// `parquet_prefetch_column_gap`, if it is set (`DetermineAcceptedColumnGap`: at most `GAP_MAX`).
+    fn parquet_prefetch_column_gap(&self) -> Option<u64> {
+        let value = self
+            .session
+            .as_ref()
+            .and_then(|session| (session.setting)("parquet_prefetch_column_gap").ok())?;
+        let gap = crate::execution::parquet::cast_value(&value, &LogicalType::UBIGINT)
+            .ok()?
+            .as_i128()
+            .and_then(|n| u64::try_from(n).ok())?;
+        Some(gap.min(crate::execution::parquet::prefetch::GAP_MAX))
     }
 
     /// The BOOLEAN setting `name`, or `default` where it isn't set.

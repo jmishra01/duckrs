@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "parquet_page_index.rs"]
 mod page_index;
+#[path = "parquet_prefetch.rs"]
+pub mod prefetch;
+use prefetch::PrefetchFile;
 
 const UUID_EXTENSION: &str = "arrow.uuid";
 const EXTENSION_KEY: &str = "ARROW:extension:name";
@@ -107,6 +110,9 @@ pub struct ParquetScanData {
     /// `parquet_metadata_cache`: the footers the scan reads are kept, and the row groups of those kept are its
     /// partitions (`GetPartitionStats`); they don't give the scan column statistics
     pub metadata_cache: bool,
+    /// how the row groups are prefetched (`disable_parquet_prefetching`, `prefetch_strategy`,
+    /// `parquet_prefetch_column_gap`)
+    pub prefetch: prefetch::PrefetchOptions,
 }
 
 /// `parquet_use_page_index`, and `can_have_nan` (or `parquet_can_have_nan`): how the statistics of a file may prune.
@@ -389,8 +395,13 @@ fn guarded<T>(path: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<File>> {
-    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+    open_builder_on(&PrefetchFile::open(path)?, path)
+}
+
+/// [`open_builder`] reading through `input`, whose read heads the scan registers.
+fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+    let file = input.clone();
     let builder = guarded(path, || {
         // the page counts of the column chunks, which say what reading one holds ([`read_charge`])
         let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new().with_encoding_stats_as_mask(false);
@@ -405,15 +416,16 @@ fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<File>> {
         };
         let metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new()).map_err(|_| error)?;
-        let file =
-            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
-        Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata))
+        Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+            input.clone(),
+            metadata,
+        ))
     });
     // C++ checks what the footer says before anything reads it, and the crate stops at other things first
     if let Some(error) = footer_error(path) {
         return Err(error);
     }
-    let builder = without_small_dictionary_offsets(path, builder?)?;
+    let builder = without_small_dictionary_offsets(input, path, builder?)?;
     check_schema_depth(builder.parquet_schema().root_schema(), path)?;
     check_variant_groups(builder.parquet_schema().root_schema(), path)?;
     Ok(builder)
@@ -422,9 +434,10 @@ fn open_builder(path: &str) -> Result<ParquetRecordBatchReaderBuilder<File>> {
 /// `ColumnReader::PrepareRead` starts a chunk at its dictionary page only for a `dictionary_page_offset` of 4 or
 /// more (past the magic bytes), and otherwise at its first data page, where the crate would read from the offset.
 fn without_small_dictionary_offsets(
+    input: &PrefetchFile,
     path: &str,
-    builder: ParquetRecordBatchReaderBuilder<File>,
-) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+    builder: ParquetRecordBatchReaderBuilder<PrefetchFile>,
+) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
     use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
     use parquet::file::metadata::ParquetMetaDataBuilder;
     let small = |chunk: &parquet::file::metadata::ColumnChunkMetaData| {
@@ -463,8 +476,10 @@ fn without_small_dictionary_offsets(
     let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
     let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed.set_row_groups(groups).build()), options)
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
-    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
-    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata))
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        input.clone(),
+        metadata,
+    ))
 }
 
 /// `MAX_PARQUET_SCHEMA_DEPTH`: deeper schemas would overflow the stack while being read.
@@ -506,7 +521,11 @@ fn has_interval(ty: &parquet::schema::types::Type) -> bool {
 /// [`open_builder`] with some annotations taken out of the schema the crate converts, so that it reads the bytes:
 /// - with `strings`, those of STRING columns, which it would check are UTF-8, for a repairing `utf8_validation`
 /// - those of INTERVALs, whose months its intervals (DayTime) leave out
-fn open_builder_as_bytes(path: &str, strings: bool) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+fn open_builder_as_bytes(
+    input: &PrefetchFile,
+    path: &str,
+    strings: bool,
+) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
     use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
     use parquet::basic::{ConvertedType, LogicalType as Logical};
     use parquet::file::metadata::{FileMetaData, ParquetMetaData};
@@ -548,7 +567,7 @@ fn open_builder_as_bytes(path: &str, strings: bool) -> Result<ParquetRecordBatch
         }
         Ok(Arc::new(builder.build()?))
     }
-    let builder = open_builder(path)?;
+    let builder = open_builder_on(input, path)?;
     let metadata = builder.metadata();
     let file = metadata.file_metadata();
     let root = guarded(path, || {
@@ -566,9 +585,8 @@ fn open_builder_as_bytes(path: &str, strings: bool) -> Result<ParquetRecordBatch
     let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
     let reader_metadata = ArrowReaderMetadata::try_new(Arc::new(stripped), options)
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
-    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
     Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
-        file,
+        input.clone(),
         reader_metadata,
     ))
 }
@@ -578,11 +596,12 @@ fn open_builder_as_bytes(path: &str, strings: bool) -> Result<ParquetRecordBatch
 ///   `ImpalaTimestampToMicroseconds` does: the crate's nanoseconds overflow before 1677 and after 2262
 /// - INTERVALs with their months, which the crate's default (DayTime) leaves out
 fn with_schema_hints(
+    input: &PrefetchFile,
     path: &str,
-    builder: ParquetRecordBatchReaderBuilder<File>,
+    builder: ParquetRecordBatchReaderBuilder<PrefetchFile>,
     special: &[Special],
     int96_as: Int96As,
-) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
     use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
     fn hint(ty: &DataType) -> Option<DataType> {
         match ty {
@@ -643,8 +662,10 @@ fn with_schema_hints(
     let options = ArrowReaderOptions::new().with_schema(hinted);
     let metadata = ArrowReaderMetadata::try_new(Arc::clone(builder.metadata()), options)
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
-    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
-    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata))
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        input.clone(),
+        metadata,
+    ))
 }
 
 /// `VariantColumnReader`: a VARIANT group starts with its `metadata` and `value`.
@@ -877,7 +898,7 @@ fn is_json_list(field: &parquet::schema::types::Type) -> bool {
 }
 
 // Ported from duckdb/extension/parquet/parquet_reader.cpp (IsGeometryType) @ rust-port-baseline
-fn special_columns(builder: &ParquetRecordBatchReaderBuilder<File>, geoparquet: bool) -> Result<Vec<Special>> {
+fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geoparquet: bool) -> Result<Vec<Special>> {
     use parquet::basic::LogicalType as L;
     // `GeoParquetFileMetadata::TryRead`
     let geo_columns = match builder
@@ -1333,6 +1354,168 @@ pub struct ParquetScanState {
     batch_numbers: Option<Vector>,
     /// with a Top-N filter, which may rule out row groups as the scan goes: the row groups of the file not read yet
     pending_groups: Option<std::collections::VecDeque<usize>>,
+    /// the file read a row group at a time, as it was opened
+    opened: Option<OpenedFile>,
+    /// the filters of the scan by the column they are on (`scan_filters`), once the first chunk is filtered
+    filters: Option<Arc<ScanFilters>>,
+    /// what prefetching has learned of the scan's row groups
+    prefetch: ScanPrefetch,
+    /// the row group being read, while prefetching
+    row_group: Option<RowGroupRead>,
+    /// what [`open_file`] found of the row group it made a reader of
+    group_info: Option<GroupInfo>,
+}
+
+/// `ParquetPrefetchMetrics` and `PrefetchCostModelState` of a scan: what the row groups filtered so far say of
+/// the filters, and what the reads say of the gap worth reading through.
+#[derive(Debug, Default)]
+struct ScanPrefetch {
+    /// `prefetch_mode` was turned off: a row group's page offsets were wrong
+    off: bool,
+    /// the row groups the filters ran on
+    row_groups_executed: usize,
+    /// those of them with a row that passed
+    row_groups_with_matches: usize,
+    /// `filter_eliminated_all_rows`: by filter, whether it once left no row of a chunk
+    eliminated: Vec<bool>,
+    cost_model: prefetch::CostModel,
+}
+
+/// A row group being read while prefetching: how, and what its filters did (`ParquetLoggerPrefetchMetrics`).
+#[derive(Debug)]
+struct RowGroupRead {
+    group: usize,
+    strategy: Option<prefetch::Strategy>,
+    /// the columns read together, by read head
+    groups: Vec<Vec<String>>,
+    gap: u64,
+    /// `filter_ran`
+    filter_ran: bool,
+    /// `had_match`
+    had_match: bool,
+    /// `filters_used`: by filter, whether it ran on a chunk
+    filters_used: Vec<bool>,
+}
+
+/// What [`open_file`] found of the one row group it made a reader of.
+struct GroupInfo {
+    group: usize,
+    metadata: Arc<ParquetMetaData>,
+    /// for each column of the scan, its column in the file
+    roots: Vec<Option<usize>>,
+    /// the columns of the file read
+    read_roots: Option<Vec<usize>>,
+    /// statistics ruled the row group out
+    skipped: bool,
+    /// the rows of it the page index keeps, where it leaves some out
+    ranges: Option<Vec<page_index::RowRange>>,
+}
+
+/// The filters of a scan (`ParquetReaderScanState::scan_filters`): the conjuncts on one column each, by that
+/// column in order, and the others.
+#[derive(Debug)]
+struct ScanFilters {
+    columns: Vec<(usize, Vec<crate::planner::expression::BoundExpr>)>,
+    rest: Vec<crate::planner::expression::BoundExpr>,
+}
+
+impl ScanFilters {
+    fn new(filter: &crate::planner::expression::BoundExpr) -> Self {
+        use crate::planner::expression::{BoundExpr, BoundExprKind};
+        fn conjuncts(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
+            match &expr.kind {
+                BoundExprKind::Conjunction { and: true, children } => children.iter().for_each(|c| conjuncts(c, out)),
+                _ => out.push(expr.clone()),
+            }
+        }
+        let mut all = Vec::new();
+        conjuncts(filter, &mut all);
+        let mut columns: Vec<(usize, Vec<BoundExpr>)> = Vec::new();
+        let mut rest = Vec::new();
+        for conjunct in all {
+            let mut referenced = Vec::new();
+            page_index::referenced(&conjunct, &mut referenced);
+            referenced.sort_unstable();
+            referenced.dedup();
+            let [column] = referenced.as_slice() else {
+                rest.push(conjunct);
+                continue;
+            };
+            match columns.iter_mut().find(|(c, _)| c == column) {
+                Some((_, exprs)) => exprs.push(conjunct),
+                None => columns.push((*column, vec![conjunct])),
+            }
+        }
+        // `TableFilterSet`: by column
+        columns.sort_by_key(|(column, _)| *column);
+        Self { columns, rest }
+    }
+
+    /// `EvaluateFilters`: slices `chunk` to the rows that pass, the filters of a column at a time, until none is
+    /// left; `read` notes which filters ran and whether a row passed, and `eliminated` which left none.
+    fn apply(
+        &self,
+        chunk: &mut DataChunk,
+        read: Option<&mut RowGroupRead>,
+        eliminated: &mut Vec<bool>,
+    ) -> Result<usize> {
+        if eliminated.len() != self.columns.len() {
+            eliminated.resize(self.columns.len(), false);
+        }
+        let mut used = vec![false; self.columns.len()];
+        for (at, (_, exprs)) in self.columns.iter().enumerate() {
+            if chunk.is_empty() {
+                break;
+            }
+            for expr in exprs {
+                Self::select(expr, chunk)?;
+                if chunk.is_empty() {
+                    break;
+                }
+            }
+            used[at] = true;
+            if chunk.is_empty() {
+                eliminated[at] = true;
+            }
+        }
+        // only filters on a column are the scan's (`TableFilterSet`)
+        if let Some(read) = read
+            && !self.columns.is_empty()
+        {
+            read.filters_used.resize(self.columns.len(), false);
+            for (to, used) in read.filters_used.iter_mut().zip(used) {
+                *to |= used;
+            }
+            read.filter_ran = true;
+            read.had_match |= !chunk.is_empty();
+        }
+        for expr in &self.rest {
+            if chunk.is_empty() {
+                break;
+            }
+            Self::select(expr, chunk)?;
+        }
+        Ok(chunk.len())
+    }
+
+    fn select(expr: &crate::planner::expression::BoundExpr, chunk: &mut DataChunk) -> Result<()> {
+        let (sel, matched) = crate::execution::expression_executor::select(expr, chunk)?;
+        if matched != chunk.len() {
+            chunk.slice(&sel, matched);
+        }
+        Ok(())
+    }
+}
+
+/// What opening a file read: the reader of the file and what its row groups' readers are made of.
+#[derive(Clone)]
+struct OpenedFile {
+    file: usize,
+    input: PrefetchFile,
+    /// the types of the file's columns
+    schema: arrow::datatypes::SchemaRef,
+    special: Vec<Special>,
+    reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
 }
 
 /// The rows of a file a reader gives, as runs of consecutive file row numbers.
@@ -1990,21 +2173,56 @@ fn open_file(
     path: &str,
     logger: Option<&Arc<crate::logging::LogTarget>>,
     only: Option<usize>,
+    read_override: Option<&[bool]>,
 ) -> Result<u64> {
-    let typed = open_builder(path)?;
-    if scan.metadata_cache {
-        cache_metadata(path, Arc::clone(typed.metadata()));
-    }
-    let strip = scan.utf8_validation.repairs() || has_interval(typed.parquet_schema().root_schema());
-    let builder = if strip {
-        open_builder_as_bytes(path, scan.utf8_validation.repairs())?
-    } else {
-        open_builder(path)?
+    // a file read a row group at a time is opened once: its reader is made again from what the first open read
+    let opened = state
+        .opened
+        .as_ref()
+        .filter(|opened| opened.file == state.file && opened.reader.is_some())
+        .cloned();
+    let (opened, builder) = match opened {
+        Some(opened) => {
+            let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                opened.input.clone(),
+                opened.reader.clone().expect("a file is kept with its reader"),
+            );
+            (opened, builder)
+        }
+        None => {
+            let input = PrefetchFile::open(path)?;
+            let typed = open_builder_on(&input, path)?;
+            if scan.metadata_cache {
+                cache_metadata(path, Arc::clone(typed.metadata()));
+            }
+            let strip = scan.utf8_validation.repairs() || has_interval(typed.parquet_schema().root_schema());
+            let builder = if strip {
+                open_builder_as_bytes(&input, path, scan.utf8_validation.repairs())?
+            } else {
+                open_builder_on(&input, path)?
+            };
+            let special = special_columns(&builder, scan.geoparquet_conversion)?;
+            let builder = with_schema_hints(&input, path, builder, &special, scan.int96_as)?;
+            let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                .with_schema(Arc::clone(builder.schema()))
+                .with_skip_arrow_metadata(true);
+            let reader =
+                parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::clone(builder.metadata()), options);
+            let opened = OpenedFile {
+                file: state.file,
+                input,
+                schema: Arc::clone(typed.schema()),
+                special,
+                reader: reader.ok(),
+            };
+            state.opened = Some(opened.clone());
+            (opened, builder)
+        }
     };
-    let int96 = special_columns(&builder, scan.geoparquet_conversion)?;
-    let builder = with_schema_hints(path, builder, &int96, scan.int96_as)?.with_batch_size(STANDARD_VECTOR_SIZE);
+    let builder = builder.with_batch_size(STANDARD_VECTOR_SIZE);
+    let int96 = &opened.special;
     // the types of the columns are those of the file, whatever the reader is told to read strings as
-    let schema = Arc::clone(typed.schema());
+    let schema = Arc::clone(&opened.schema);
     let names = deduplicate_names(schema.fields().iter().map(|f| f.name()));
     let mut mapping = Vec::with_capacity(scan.names.len());
     let mut file_types = Vec::with_capacity(scan.names.len());
@@ -2019,7 +2237,7 @@ fn open_file(
                 transforms.push(None);
                 continue;
             };
-            let file_type = read_type(schema.field(index), &int96, index, scan.binary_as_string, scan.int96_as)?;
+            let file_type = read_type(schema.field(index), int96, index, scan.binary_as_string, scan.int96_as)?;
             transforms.push(Some(crate::execution::parquet_schema::build_transform(
                 column,
                 schema.field(index),
@@ -2048,7 +2266,7 @@ fn open_file(
         file_types.push(match found {
             Some(column) => read_type(
                 schema.field(column),
-                &int96,
+                int96,
                 column,
                 scan.binary_as_string,
                 scan.int96_as,
@@ -2059,9 +2277,11 @@ fn open_file(
         transforms.push(None);
     }
     validate_column_metadata(path, builder.metadata(), |root| mapping.contains(&Some(root)))?;
+    let file_roots = mapping.clone();
     // only the columns the query reads are decoded; a batch holds them in the order of the file
     let mut read_roots: Option<Vec<usize>> = None;
-    let builder = match &scan.read {
+    let mut projection = None;
+    let builder = match read_override.or(scan.read.as_deref()) {
         Some(read) => {
             let mut roots: Vec<usize> = mapping
                 .iter()
@@ -2083,6 +2303,7 @@ fn open_file(
             }
             read_roots = Some(roots.clone());
             let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), roots);
+            projection = Some(mask.clone());
             builder.with_projection(mask)
         }
         None => builder,
@@ -2161,6 +2382,27 @@ fn open_file(
             ..RowMap::default()
         });
     }
+    // pages the page index skips are not read: the reader is given the offset index to jump over them, which it
+    // otherwise does by reading the header of every page
+    let builder = match opened.reader.as_ref() {
+        Some(reader) if pages_skipped && metadata.page_index().is_none_or(|index| !index.has_offset_indexes()) => {
+            match with_offset_index(&opened.input, reader, &plan.groups, &read_leaves) {
+                Some(reader) => {
+                    if let Some(kept) = state.opened.as_mut().filter(|kept| kept.file == opened.file) {
+                        kept.reader = Some(reader.clone());
+                    }
+                    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(opened.input.clone(), reader)
+                        .with_batch_size(STANDARD_VECTOR_SIZE);
+                    match projection {
+                        Some(mask) => builder.with_projection(mask),
+                        None => builder,
+                    }
+                }
+                None => builder,
+            }
+        }
+        _ => builder,
+    };
     let builder = if all_groups {
         builder
     } else {
@@ -2192,6 +2434,14 @@ fn open_file(
     } else {
         builder
     };
+    state.group_info = only.map(|group| GroupInfo {
+        group,
+        metadata: Arc::clone(&metadata),
+        roots: file_roots,
+        read_roots: read_roots.clone(),
+        skipped: plan.groups.is_empty(),
+        ranges: plan.groups.first().and_then(|(_, ranges)| ranges.clone()),
+    });
     state.reader = Some(guarded(path, || {
         builder.build().map_err(|e| read_error(path, "Could not read", e))
     })?);
@@ -2200,6 +2450,38 @@ fn open_file(
     state.transforms = transforms;
     state.row = 0;
     Ok(bytes)
+}
+
+/// `reader` with the offset index of its file, where the row groups `groups` read have one that is valid for each
+/// of the leaves `leaves`.
+fn with_offset_index(
+    input: &PrefetchFile,
+    reader: &parquet::arrow::arrow_reader::ArrowReaderMetadata,
+    groups: &[(usize, Option<Vec<page_index::RowRange>>)],
+    leaves: &[usize],
+) -> Option<parquet::arrow::arrow_reader::ArrowReaderMetadata> {
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::reader::Length;
+    let mut loader = ParquetMetaDataReader::new_with_metadata((**reader.metadata()).clone())
+        .with_column_index_policy(PageIndexPolicy::Skip)
+        .with_offset_index_policy(PageIndexPolicy::Optional);
+    loader.read_page_indexes(input).ok()?;
+    let metadata = loader.finish().ok()?;
+    for (group, _) in groups {
+        let row_group = metadata.row_group(*group);
+        let rows = row_group.num_rows().max(0) as u64;
+        let index = metadata.page_index_for_row_group(*group);
+        for &leaf in leaves {
+            let locations = index.offset_index(leaf)?.page_locations();
+            if !page_index::arrow_offset_index_is_valid(locations, rows, input.len(), row_group.column(leaf)) {
+                return None;
+            }
+        }
+    }
+    let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+        .with_schema(Arc::clone(reader.schema()))
+        .with_skip_arrow_metadata(true);
+    parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::new(metadata), options).ok()
 }
 
 /// The page size of a column chunk that does not say how many pages it has: what writers default to (parquet-mr,
@@ -2567,6 +2849,45 @@ impl PhysicalParquetScan {
     /// The chunk the scan gives of a batch of a file: its columns and the virtual ones, the rows the filter keeps
     /// (`None` if it keeps none), the pushed fields, and of all that the columns the scan puts out.
     fn batch_output(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<Option<DataChunk>> {
+        let mut chunk = self.batch_columns(state, batch, path)?;
+        if let Some(filter) = &self.filter {
+            if state.row_group.is_some() {
+                // a row group read with prefetching: the filters run a column at a time, for what they tell it
+                let filters = Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter))));
+                if filters.apply(&mut chunk, state.row_group.as_mut(), &mut state.prefetch.eliminated)? == 0 {
+                    return Ok(None);
+                }
+            } else {
+                let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
+                if matched == 0 {
+                    return Ok(None);
+                }
+                if matched != chunk.len() {
+                    chunk.slice(&sel, matched);
+                }
+            }
+        }
+        // the pushed fields, of the columns they are of
+        if !self.scan.extracts.is_empty() {
+            let mut columns: Vec<_> = (0..chunk.column_count()).map(|c| chunk.column(c).clone()).collect();
+            for (base, extract) in &self.scan.extracts {
+                let input = DataChunk::from_columns(vec![chunk.column(*base).clone()], chunk.len());
+                columns.push(crate::execution::expression_executor::execute(
+                    &extract.expression,
+                    &input,
+                )?);
+            }
+            chunk = DataChunk::from_columns(columns, chunk.len());
+        }
+        if let Some(output) = &self.scan.output {
+            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
+            chunk = DataChunk::from_columns(columns, chunk.len());
+        }
+        Ok(Some(chunk))
+    }
+
+    /// The columns of a batch of a file, and the virtual ones, before the filter.
+    fn batch_columns(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<DataChunk> {
         state.batch_numbers = state.row_map.as_mut().map(|map| map.take(batch.num_rows()));
         let chunk = with_utf8_validation(self.scan.utf8_validation, || {
             batch_chunk(&self.scan, state, batch, path)
@@ -2593,32 +2914,7 @@ impl PhysicalParquetScan {
                 }
             }
         }
-        if let Some(filter) = &self.filter {
-            let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
-            if matched == 0 {
-                return Ok(None);
-            }
-            if matched != chunk.len() {
-                chunk.slice(&sel, matched);
-            }
-        }
-        // the pushed fields, of the columns they are of
-        if !self.scan.extracts.is_empty() {
-            let mut columns: Vec<_> = (0..chunk.column_count()).map(|c| chunk.column(c).clone()).collect();
-            for (base, extract) in &self.scan.extracts {
-                let input = DataChunk::from_columns(vec![chunk.column(*base).clone()], chunk.len());
-                columns.push(crate::execution::expression_executor::execute(
-                    &extract.expression,
-                    &input,
-                )?);
-            }
-            chunk = DataChunk::from_columns(columns, chunk.len());
-        }
-        if let Some(output) = &self.scan.output {
-            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
-            chunk = DataChunk::from_columns(columns, chunk.len());
-        }
-        Ok(Some(chunk))
+        Ok(chunk)
     }
 
     /// Morsel `index` of a parallel scan: the chunks of its row group, in order.
@@ -2640,13 +2936,26 @@ impl PhysicalParquetScan {
             ..ParquetScanState::default()
         };
         let logger = shared.logger.as_ref();
-        let bytes = open_file(&self.scan, self.prune.as_ref(), &mut state, path, logger, group)?;
+        let bytes = open_file(&self.scan, self.prune.as_ref(), &mut state, path, logger, group, None)?;
         self.mark_opened(file);
         if let Some(profiler) = crate::execution::profiler::current() {
             profiler.add_bytes_scanned(self, bytes);
         }
-        loop {
-            let reader = state.reader.as_mut().expect("just opened");
+        // what the row groups read before tell of the filters, as a thread's reader of them knows it
+        let prefetching = !self.scan.prefetch.disabled && group.is_some();
+        if prefetching {
+            let shared_prefetch = shared.prefetch.lock();
+            state.prefetch.row_groups_executed = shared_prefetch.row_groups_executed;
+            state.prefetch.row_groups_with_matches = shared_prefetch.row_groups_with_matches;
+            state.prefetch.eliminated = shared_prefetch.eliminated.clone();
+            state.prefetch.cost_model = shared_prefetch.cost_model.clone();
+            drop(shared_prefetch);
+            self.start_row_group(&mut state, path, logger)?;
+        }
+        let result = (|| loop {
+            let Some(reader) = state.reader.as_mut() else {
+                return Ok(());
+            };
             let Some(batch) = guarded(path, || Ok(reader.next()))? else {
                 return Ok(());
             };
@@ -2656,7 +2965,416 @@ impl PhysicalParquetScan {
             {
                 emit(chunk)?;
             }
+        })();
+        if prefetching {
+            let before = (
+                state.prefetch.row_groups_executed,
+                state.prefetch.row_groups_with_matches,
+            );
+            self.finish_row_group(&mut state, path, logger);
+            let mut shared_prefetch = shared.prefetch.lock();
+            shared_prefetch.row_groups_executed += state.prefetch.row_groups_executed - before.0;
+            shared_prefetch.row_groups_with_matches += state.prefetch.row_groups_with_matches - before.1;
+            if shared_prefetch.eliminated.len() < state.prefetch.eliminated.len() {
+                shared_prefetch
+                    .eliminated
+                    .resize(state.prefetch.eliminated.len(), false);
+            }
+            for (to, eliminated) in shared_prefetch.eliminated.iter_mut().zip(&state.prefetch.eliminated) {
+                *to |= *eliminated;
+            }
+            shared_prefetch.cost_model = state.prefetch.cost_model.clone();
         }
+        result
+    }
+
+    /// `RegisterRowGroupReads` and `ScheduleRowGroupReads`: once [`open_file`] made a reader of a row group,
+    /// registers the ranges it reads and fetches them as the strategy says. With `prefetch_filters` the filter
+    /// columns are read first, and a row group none of whose rows pass is not read further.
+    fn start_row_group(
+        &self,
+        state: &mut ParquetScanState,
+        path: &str,
+        logger: Option<&Arc<crate::logging::LogTarget>>,
+    ) -> Result<()> {
+        let Some(info) = state.group_info.take() else {
+            return Ok(());
+        };
+        let filters = self
+            .filter
+            .as_ref()
+            .map(|filter| Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter)))))
+            .filter(|filters| !filters.columns.is_empty());
+        let mut read = RowGroupRead {
+            group: info.group,
+            strategy: None,
+            groups: Vec::new(),
+            gap: 0,
+            filter_ran: false,
+            had_match: false,
+            filters_used: Vec::new(),
+        };
+        let input = state.opened.as_ref().map(|opened| opened.input.clone());
+        let Some(input) = input.filter(|_| !info.skipped && !state.prefetch.off) else {
+            state.row_group = Some(read);
+            return Ok(());
+        };
+        let log = crate::logging::logs_parquet_prefetch(logger);
+        let Some((strategy, filter_heads)) = self.register(
+            &mut state.prefetch,
+            &info,
+            filters.as_deref(),
+            &input,
+            path,
+            log,
+            &mut read,
+        )?
+        else {
+            state.row_group = Some(read);
+            return Ok(());
+        };
+        {
+            let mut heads = input.heads.lock();
+            let count = if strategy.lazy() {
+                filter_heads
+            } else {
+                heads.head_count()
+            };
+            heads.fetch_range(0..count)?;
+            read.gap = heads.gap();
+        }
+        read.strategy = Some(strategy);
+        state.row_group = Some(read);
+        let Some(filters) = filters.filter(|_| strategy.lazy()) else {
+            return Ok(());
+        };
+        // the filter columns, read by a reader of their own
+        let columns = self
+            .scan
+            .schema
+            .as_ref()
+            .map_or(self.scan.names.len(), |columns| columns.len());
+        let mut probe_columns = vec![false; columns];
+        for (column, _) in &filters.columns {
+            if let Some(read) = probe_columns.get_mut(*column) {
+                *read = true;
+            }
+        }
+        let mut probe = ParquetScanState {
+            file: state.file,
+            opened: state.opened.clone(),
+            ..ParquetScanState::default()
+        };
+        open_file(
+            &self.scan,
+            self.prune.as_ref(),
+            &mut probe,
+            path,
+            None,
+            Some(info.group),
+            Some(&probe_columns),
+        )?;
+        while let Some(reader) = probe.reader.as_mut() {
+            let Some(batch) = guarded(path, || Ok(reader.next()))? else {
+                break;
+            };
+            let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let mut chunk = self.batch_columns(&mut probe, &batch, path)?;
+            filters.apply(&mut chunk, state.row_group.as_mut(), &mut state.prefetch.eliminated)?;
+            if state.row_group.as_ref().is_some_and(|read| read.had_match) {
+                break;
+            }
+        }
+        if state.row_group.as_ref().is_some_and(|read| !read.had_match) {
+            // nothing passes: the other columns are not read
+            state.reader = None;
+            state.memory = None;
+            self.finish_row_group(state, path, logger);
+        }
+        Ok(())
+    }
+
+    /// `RegisterRowGroupReads`: the gap, the strategy, and the ranges of the row group registered by it; the
+    /// strategy and how many of the heads are the filter columns'. `None` where the row group is not
+    /// prefetched.
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &self,
+        prefetch: &mut ScanPrefetch,
+        info: &GroupInfo,
+        filters: Option<&ScanFilters>,
+        input: &PrefetchFile,
+        path: &str,
+        log: bool,
+        read: &mut RowGroupRead,
+    ) -> Result<Option<(prefetch::Strategy, usize)>> {
+        use parquet::file::reader::Length;
+        use prefetch::Strategy;
+        let metadata = &info.metadata;
+        let group = metadata.row_group(info.group);
+        let descr = metadata.file_metadata().schema_descr();
+        let mut heads = input.heads.lock();
+        heads.clear();
+        // `DetermineAcceptedColumnGap`
+        let gap = match self.scan.prefetch.column_gap {
+            Some(gap) => gap,
+            None => {
+                if let Some(estimate) = heads.estimate() {
+                    prefetch.cost_model.refine(estimate);
+                }
+                prefetch
+                    .cost_model
+                    .column_gap()
+                    .unwrap_or(prefetch::DEFAULT_ACCEPTED_COLUMN_GAP)
+            }
+        };
+        heads.set_gap(gap);
+        let chunk = |leaf: usize| {
+            let column = group.column(leaf);
+            (page_index::chunk_offset(column), column.compressed_size().max(0) as u64)
+        };
+        let leaves_of =
+            |root: usize| (0..descr.num_columns()).filter(move |&leaf| descr.get_column_root_idx(leaf) == root);
+        let root_name = |root: usize| descr.root_schema().get_fields()[root].name().to_string();
+        // the columns read, in the order of the scan's
+        let mut roots: Vec<usize> = Vec::new();
+        let scan_columns: Vec<usize> = (0..info.roots.len()).collect();
+        for root in self
+            .scan
+            .column_order
+            .arrange(&scan_columns)
+            .into_iter()
+            .filter_map(|column| info.roots[column])
+        {
+            let read = info.read_roots.as_ref().is_none_or(|read| read.contains(&root));
+            if read && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        let all_chunks: Vec<(String, u64, u64)> = (0..group.num_columns())
+            .map(|leaf| {
+                let (start, size) = chunk(leaf);
+                (descr.column(leaf).path().string(), start, size)
+            })
+            .collect();
+        // `GetGroupOffset` and `GetGroupSpan`
+        let group_offset = all_chunks.iter().map(|(_, start, _)| *start).min().unwrap_or(0);
+        let group_end = all_chunks
+            .iter()
+            .map(|(_, start, size)| start + size)
+            .max()
+            .unwrap_or(0);
+        let span = group_end.saturating_sub(group_offset);
+        let to_scan: u64 = roots
+            .iter()
+            .flat_map(|&root| leaves_of(root))
+            .map(|leaf| chunk(leaf).1)
+            .sum();
+        if to_scan > span {
+            // page offsets that are wrong cannot be prefetched: the file is read as the reader asks
+            prefetch.off = true;
+            return Ok(None);
+        }
+        let scan_percentage = to_scan as f64 / span as f64;
+        let filter_roots: Vec<Option<usize>> = filters
+            .map(|filters| {
+                filters
+                    .columns
+                    .iter()
+                    .map(|(column, _)| info.roots.get(*column).copied().flatten())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let page_index_active = info.ranges.is_some();
+        let rows = group.num_rows().max(0) as u64;
+        // `ColumnReader::RegisterPrefetch`: a column's chunks, or with a page index the pages it reads; where its
+        // name is looked up
+        let register = |heads: &mut prefetch::ReadAhead, root: usize| -> Result<u64> {
+            let mut offset = None;
+            for leaf in leaves_of(root) {
+                let column = group.column(leaf);
+                let (start, size) = chunk(leaf);
+                let pages = match &info.ranges {
+                    Some(ranges) if descr.column(leaf).max_rep_level() == 0 => {
+                        page_index::page_ranges(path, input.len(), column, rows, ranges)
+                    }
+                    _ => None,
+                };
+                match pages {
+                    Some(pages) => {
+                        let first_page = pages.first().map(|(pos, _)| *pos).filter(|&pos| pos >= start);
+                        offset.get_or_insert(first_page.unwrap_or(start));
+                        for (pos, len) in pages {
+                            heads.add(pos, len, true)?;
+                        }
+                    }
+                    None => {
+                        offset.get_or_insert(start);
+                        if size > 0 {
+                            heads.add(start, size, true)?;
+                        }
+                    }
+                }
+            }
+            Ok(offset.unwrap_or(0))
+        };
+        let whole_group = |heads: &mut prefetch::ReadAhead, read: &mut RowGroupRead| -> Result<Strategy> {
+            if group.compressed_size() > 0 {
+                heads.add(group_offset, span, false)?;
+                heads.finalize();
+            }
+            if log {
+                let mut requested: Vec<(String, u64)> = all_chunks
+                    .iter()
+                    .map(|(name, start, _)| (name.clone(), *start))
+                    .collect();
+                read.groups.extend(heads.prefetch_groups(&mut requested, &all_chunks));
+            }
+            Ok(Strategy::WholeGroup)
+        };
+        let strategy = if self.scan.prefetch.strategy == prefetch::StrategyOption::WholeGroup {
+            (whole_group(&mut heads, read)?, 0)
+        } else {
+            let mut unselective = false;
+            if filters.is_some() {
+                if prefetch.row_groups_executed == 0 {
+                    unselective = true;
+                    if scan_percentage > prefetch::WHOLE_GROUP_PREFETCH_MINIMUM_SCAN {
+                        let mut filter_leaves: Vec<usize> = filter_roots
+                            .iter()
+                            .flatten()
+                            .flat_map(|&root| leaves_of(root))
+                            .collect();
+                        filter_leaves.sort_unstable();
+                        filter_leaves.dedup();
+                        let bytes: u64 = filter_leaves.iter().map(|&leaf| chunk(leaf).1).sum();
+                        unselective = filter_leaves.is_empty()
+                            || bytes as f64 / span as f64 > prefetch::FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN;
+                    }
+                } else {
+                    unselective = prefetch.row_groups_with_matches as f64 / prefetch.row_groups_executed as f64
+                        > prefetch::PREFETCH_FILTER_MINIMUM_MATCH_RATIO;
+                }
+            }
+            if (filters.is_none() || unselective)
+                && scan_percentage > prefetch::WHOLE_GROUP_PREFETCH_MINIMUM_SCAN
+                && !page_index_active
+            {
+                (whole_group(&mut heads, read)?, 0)
+            } else {
+                // `ColumnWisePrefetch`
+                let lazy = filters.is_some() && !unselective;
+                let mut registered: Vec<usize> = Vec::new();
+                let mut requested: Vec<(String, u64)> = Vec::new();
+                let mut filter_heads = 0;
+                if lazy {
+                    for (at, root) in filter_roots.iter().enumerate() {
+                        // the filters after one that left no rows go in reads of their own
+                        if at > 0 && prefetch.eliminated.get(at - 1).copied().unwrap_or(false) {
+                            heads.finalize();
+                            if log {
+                                read.groups.extend(heads.prefetch_groups(&mut requested, &all_chunks));
+                            }
+                        }
+                        let Some(root) = *root else {
+                            continue;
+                        };
+                        let offset = register(&mut heads, root)?;
+                        requested.push((root_name(root), offset));
+                        registered.push(root);
+                    }
+                    heads.finalize();
+                    filter_heads = heads.head_count();
+                    if log {
+                        read.groups.extend(heads.prefetch_groups(&mut requested, &all_chunks));
+                    }
+                }
+                for &root in &roots {
+                    if registered.contains(&root) {
+                        continue;
+                    }
+                    let offset = register(&mut heads, root)?;
+                    requested.push((root_name(root), offset));
+                }
+                heads.finalize();
+                if log {
+                    read.groups.extend(heads.prefetch_groups(&mut requested, &all_chunks));
+                }
+                let strategy = match (page_index_active, lazy) {
+                    (true, true) => Strategy::PrefetchFiltersPages,
+                    (true, false) => Strategy::ColumnWiseEagerPages,
+                    (false, true) => Strategy::PrefetchFilters,
+                    (false, false) => Strategy::ColumnWiseEager,
+                };
+                (strategy, filter_heads)
+            }
+        };
+        Ok(Some(strategy))
+    }
+
+    /// `FinishRowGroup`: logs the row group's prefetch, counts what its filters did, and lets its reads go.
+    fn finish_row_group(
+        &self,
+        state: &mut ParquetScanState,
+        path: &str,
+        logger: Option<&Arc<crate::logging::LogTarget>>,
+    ) {
+        let Some(read) = state.row_group.take() else {
+            return;
+        };
+        if read.filter_ran {
+            if let Some(strategy) = read.strategy
+                && crate::logging::logs_parquet_prefetch(logger)
+            {
+                let filters = state.filters.as_deref();
+                let minimal_filters: Vec<String> = read
+                    .filters_used
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, used)| **used)
+                    .filter_map(|(at, _)| filters.and_then(|filters| filters.columns.get(at)))
+                    .map(|(column, _)| self.filter_column_name(state, *column))
+                    .collect();
+                crate::logging::log_parquet_prefetch(
+                    logger,
+                    &crate::logging::ParquetPrefetchEntry {
+                        file_path: path,
+                        row_group_id: read.group,
+                        fully_filtered: !read.had_match,
+                        strategy: strategy.name(),
+                        prefetch_groups: &read.groups,
+                        minimal_filters: &minimal_filters,
+                        accepted_column_gap: read.gap,
+                    },
+                );
+            }
+            state.prefetch.row_groups_executed += 1;
+            if read.had_match {
+                state.prefetch.row_groups_with_matches += 1;
+            }
+        }
+        if let Some(opened) = &state.opened {
+            opened.input.heads.lock().clear();
+        }
+    }
+
+    /// The name of the column of the scan a filter is on, as the file has it.
+    fn filter_column_name(&self, state: &ParquetScanState, column: usize) -> String {
+        let name = self.scan.names.get(column).cloned().unwrap_or_default();
+        state
+            .opened
+            .as_ref()
+            .and_then(|opened| {
+                let fields = opened.schema.fields();
+                fields
+                    .iter()
+                    .find(|field| field.name().eq_ignore_ascii_case(&name))
+                    .map(|field| field.name().clone())
+            })
+            .unwrap_or(name)
     }
 
     fn mark_opened(&self, file: usize) {
@@ -2677,6 +3395,8 @@ struct ParallelParquetScan {
     logger: Option<Arc<crate::logging::LogTarget>>,
     /// the logger of the files the thread that started the scan opens, for the threads that open them
     file_logger: Option<Arc<crate::logging::LogTarget>>,
+    /// what the row groups read so far tell prefetching (C++ has it per thread)
+    prefetch: Mutex<ScanPrefetch>,
 }
 
 impl PhysicalOperator for PhysicalParquetScan {
@@ -2751,6 +3471,7 @@ impl PhysicalOperator for PhysicalParquetScan {
             morsels,
             logger,
             file_logger,
+            prefetch: Mutex::new(ScanPrefetch::default()),
         };
         Some((Box::new(shared), count))
     }
@@ -2779,12 +3500,19 @@ impl PhysicalOperator for PhysicalParquetScan {
                 }
                 let logger = self.logger.clone().or_else(crate::logging::current_file_logger);
                 // `DynamicFilterData::CheckStatistics`: a Top-N filter is checked as each row group starts, so each
-                // row group gets a reader of its own
+                // row group gets a reader of its own; and so does each a scan prefetches
+                let top_n = top_n_filters(self.filter.as_ref()).next().is_some();
                 let mut only = None;
-                if top_n_filters(self.filter.as_ref()).next().is_some() {
+                if top_n || !self.scan.prefetch.disabled {
                     if state.pending_groups.is_none() {
                         let (metadata, _) = read_metadata(path)?;
-                        state.pending_groups = Some((0..metadata.num_row_groups()).collect());
+                        let groups = metadata.num_row_groups();
+                        // a file without row groups is opened whole, for what opening it checks
+                        state.pending_groups = Some(if groups == 0 && !top_n {
+                            std::collections::VecDeque::from([usize::MAX])
+                        } else {
+                            (0..groups).collect()
+                        });
                     }
                     let pending = state.pending_groups.as_mut().expect("just set");
                     let Some(group) = pending.pop_front() else {
@@ -2792,17 +3520,31 @@ impl PhysicalOperator for PhysicalParquetScan {
                         state.file += 1;
                         continue;
                     };
-                    if top_n_rules_out(&self.scan, self.filter.as_ref(), path, group) {
+                    if top_n && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group) {
                         let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
                         crate::logging::log_physical_operator(logger.as_ref(), "ParquetReader", "SkipRowGroup", &info);
                         continue;
                     }
-                    only = Some(group);
+                    only = (group != usize::MAX).then_some(group);
                 }
-                let bytes = open_file(&self.scan, self.prune.as_ref(), state, path, logger.as_ref(), only)?;
+                let bytes = open_file(
+                    &self.scan,
+                    self.prune.as_ref(),
+                    state,
+                    path,
+                    logger.as_ref(),
+                    only,
+                    None,
+                )?;
                 self.mark_opened(state.file);
                 if let Some(profiler) = crate::execution::profiler::current() {
                     profiler.add_bytes_scanned(self, bytes);
+                }
+                if !self.scan.prefetch.disabled && only.is_some() {
+                    self.start_row_group(state, path, logger.as_ref())?;
+                    if state.reader.is_none() {
+                        continue;
+                    }
                 }
             }
             let reader = state.reader.as_mut().expect("just opened");
@@ -2818,6 +3560,8 @@ impl PhysicalOperator for PhysicalParquetScan {
                 None => {
                     state.reader = None;
                     state.memory = None;
+                    let logger = self.logger.clone().or_else(crate::logging::current_file_logger);
+                    self.finish_row_group(state, path, logger.as_ref());
                     if state.pending_groups.is_none() {
                         state.file += 1;
                     }
@@ -3904,8 +4648,8 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
     {
         return Ok((metadata.as_ref().clone(), len));
     }
-    let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let file = PrefetchFile::open(path)?;
+    let size = parquet::file::reader::Length::len(&file);
     let options = parquet::file::metadata::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
     let metadata = guarded(path, || {
         ParquetMetaDataReader::new()
