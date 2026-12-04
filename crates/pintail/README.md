@@ -210,7 +210,7 @@ which inserts them with `INSERT INTO t (...) SELECT * FROM __internal_appender_c
 
 `record_batches` walks the `ColumnDataCollection` of a `QueryResult` in slices of `batch_rows`
 rows and builds one Arrow array per column with `chunk_batch`, from the typed vectors (nested
-types from their typed children; only the types Arrow gets as text go value by value), then a
+types from their typed children, the types Arrow gets as text cast to VARCHAR a column at a time), then a
 `RecordBatch` with `arrow_schema`.
 
 ## Status and gaps
