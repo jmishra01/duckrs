@@ -698,11 +698,14 @@ pub fn streamed_size(path: &str, options: &CsvReadOptions) -> Option<u64> {
 /// (`BytesPerThread`).
 const ROWS_PER_THREAD: usize = 4;
 
-/// The parts of a file that threads scan at once (`CSVBoundary`): each starts where a line does, after a `\n`.
+/// The parts of a file that threads scan at once (`CSVBoundary`): each starts where a line does, after a `\n`. They are
+/// found as the threads come to them ([`PartFinder`]), while the threads scan those found before.
 #[derive(Debug)]
 pub struct CsvMorsels {
     data: MorselData,
-    starts: Vec<usize>,
+    finder: std::sync::Mutex<PartFinder>,
+    /// as many parts as the file can have: those past its last are empty
+    count: usize,
     end: usize,
     /// what `data` holds of the limit, when it is in memory
     _memory: Option<super::temporary::Held>,
@@ -717,11 +720,33 @@ enum MorselData {
 
 impl CsvMorsels {
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.starts.is_empty()
+        self.count == 0
+    }
+
+    /// Where part `index` starts and ends, found first if it isn't yet; `None` for a part past the file's last, or
+    /// once finding them failed (the thread that failed reports it).
+    fn part(&self, scan: &CsvScanData, index: usize) -> Result<Option<(usize, usize)>> {
+        let mut finder = self.finder.lock().expect("not poisoned");
+        loop {
+            if finder.failed {
+                return Ok(None);
+            }
+            if let Some(&end) = finder.starts.get(index + 1) {
+                return Ok(Some((finder.starts[index], end)));
+            }
+            if finder.done {
+                return Ok(finder.starts.get(index).map(|&start| (start, self.end)));
+            }
+            if let Err(error) = finder.advance(scan) {
+                finder.failed = true;
+                finder.release();
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -759,134 +784,219 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
     if size < 2 * bytes_per_thread {
         return None;
     }
-    // the file a buffer at a time, as the scan of it would read it: in what sniffing read, or from the file
-    let buffer = buffer_size(options).max(1);
-    // the buffer being looked through, and the next one as it is read, held of the limit: without the room for
-    // them, the scan is one on one thread, which reads a buffer at a time and fails as C++ does if it has to
-    let scanning = std::cell::RefCell::new(None);
-    let read = |at: usize| -> Option<Arc<Vec<u8>>> {
-        match first.as_ref() {
-            Some(data) => (at == 0).then(|| Arc::clone(data)),
-            None => {
-                let mut held = scanning.borrow_mut();
-                let previous = if at == 0 { 0 } else { buffer };
-                hold(&mut held, previous + buffer, buffer).ok()?;
-                let data = super::file_system::read_range(&file.path, at as u64, buffer).ok();
-                hold(&mut held, buffer, buffer).ok()?;
-                data.map(Arc::new)
-            }
-        }
+    let machine = Machine::new(file.dialect.clone(), 0);
+    let mut finder = PartFinder {
+        path: file.path.clone(),
+        dialect: file.dialect.clone(),
+        transitions: machine.transitions(),
+        quotes: [file.dialect.quote, file.dialect.escape]
+            .into_iter()
+            .flatten()
+            .collect(),
+        in_memory: first.clone(),
+        buffer: buffer_size(options).max(1),
+        size,
+        bytes_per_thread,
+        begin: 0,
+        data: Arc::new(Vec::new()),
+        offset: 0,
+        at: 0,
+        exact: None,
+        fast: FastRowEnds::new(&file.dialect),
+        starts: Vec::new(),
+        done: false,
+        failed: false,
+        memory: None,
     };
-    let head = read(0)?;
+    // the first buffer, held of the limit: without the room for it, the scan is one on one thread, which reads a
+    // buffer at a time and fails as C++ does if it has to
+    let head = finder.read(0, finder.buffer).ok()?;
     let bom = if head.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
-    let machine = Machine::new(file.dialect.clone(), bom);
     let rows = usize::from(file.header) + file.skip;
     let begin = skip_rows(&head, &machine.dialect, &machine.transitions(), bom, rows);
     if begin + bytes_per_thread > head.len() {
         return None;
     }
-    let mut starts = vec![begin];
-    let mut at = begin + bytes_per_thread;
-    let (mut offset, mut data) = (0, head);
-    let quotes: Vec<u8> = [file.dialect.quote, file.dialect.escape]
-        .into_iter()
-        .flatten()
-        .collect();
-    // the state machine, from where it runs on
-    let mut exact: Option<(Machine, usize)> = None;
-    // a file that quotes the plain way needs only its quotes and line feeds looked at, for as long as it does
-    let mut fast = FastRowEnds::new(&file.dialect);
-    loop {
-        let from = if offset == 0 { begin } else { 0 }.min(data.len());
-        // a buffer with no quote or escape in it, begun outside of a value: any `\n` in it ends a row
-        let plain_buffer = exact.is_none()
-            && fast.as_ref().is_none_or(FastRowEnds::outside_values)
-            && !quotes.iter().any(|&byte| memchr::memchr(byte, &data[from..]).is_some());
-        if plain_buffer {
-            // the next start in this buffer, or past it
-            while at < offset + data.len() {
-                let Some(newline) = memchr::memchr(b'\n', &data[at - offset..]) else {
-                    at = offset + data.len();
-                    break;
-                };
-                let start = at + newline + 1;
-                if start >= size {
-                    at = size;
-                    break;
-                }
-                starts.push(start);
-                at = start + bytes_per_thread;
-            }
-            if let Some(plain) = &mut fast {
-                plain.passed(&data, offset, from);
-            }
-        } else {
-            if exact.is_none()
-                && let Some(plain) = &mut fast
-            {
-                if plain.scan(&data, from, offset, size, bytes_per_thread, &mut at, &mut starts) {
-                    offset += data.len();
-                    if offset >= size || data.is_empty() {
-                        break;
-                    }
-                    data = read(offset)?;
-                    continue;
-                }
-                // not plain after all: the state machine goes on from the last part found
-                fast = None;
-            }
-            if exact.is_none() {
-                // a row starts at the last part's start: from it on, a value can hold a `\n`
-                let last = *starts.last().expect("one part");
-                at = at.max(last + bytes_per_thread);
-                if last < offset {
-                    (offset, data) = (last, read(last)?);
-                }
-                let machine = Machine::with_transitions(file.dialect.clone(), machine.transitions(), 0);
-                exact = Some((machine, last - offset));
-            }
-            let (machine, from) = exact.as_mut().expect("just set");
-            machine.position = std::mem::take(from);
-            let mut ends = RowEnds {
-                offset,
-                next: at,
-                size,
-                bytes_per_thread,
-                carry_on: file.dialect.new_line == NewLine::CarryOn,
-                starts: &mut starts,
-                invalid: false,
-            };
-            machine.process(&data, &mut ends);
-            if ends.invalid {
-                return None;
-            }
-            at = ends.next;
-        }
-        offset += data.len();
-        if offset >= size || data.is_empty() {
-            break;
-        }
-        data = read(offset)?;
-    }
-    if starts.len() < 2 {
-        return None;
-    }
-    drop(scanning);
+    finder.begin = begin;
+    finder.starts.push(begin);
+    finder.at = begin + bytes_per_thread;
+    finder.data = head;
     // a file sniffing read whole is held of the limit while the parts are scanned
     let mut memory = None;
     let data = match first.take() {
         Some(data) => {
-            hold(&mut memory, data.len(), buffer.max(data.len())).ok()?;
+            hold(&mut memory, data.len(), finder.buffer.max(data.len())).ok()?;
             MorselData::Memory(data)
         }
         None => MorselData::File(file.path.clone()),
     };
     Some(CsvMorsels {
         data,
-        starts,
+        finder: std::sync::Mutex::new(finder),
+        // each part starts `bytes_per_thread` or more after the one before
+        count: (size - begin).div_ceil(bytes_per_thread),
         end: size,
         _memory: memory,
     })
+}
+
+/// Finding where the parts of a file start, a buffer at a time, as far as the threads that scan them need.
+#[derive(Debug)]
+struct PartFinder {
+    path: String,
+    dialect: Dialect,
+    transitions: Arc<super::csv_state_machine::Transitions>,
+    /// the quote and escape of the file
+    quotes: Vec<u8>,
+    /// the file, when sniffing read it whole
+    in_memory: Option<Arc<Vec<u8>>>,
+    buffer: usize,
+    size: usize,
+    bytes_per_thread: usize,
+    /// where the first row starts
+    begin: usize,
+    /// the buffer being looked through, at `offset` in the file
+    data: Arc<Vec<u8>>,
+    offset: usize,
+    /// where the next part can start
+    at: usize,
+    /// the state machine, from where it runs on
+    exact: Option<(Machine, usize)>,
+    /// a file that quotes the plain way needs only its quotes and line feeds looked at, for as long as it does
+    fast: Option<FastRowEnds>,
+    starts: Vec<usize>,
+    /// all of the file was looked through
+    done: bool,
+    /// finding the parts failed, which the thread it failed on reports
+    failed: bool,
+    /// what the buffers being looked through hold of the limit
+    memory: Option<super::temporary::Held>,
+}
+
+impl PartFinder {
+    /// `len` bytes of the file from `at`, held of the limit, the buffer before them given back first: in what
+    /// sniffing read, or from the file.
+    fn read(&mut self, at: usize, len: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(data) = &self.in_memory {
+            // (the whole file is one buffer)
+            return Ok(Arc::clone(data));
+        }
+        hold(&mut self.memory, len, len)?;
+        Ok(Arc::new(super::file_system::read_range(&self.path, at as u64, len)?))
+    }
+
+    /// What it reads past the first buffer: as much as a part holds, or a buffer if that is less, so that it holds
+    /// little next to the threads that scan the parts it found.
+    fn read_size(&self) -> usize {
+        self.buffer.min(self.bytes_per_thread)
+    }
+
+    /// Gives back the buffers.
+    fn release(&mut self) {
+        self.data = Arc::new(Vec::new());
+        self.memory = None;
+    }
+
+    /// Looks through the buffer at hand for the starts of parts, and reads the next one, or is done.
+    fn advance(&mut self, scan: &CsvScanData) -> Result<()> {
+        let (size, bytes_per_thread) = (self.size, self.bytes_per_thread);
+        // (taken, so that it is given back before the next is read)
+        let mut data = std::mem::take(&mut self.data);
+        let offset = self.offset;
+        let from = if offset == 0 { self.begin } else { 0 }.min(data.len());
+        // a buffer with no quote or escape in it, begun outside of a value: any `\n` in it ends a row
+        let plain_buffer = self.exact.is_none()
+            && self.fast.as_ref().is_none_or(FastRowEnds::outside_values)
+            && !self
+                .quotes
+                .iter()
+                .any(|&byte| memchr::memchr(byte, &data[from..]).is_some());
+        if plain_buffer {
+            // the next start in this buffer, or past it
+            while self.at < offset + data.len() {
+                let Some(newline) = memchr::memchr(b'\n', &data[self.at - offset..]) else {
+                    self.at = offset + data.len();
+                    break;
+                };
+                let start = self.at + newline + 1;
+                if start >= size {
+                    self.at = size;
+                    break;
+                }
+                self.starts.push(start);
+                self.at = start + bytes_per_thread;
+            }
+            if let Some(plain) = &mut self.fast {
+                plain.passed(&data, offset, from);
+            }
+        } else {
+            let mut plain = false;
+            if self.exact.is_none()
+                && let Some(fast) = &mut self.fast
+            {
+                plain = fast.scan(
+                    &data,
+                    from,
+                    offset,
+                    size,
+                    bytes_per_thread,
+                    &mut self.at,
+                    &mut self.starts,
+                );
+                if !plain {
+                    // not plain after all: the state machine goes on from the last part found
+                    self.fast = None;
+                }
+            }
+            if !plain {
+                if self.exact.is_none() {
+                    // a row starts at the last part's start: from it on, a value can hold a `\n`
+                    let last = *self.starts.last().expect("one part");
+                    self.at = self.at.max(last + bytes_per_thread);
+                    if last < self.offset {
+                        drop(std::mem::take(&mut data));
+                        data = self.read(last, self.read_size())?;
+                        self.offset = last;
+                    }
+                    let machine = Machine::with_transitions(self.dialect.clone(), Arc::clone(&self.transitions), 0);
+                    self.exact = Some((machine, last - self.offset));
+                }
+                let (machine, from) = self.exact.as_mut().expect("just set");
+                machine.position = std::mem::take(from);
+                let mut ends = RowEnds {
+                    offset: self.offset,
+                    next: self.at,
+                    size,
+                    bytes_per_thread,
+                    carry_on: self.dialect.new_line == NewLine::CarryOn,
+                    starts: &mut self.starts,
+                    invalid: false,
+                };
+                machine.process(&data, &mut ends);
+                if ends.invalid {
+                    // the scan of the file finds the error, with its line
+                    return Err(first_error(
+                        scan,
+                        Error::new(
+                            ErrorKind::InvalidInput,
+                            "The CSV Parser state machine reached an invalid state.",
+                        ),
+                    ));
+                }
+                self.at = ends.next;
+            }
+        }
+        self.offset += data.len();
+        let done = self.offset >= size || data.is_empty();
+        drop(data);
+        if done {
+            self.done = true;
+            self.release();
+            return Ok(());
+        }
+        self.data = self.read(self.offset, self.read_size())?;
+        Ok(())
+    }
 }
 
 /// Where parts start in a file that quotes its values the plain way, found from its quotes and line ends alone:
@@ -898,6 +1008,7 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
 /// last part found. So the parts are the state machine's, which a test checks on texts of every such kind. Short of
 /// where the next part can start, lines that end with a `\n` need only their quotes looked at, as only quotes change
 /// what a `\n` is; past it, every line end is.
+#[derive(Debug)]
 struct FastRowEnds {
     quote: u8,
     delimiter: u8,
@@ -1162,8 +1273,9 @@ pub fn scan_morsel(
     emit: &mut dyn FnMut(DataChunk) -> Result<()>,
 ) -> Result<()> {
     let file = &scan.files[0];
-    let start = morsels.starts[index];
-    let end = morsels.starts.get(index + 1).copied().unwrap_or(morsels.end);
+    let Some((start, end)) = morsels.part(scan, index)? else {
+        return Ok(());
+    };
     let read;
     // the part's bytes, which a thread holds of the limit while it scans them
     let mut memory = None;

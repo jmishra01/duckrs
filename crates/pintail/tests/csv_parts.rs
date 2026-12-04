@@ -59,3 +59,34 @@ fn parts_of_a_file_read_as_the_whole_of_it() {
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A row the state machine refuses, far into a file, fails the scan in parts with the error the scan on one thread
+/// gives, line and all: the threads find the parts as they go, and come to it after scanning the parts before.
+#[test]
+fn a_bad_row_in_a_later_part_fails_as_on_one_thread() {
+    let directory = std::env::temp_dir().join(format!("pintail-csv-parts-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    let (text, _) = file("\n");
+    // a quoted value with something after its closing quote
+    let text = text.replacen("\"quoted 50002\"", "\"quoted\"x 50002", 1);
+    let path = directory.join("bad.csv");
+    std::fs::write(&path, text).unwrap();
+    let query = format!(
+        "SELECT count(*), sum(id) FROM read_csv('{}', max_line_size = 1000, buffer_size = 16000, \
+         columns = {{'id': 'BIGINT', 't': 'VARCHAR', 'n': 'BIGINT'}}, header = true, quote = '\"', escape = '\"')",
+        path.display()
+    );
+    let error = |c: &mut Connection| match c.query(&query) {
+        Ok(_) => panic!("{query}: no error"),
+        Err(error) => error.to_string(),
+    };
+    run(&mut c, "SET threads = 1");
+    let whole = error(&mut c);
+    assert!(whole.contains("quoted\"x 50002"), "{whole}");
+    run(&mut c, "SET threads = 4");
+    assert_eq!(error(&mut c), whole);
+    std::fs::remove_dir_all(&directory).unwrap();
+}

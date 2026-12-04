@@ -121,12 +121,13 @@ certificate):
   The options are `catalog` and `schema`, as ADBC's current catalog and schema: setting them runs `USE`, and one
   the session can't set (no such database or schema, a value that is no string, another name) comes back with
   `INVALID_VALUE` or `INVALID_NAME`. `CloseSession` drops the session's token at once (`CLOSED`, or `CLOSING`
-  while a query runs, whose connection closes as it ends), rolling back a transaction left open. Not checked
-  against an ADBC driver's source: that the option names are `catalog` and `schema`. Preparing now binds with the
+  while a query runs, whose connection closes as it ends), rolling back a transaction left open. Phase 233 saw
+  the ADBC driver use them: its current schema and its session options (`adbc.flight.sql.session.option.schema`)
+  arrive as `schema`, and closing its connection sends `CloseSession`. Preparing now binds with the
   session's search path, as running does (it bound with `main` only), so a query of the current schema prepares.
 - **Message size (phase 226):** a client may send messages of up to `[flight] max_message_mb` (256): gRPC's usual 4
-  MiB refused a batch over 4 MB that a client sends as one message, as Arrow C++'s Flight client (pyarrow, the C++
-  ADBC driver) is expected to (not checked with one); arrow-rs splits its batches into ~2 MB messages. C++'s Flight server takes any size;
+  MiB refused a batch over 4 MB that a client sends as one message, as Arrow C++'s Flight client (pyarrow) and the ADBC
+  driver do (both seen in phase 233); arrow-rs splits its batches into ~2 MB messages. C++'s Flight server takes any size;
   the limit keeps one message from taking more memory than that. Results the server sends are split into ~2 MB
   messages as before.
 - **Compression (phase 229):** `[flight] compression` (`none`, `lz4` or `zstd`; `none` by default) compresses the
@@ -134,6 +135,22 @@ certificate):
   arrow-rs (with `ipc_compression`) read; Flight has no way to ask a client what it reads, so it is the server's
   setting, off unless set. Batches a client sends compressed (to ingest or bind) are read whatever the setting:
   before, a compressed batch was refused.
+- **Statements without query rows run at `GetFlightInfo` (phase 233):** a statement that returns no query rows (DDL,
+  an update) runs when its `FlightInfo` is asked for, and its result (the rows changed, if any) is kept in the
+  session for its ticket's `DoGet`, which gives it once. ADBC's `execute` sends every statement as a query and reads
+  its ticket lazily, so a `CREATE SCHEMA` it sent did not run until its result was read, and the next statement
+  could not see it. A prepared statement with one row of parameters (or none) does the same; more rows still run
+  through `DoPut`. A query still runs only when its ticket is read. The ticket of a result kept so starts with byte
+  `0xFF`, which no protobuf message (a query's ticket) starts with.
+- **Real clients (phase 233, `tools/flight_acceptance/`):** `run.sh <python> [sf]` builds a TPC-H database and the
+  CLI's answers as Parquet, starts the server with TLS and `zstd` compression, and runs `check.py` with the ADBC
+  Flight SQL driver (arrow-go, `adbc-driver-flightsql` 1.13.0) and pyarrow.flight (Arrow C++, pyarrow 26.0.1),
+  which come from PyPI and so are not part of the tests. At SF 0.1 everything passes: TPC-H Q1–Q22 equal to the CLI's
+  answers, `ExecuteSchema`, a bound parameter, `GetInfo`, `GetObjects`, `GetTableSchema`, ingest of 2M rows (one 44
+  MB message), session options and `adbc_current_db_schema`, `CloseSession`, and a 24 MB `DoPut` batch from Arrow
+  C++. The ADBC driver refuses a message over 16 MiB itself unless given
+  `adbc.flight.sql.client_option.with_max_msg_size`, so a client that ingests large batches sets it (up to the
+  server's `max_message_mb`).
 - **Bulk ingest (phase 205):** `CommandStatementIngest` (ADBC's `adbc_ingest`) creates, appends to or replaces a
   table (temporary if asked) from the Arrow stream of a `DoPut`. Batches are read into typed vectors as they arrive
   (`pintail::arrow_chunks`, the types C++ gives Arrow's: a time-zoned timestamp as TIMESTAMPTZ, a dictionary as its
@@ -304,7 +321,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 
@@ -329,8 +346,8 @@ Phase 1 is done once the engine enforces `memory_limit` and the third check pass
 results; several sessions do so at once; it prepares and binds, ingests, runs transactions and cancels; ADBC's
 metadata calls (`GetSqlInfo`, catalogs, schemas, tables, keys, type info) answer; clippy passes.
 
-**Phase 2 status (2026-12-04, phases 199–230).** Everything in the phase 2 row is built, and `tests/flight_sql.rs`
-checks it with arrow-flight's own client:
+**Phase 2 status (2026-12-04, phases 199–233).** Everything in the phase 2 row is built. `tests/flight_sql.rs`
+checks it with arrow-flight's own client, and `tools/flight_acceptance/` with real ADBC and pyarrow clients:
 
 | Criterion | Result |
 |---|---|
@@ -338,7 +355,7 @@ checks it with arrow-flight's own client:
 | Prepared statements, ingest, transactions, cancel | Pass: each has its tests (phases 202–210, 228). |
 | ADBC's metadata calls | Pass (phases 202, 207, 218, 221). |
 | clippy | Passes. |
-| A real ADBC or pyarrow client | Not checked: it needs their packages, from PyPI. The option names of session options (`catalog`, `schema`) and how Arrow C++'s client sends batches (one message each) are expected, not seen. |
+| A real ADBC or pyarrow client | Passes (phase 233, `tools/flight_acceptance/run.sh`, SF 0.1, TLS, zstd): TPC-H Q1–Q22 through the ADBC driver equal the CLI's answers; metadata, parameters, ingest, session options and `CloseSession` work; a 24 MB batch from pyarrow is ingested. It found that ADBC's DDL did not run until its result was read, fixed in 233. Not part of `cargo test`: the clients come from PyPI. |
 
 ## 12. Open questions
 

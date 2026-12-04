@@ -1519,6 +1519,63 @@ async fn an_update_whose_client_gives_up_is_interrupted() {
     assert!(error.contains("slow"), "{error}");
 }
 
+/// A statement that returns no query rows (DDL, an update) runs when its `FlightInfo` is asked for, as ADBC's
+/// `execute` expects: it reads the ticket later, or never. Its result is given once, by its ticket's `DoGet`.
+#[tokio::test]
+async fn statements_without_query_rows_run_at_get_flight_info() {
+    use pintail::arrow::array::Int32Array;
+    use pintail::arrow::datatypes::{Field, Schema};
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    // neither ticket is read
+    client.execute("CREATE SCHEMA staging".into(), None).await.unwrap();
+    client
+        .execute("CREATE TABLE staging.raw (n INTEGER)".into(), None)
+        .await
+        .unwrap();
+    let info = client
+        .execute("INSERT INTO staging.raw VALUES (1), (2), (3)".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut client, "SELECT count(*) FROM staging.raw").await.unwrap(), "3");
+    // the insert's ticket gives its count, once
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client
+        .do_get(ticket.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let error = match client.do_get(ticket).await {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err().to_string(),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("read already"), "{error}");
+
+    // a prepared statement with one row of parameters runs with its FlightInfo too
+    let mut insert = client
+        .prepare("INSERT INTO staging.raw VALUES ($1)".into(), None)
+        .await
+        .unwrap();
+    let values = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("1", DataType::Int32, true)])),
+        vec![Arc::new(Int32Array::from(vec![40]))],
+    )
+    .unwrap();
+    insert.set_parameters(values).unwrap();
+    insert.execute().await.unwrap();
+    assert_eq!(scalar(&mut client, "SELECT sum(n) FROM staging.raw").await.unwrap(), "46");
+
+    // a query still runs only when its ticket is read: one never read leaves the session free
+    client
+        .execute("SELECT count(*) FROM range(1000000000000)".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut client, "SELECT 7").await.unwrap(), "7");
+}
+
 /// With `[flight] compression`, a query's batches come with their buffers compressed by that codec, and read back the
 /// same; a batch a client sends compressed is read too, whatever the setting.
 #[tokio::test]
