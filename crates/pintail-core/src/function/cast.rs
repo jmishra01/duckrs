@@ -694,6 +694,81 @@ fn string_to<T: CastNumber>(source: &Vector, result: &mut Vector, count: usize, 
     }
 }
 
+/// What a strict VARCHAR to `ty` cast makes of strings that aren't in a vector (`text` of a row, or `None` for a
+/// NULL), written straight into a vector of `ty`, for the numeric types, BOOLEAN, DECIMAL and DATE. `None` for other
+/// types, or where a string isn't one of `ty`: [`cast_vector`] of the strings then says which.
+pub fn parse_strings<'a>(ty: &LogicalType, count: usize, text: impl Fn(usize) -> Option<&'a [u8]>) -> Option<Vector> {
+    fn numbers<'a, T: CastNumber>(
+        ty: &LogicalType,
+        count: usize,
+        text: impl Fn(usize) -> Option<&'a [u8]>,
+        parse: impl Fn(&[u8]) -> Option<Number>,
+    ) -> Option<Vector> {
+        numbers_of(ty, count, text, |bytes| parse(bytes).and_then(T::from_number))
+    }
+    fn decimals<'a, T: NativeType>(
+        ty: &LogicalType,
+        count: usize,
+        text: impl Fn(usize) -> Option<&'a [u8]>,
+        width: u8,
+        scale: u8,
+        from: impl Fn(i128) -> T,
+    ) -> Option<Vector> {
+        numbers_of(ty, count, text, |bytes| {
+            string_to_decimal(bytes, width, scale).map(&from)
+        })
+    }
+    fn numbers_of<'a, T: NativeType>(
+        ty: &LogicalType,
+        count: usize,
+        text: impl Fn(usize) -> Option<&'a [u8]>,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Option<Vector> {
+        let mut result = Vector::new(ty.clone(), count.max(1));
+        let mut nulls = Vec::new();
+        let out = result.data_mut::<T>();
+        for (row, slot) in out.iter_mut().enumerate().take(count) {
+            match text(row) {
+                None => nulls.push(row),
+                Some(bytes) => *slot = parse(bytes)?,
+            }
+        }
+        nulls.into_iter().for_each(|row| result.set_null(row, true));
+        Some(result)
+    }
+    let integer = |s: &[u8]| try_cast_string_to_integer(s).map(Number::Int);
+    if ty.alias().is_some() {
+        return None;
+    }
+    match ty.id() {
+        LogicalTypeId::Date => numbers_of(ty, count, text, time_casts::parse_date),
+        LogicalTypeId::Decimal => {
+            let (width, scale) = ty.decimal_properties()?;
+            match ty.physical_type() {
+                PhysicalType::Int16 => decimals(ty, count, text, width, scale, |v| v as i16),
+                PhysicalType::Int32 => decimals(ty, count, text, width, scale, |v| v as i32),
+                PhysicalType::Int64 => decimals(ty, count, text, width, scale, |v| v as i64),
+                PhysicalType::Int128 => decimals(ty, count, text, width, scale, |v| v),
+                _ => None,
+            }
+        }
+        LogicalTypeId::Boolean => numbers::<bool>(ty, count, text, |s| {
+            try_cast_string_to_bool(s).map(|b| Number::Int(b as i128))
+        }),
+        LogicalTypeId::Double => numbers::<f64>(ty, count, text, |s| try_cast_string_to_double(s).map(Number::Double)),
+        LogicalTypeId::TinyInt => numbers::<i8>(ty, count, text, integer),
+        LogicalTypeId::SmallInt => numbers::<i16>(ty, count, text, integer),
+        LogicalTypeId::Integer => numbers::<i32>(ty, count, text, integer),
+        LogicalTypeId::BigInt => numbers::<i64>(ty, count, text, integer),
+        LogicalTypeId::UTinyInt => numbers::<u8>(ty, count, text, integer),
+        LogicalTypeId::USmallInt => numbers::<u16>(ty, count, text, integer),
+        LogicalTypeId::UInteger => numbers::<u32>(ty, count, text, integer),
+        LogicalTypeId::UBigInt => numbers::<u64>(ty, count, text, integer),
+        LogicalTypeId::HugeInt => numbers::<i128>(ty, count, text, |s| try_cast_string_to_hugeint(s).map(Number::Int)),
+        _ => None,
+    }
+}
+
 /// Any value to VARCHAR (`StringCast` and friends), row by row.
 fn to_varchar(source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
     let constant = source.vector_type() == pintail_common::vector::VectorType::Constant;

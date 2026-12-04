@@ -267,6 +267,11 @@ fn time_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMode)
     }
 }
 
+/// [`string_to_date`], as the days since the epoch: what a VARCHAR to DATE cast makes of `input`.
+pub(crate) fn parse_date(input: &[u8]) -> Option<i32> {
+    string_to_date(input).ok().map(|date| date.0)
+}
+
 /// `TryConvertDateCast`: a date, or a timestamp whose date is kept.
 fn string_to_date(input: &[u8]) -> std::result::Result<Date, DateCastError> {
     let parsed = Date::try_convert(input, false)?;
