@@ -1,0 +1,61 @@
+//! A CSV file read by threads in parts reads as it does on one thread: parts start where rows do, whether the
+//! buffers the starts are found in have quotes in them, have values that hold line ends, or have neither.
+
+use pintail::{Connection, Database};
+
+fn one(connection: &mut Connection, sql: &str) -> Vec<String> {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (0..result.column_count())
+        .map(|column| result.value(column, 0).try_to_string().unwrap())
+        .collect()
+}
+
+fn run(connection: &mut Connection, sql: &str) {
+    connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// Rows of an id and a text, with stretches of rows whose text is quoted, some with a delimiter and a line end in
+/// it, between stretches with no quote at all.
+fn file(new_line: &str) -> (String, usize) {
+    let mut text = format!("id,t,n{new_line}");
+    let rows = 60_000;
+    for i in 0..rows {
+        let value = match (i / 5_000) % 3 {
+            0 => format!("plain {i}"),
+            1 if i % 7 == 0 => format!("\"two{new_line}lines, {i}\""),
+            1 => format!("\"quoted {i}\""),
+            _ if i % 11 == 0 => format!("\"say \"\"{i}\"\"\""),
+            _ => format!("text {i}"),
+        };
+        text += &format!("{i},{value},{}{new_line}", i % 13);
+    }
+    (text, rows)
+}
+
+#[test]
+fn parts_of_a_file_read_as_the_whole_of_it() {
+    let directory = std::env::temp_dir().join(format!("pintail-csv-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    for (name, new_line) in [("n.csv", "\n"), ("rn.csv", "\r\n")] {
+        let (text, rows) = file(new_line);
+        let path = directory.join(name);
+        std::fs::write(&path, text).unwrap();
+        // parts of 4 KB, found in buffers of 16 KB
+        let query = format!(
+            "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003), \
+             count(*) FILTER (WHERE t LIKE '%\n%') \
+             FROM read_csv('{}', max_line_size = 1000, buffer_size = 16000)",
+            path.display()
+        );
+        run(&mut c, "SET threads = 1");
+        let whole = one(&mut c, &query);
+        assert_eq!(whole[0], rows.to_string(), "{name}");
+        assert_ne!(whole[5], "0", "{name}: values that hold a line end");
+        run(&mut c, "SET threads = 4");
+        assert_eq!(one(&mut c, &query), whole, "{name} in parts");
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}

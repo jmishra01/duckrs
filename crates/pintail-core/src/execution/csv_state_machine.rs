@@ -96,6 +96,46 @@ pub struct Transitions {
     skip_standard: [bool; 256],
     skip_quoted: [bool; 256],
     skip_comment: [bool; 256],
+    /// the bytes each run stops at, eight times over, for [`skip_run`]
+    stop_standard: Vec<u64>,
+    stop_quoted: Vec<u64>,
+    stop_comment: Vec<u64>,
+}
+
+/// The bytes a run stops at, each repeated over the eight bytes of a word.
+fn stops(skip: &[bool; 256]) -> Vec<u64> {
+    (0..=255u8)
+        .filter(|&b| !skip[b as usize])
+        .map(|b| u64::from(b) * 0x0101_0101_0101_0101)
+        .collect()
+}
+
+/// Where the run of bytes `skip` passes over, from `position`, ends: eight bytes at a time while none of them is
+/// one of `stops`, then a byte at a time.
+#[inline(always)]
+fn skip_run(data: &[u8], mut position: usize, skip: &[bool; 256], stops: &[u64]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    if stops.len() <= 6 {
+        while let Some(word) = data.get(position..position + 8) {
+            let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            // a byte of `word ^ stop` is zero where the byte is that stop; the lowest such byte is found exactly
+            let mut found = 0;
+            for &stop in stops {
+                let x = word ^ stop;
+                found |= x.wrapping_sub(LOW) & !x & HIGH;
+            }
+            if found != 0 {
+                position += (found.trailing_zeros() / 8) as usize;
+                break;
+            }
+            position += 8;
+        }
+    }
+    while position < data.len() && skip[data[position] as usize] {
+        position += 1;
+    }
+    position
 }
 
 impl Transitions {
@@ -361,6 +401,9 @@ impl Transitions {
         skip_comment[lf] = false;
         Self {
             next: t,
+            stop_standard: stops(&skip_standard),
+            stop_quoted: stops(&skip_quoted),
+            stop_comment: stops(&skip_comment),
             skip_standard,
             skip_quoted,
             skip_comment,
@@ -380,6 +423,9 @@ pub struct Machine {
     pub used_unstrictness: bool,
     /// the end of the data was handled
     pub finished: bool,
+    /// the lines that ended in the bytes the machine went over, as `count_lines` counts them: every `\r`, and every
+    /// `\n` that doesn't follow one (no run it skips holds either, so each comes to it a byte at a time)
+    pub lines: usize,
 }
 
 /// `ScannerResult`, what `BaseScanner::Process` tells a scanner. A method that returns true stops
@@ -413,6 +459,7 @@ impl Machine {
             ever_escaped: false,
             used_unstrictness: false,
             finished: false,
+            lines: 0,
         }
     }
 
@@ -454,6 +501,11 @@ impl Machine {
         let transitions = Arc::clone(&self.transitions);
         while self.position < data.len() {
             let byte = data[self.position];
+            if byte <= b'\r' {
+                self.lines += usize::from(
+                    byte == b'\r' || (byte == b'\n' && (self.position == 0 || data[self.position - 1] != b'\r')),
+                );
+            }
             self.states[0] = self.states[1];
             self.states[1] = transitions.next[byte as usize][self.states[0] as usize];
             let position = self.position;
@@ -517,9 +569,7 @@ impl Machine {
                     self.ever_quoted = true;
                     sink.set_quoted(position);
                     self.position += 1;
-                    while self.position < data.len() && transitions.skip_quoted[data[self.position] as usize] {
-                        self.position += 1;
-                    }
+                    self.position = skip_run(data, self.position, &transitions.skip_quoted, &transitions.stop_quoted);
                 }
                 State::Unquoted => {
                     if self.states[0] == State::MaybeQuoted {
@@ -540,16 +590,22 @@ impl Machine {
                 }
                 State::Standard => {
                     self.position += 1;
-                    while self.position < data.len() && transitions.skip_standard[data[self.position] as usize] {
-                        self.position += 1;
-                    }
+                    self.position = skip_run(
+                        data,
+                        self.position,
+                        &transitions.skip_standard,
+                        &transitions.stop_standard,
+                    );
                 }
                 State::Comment => {
                     sink.set_comment(self, position);
                     self.position += 1;
-                    while self.position < data.len() && transitions.skip_comment[data[self.position] as usize] {
-                        self.position += 1;
-                    }
+                    self.position = skip_run(
+                        data,
+                        self.position,
+                        &transitions.skip_comment,
+                        &transitions.stop_comment,
+                    );
                 }
                 _ => self.position += 1,
             }

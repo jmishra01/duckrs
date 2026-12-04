@@ -10,7 +10,7 @@ pub use super::csv_state_machine::Dialect;
 use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ScannedInto, ValueScanner, skip_rows};
 use super::file_system::{Compression, read_file};
 use crate::catalog::TableCatalogEntry;
-use crate::function::cast::{CastMode, cast_vector};
+use crate::function::cast::{CastMode, cast_vector, parse_strings};
 use crate::function::dates::{strftime_text, strftime_text_nanos, strptime_micros};
 use crate::function::json::{Json, value_to_json};
 use pintail_common::memory_tag::MemoryTag;
@@ -348,6 +348,7 @@ impl CsvScanData {
 }
 
 /// `Is this one of the values that mean NULL`, for the field of a row.
+#[inline]
 pub fn is_null(field: &Field<'_>, options: &CsvReadOptions, dialect: &Dialect) -> bool {
     if field.quoted && !options.allow_quoted_nulls {
         return false;
@@ -364,24 +365,21 @@ pub fn is_null(field: &Field<'_>, options: &CsvReadOptions, dialect: &Dialect) -
     })
 }
 
-fn varchar_vector(fields: &[Option<&Field<'_>>], options: &CsvReadOptions, dialect: &Dialect) -> Result<Vector> {
+fn varchar_vector(fields: &[Option<&Field<'_>>], options: &CsvReadOptions, dialect: &Dialect) -> Vector {
     let mut result = Vector::new(LogicalType::VARCHAR, fields.len());
-    for (i, field) in fields.iter().enumerate() {
-        match field {
-            Some(field) if !is_null(field, options, dialect) => {
-                // most fields are ASCII, which is quicker to tell than UTF-8 in general
-                if !field.text.is_ascii() && std::str::from_utf8(&field.text).is_err() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "Invalid unicode (byte sequence mismatch) detected in CSV file",
-                    ));
-                }
-                result.set_str(i, &field.text);
-            }
-            _ => result.set_null(i, true),
+    let mut nulls = Vec::new();
+    // (`read_rows` let through only values that are UTF-8)
+    result.set_strs(fields.iter().enumerate().map(|(row, field)| match field {
+        Some(field) if !is_null(field, options, dialect) => &*field.text,
+        _ => {
+            nulls.push(row);
+            &[][..]
         }
+    }));
+    for row in nulls {
+        result.set_null(row, true);
     }
-    Ok(result)
+    result
 }
 
 /// `NewLineIdentifierToString`, of what the file uses.
@@ -730,10 +728,11 @@ impl CsvMorsels {
 /// The parts of the scan's file for threads, if it is one they can scan at once and gives each more than one.
 ///
 /// C++ starts each part at what looks like the start of a line (`StringValueScanner::SetStart`), which a newline in
-/// a quoted value can fool. Here a part starts after a `\n` that ends a row: in a file with no quote or escape in
-/// it, any `\n`; after the first one, the state machine runs on from the last part's start to the row ends past
-/// each next one ([`RowEnds`]). Each part then scans to the rows scanning the whole file does. A scan of more than
-/// one file, of rejects, or of what one is ignoring, is a scan on one thread.
+/// a quoted value can fool. Here a part starts after a `\n` that ends a row: in a buffer with no quote or escape in
+/// it, begun outside of a value, any `\n`; in one of a file that quotes the plain way, one [`FastRowEnds`] finds;
+/// else the state machine runs on from the last part's start to the row ends past each next one ([`RowEnds`]). Each
+/// part then scans to the rows scanning the whole file does. A scan of more than one file, of rejects, or of what one
+/// is ignoring, is a scan on one thread.
 pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
     let [file] = scan.files.as_slice() else {
         return None;
@@ -798,44 +797,55 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
     // a file that quotes the plain way needs only its quotes and line feeds looked at, for as long as it does
     let mut fast = FastRowEnds::new(&file.dialect);
     loop {
-        if exact.is_none()
-            && let Some(plain) = &mut fast
-        {
-            let from = if offset == 0 { begin } else { 0 };
-            if plain.scan(&data, from, offset, size, bytes_per_thread, &mut at, &mut starts) {
-                offset += data.len();
-                if offset >= size || data.is_empty() {
+        let from = if offset == 0 { begin } else { 0 }.min(data.len());
+        // a buffer with no quote or escape in it, begun outside of a value: any `\n` in it ends a row
+        let plain_buffer = exact.is_none()
+            && fast.as_ref().is_none_or(FastRowEnds::outside_values)
+            && !quotes.iter().any(|&byte| memchr::memchr(byte, &data[from..]).is_some());
+        if plain_buffer {
+            // the next start in this buffer, or past it
+            while at < offset + data.len() {
+                let Some(newline) = memchr::memchr(b'\n', &data[at - offset..]) else {
+                    at = offset + data.len();
+                    break;
+                };
+                let start = at + newline + 1;
+                if start >= size {
+                    at = size;
                     break;
                 }
-                data = read(offset)?;
-                continue;
+                starts.push(start);
+                at = start + bytes_per_thread;
             }
-            // not plain after all: the state machine goes on from the last part found
-            fast = None;
-            let last = *starts.last().expect("one part");
-            at = last + bytes_per_thread;
-            if last < offset {
-                (offset, data) = (last, read(last)?);
+            if let Some(plain) = &mut fast {
+                plain.passed(&data, offset, from);
             }
-            let machine = Machine::with_transitions(file.dialect.clone(), machine.transitions(), 0);
-            exact = Some((machine, last - offset));
-        }
-        if exact.is_none() {
-            let from = if offset == 0 { begin } else { 0 };
-            if quotes
-                .iter()
-                .any(|&byte| memchr::memchr(byte, &data[from.min(data.len())..]).is_some())
+        } else {
+            if exact.is_none()
+                && let Some(plain) = &mut fast
             {
+                if plain.scan(&data, from, offset, size, bytes_per_thread, &mut at, &mut starts) {
+                    offset += data.len();
+                    if offset >= size || data.is_empty() {
+                        break;
+                    }
+                    data = read(offset)?;
+                    continue;
+                }
+                // not plain after all: the state machine goes on from the last part found
+                fast = None;
+            }
+            if exact.is_none() {
                 // a row starts at the last part's start: from it on, a value can hold a `\n`
                 let last = *starts.last().expect("one part");
+                at = at.max(last + bytes_per_thread);
                 if last < offset {
                     (offset, data) = (last, read(last)?);
                 }
                 let machine = Machine::with_transitions(file.dialect.clone(), machine.transitions(), 0);
                 exact = Some((machine, last - offset));
             }
-        }
-        if let Some((machine, from)) = &mut exact {
+            let (machine, from) = exact.as_mut().expect("just set");
             machine.position = std::mem::take(from);
             let mut ends = RowEnds {
                 offset,
@@ -851,21 +861,6 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
                 return None;
             }
             at = ends.next;
-        } else {
-            // the next start in this buffer, or past it
-            while at < offset + data.len() {
-                let Some(newline) = memchr::memchr(b'\n', &data[at - offset..]) else {
-                    at = offset + data.len();
-                    break;
-                };
-                let start = at + newline + 1;
-                if start >= size {
-                    at = size;
-                    break;
-                }
-                starts.push(start);
-                at = start + bytes_per_thread;
-            }
         }
         offset += data.len();
         if offset >= size || data.is_empty() {
@@ -900,7 +895,9 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
 /// of a line closes it; a line ends as the file's lines do, with a `\n` or with a `\r\n`. Anything else (a quote
 /// in the middle of a value, something after the closing quote, a `\r` or a `\n` that is not the file's line end)
 /// is not for this: [`FastRowEnds::scan`] says so, and the state machine, which knows all of it, takes over from the
-/// last part found. So the parts are the state machine's, which a test checks on texts of every such kind.
+/// last part found. So the parts are the state machine's, which a test checks on texts of every such kind. Short of
+/// where the next part can start, lines that end with a `\n` need only their quotes looked at, as only quotes change
+/// what a `\n` is; past it, every line end is.
 struct FastRowEnds {
     quote: u8,
     delimiter: u8,
@@ -949,6 +946,26 @@ impl FastRowEnds {
             before: b'\n',
             line_start: None,
         })
+    }
+
+    /// Between values, with nothing of the buffer before left to look at.
+    fn outside_values(&self) -> bool {
+        !self.quoted && !self.pending_quote && !self.expect_feed
+    }
+
+    /// `data`, the buffer at `offset`, was gone over from `from` without this: one with no quote in it, outside of a
+    /// value.
+    fn passed(&mut self, data: &[u8], offset: usize, from: usize) {
+        let Some(&last) = data.last() else {
+            return;
+        };
+        self.before = last;
+        match memchr::memrchr(b'\n', &data[from..]) {
+            Some(at) => self.line_start = Some(offset + from + at + 1),
+            None => {
+                self.line_start.get_or_insert(offset + from);
+            }
+        }
     }
 
     /// What follows a quote in a quoted value: `Some(true)` for the quote it escapes, `Some(false)` for the end of
@@ -1015,8 +1032,26 @@ impl FastRowEnds {
                 continue;
             }
             // outside of a value: a quote opens one, and a line end ends a row
-            let Some(found) = memchr::memchr3(self.quote, b'\n', b'\r', &data[at..]).map(|found| at + found) else {
-                break;
+            let far = (*next).saturating_sub(offset + 1).min(data.len());
+            let found = if !self.carry_on && at < far {
+                // short of where the next part can start, lines that end with a `\n` need only their quotes looked
+                // at (and a `\r`, which isn't plain): the line the next quote is on starts after the last `\n`
+                let found = memchr::memchr2(self.quote, b'\r', &data[at..far]).map(|found| at + found);
+                if let Some(newline) = memchr::memrchr(b'\n', &data[at..found.unwrap_or(far)]) {
+                    line_start = offset + at + newline + 1;
+                }
+                match found {
+                    Some(found) => found,
+                    None => {
+                        at = far;
+                        continue;
+                    }
+                }
+            } else {
+                let Some(found) = memchr::memchr3(self.quote, b'\n', b'\r', &data[at..]).map(|found| at + found) else {
+                    break;
+                };
+                found
             };
             let before = if found == 0 { self.before } else { data[found - 1] };
             match data[found] {
@@ -1633,6 +1668,7 @@ fn read_rows(
             fields.truncate(base);
             let scanner = state.scanner.as_mut().expect("a scan has a scanner");
             let before = scanner.machine.position;
+            let lines_before = scanner.machine.lines;
             if margin.is_some_and(|margin| data.len() - before < margin) {
                 break;
             }
@@ -1641,8 +1677,7 @@ fn read_rows(
                 None => break,
                 Some(ScannedInto::Row { start, end }) => ((start, end), None),
                 Some(ScannedInto::EmptyLine) => {
-                    let position = scanner.machine.position;
-                    state.line += count_lines(data, before, position);
+                    state.line += scanner.machine.lines - lines_before;
                     if file.columns == 1 && empty_is_null {
                         let field = Field {
                             text: std::borrow::Cow::Borrowed(&[]),
@@ -1722,13 +1757,14 @@ fn read_rows(
                     },
                 ),
                 None => {
-                    let position = state.scanner.as_ref().expect("a scan has a scanner").machine.position;
+                    let machine = &state.scanner.as_ref().expect("a scan has a scanner").machine;
+                    let position = machine.position;
                     let span = RowSpan {
                         line: state.line + count_lines(data, before, row_start.max(before)) + 1,
                         start: row_start,
                         end: row_end,
                     };
-                    state.line += count_lines(data, before, position);
+                    state.line += machine.lines - lines_before;
                     (position, span)
                 }
             };
@@ -1772,13 +1808,19 @@ fn read_rows(
                 // what the line has is still checked: its other errors are reported too
                 doomed_row = true;
             }
-            // (most values are ASCII, which needs no decoding to know it is UTF-8)
-            let invalid: Vec<usize> = (0..fields[base..].len())
-                .filter(|&f| {
-                    let text = &fields[base..][f].text;
-                    !text.is_ascii() && std::str::from_utf8(text).is_err()
-                })
-                .collect();
+            // (most lines are ASCII, which needs no decoding to know it is UTF-8; what removing escapes leaves of
+            // an ASCII line is ASCII too)
+            let ascii = data[span.start.min(position)..position.min(data.len())].is_ascii();
+            let invalid: Vec<usize> = if ascii {
+                Vec::new()
+            } else {
+                (0..fields[base..].len())
+                    .filter(|&f| {
+                        let text = &fields[base..][f].text;
+                        !text.is_ascii() && std::str::from_utf8(text).is_err()
+                    })
+                    .collect()
+            };
             if !invalid.is_empty() {
                 let message = "Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.";
                 if !ignore {
@@ -1999,6 +2041,16 @@ fn convert_column(strings: &Vector, count: usize, ty: &LogicalType, parsing: &Pa
     Ok(Some(result))
 }
 
+/// Whether [`convert_column`] leaves a value of `ty` as the cast from its text makes it.
+fn plain(ty: &LogicalType, parsing: &Parsing) -> bool {
+    match ty.id() {
+        LogicalTypeId::Date => parsing.date_format.is_none(),
+        LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => parsing.timestamp_format.is_none(),
+        LogicalTypeId::Bignum => false,
+        _ => !ty.is_numeric() || (parsing.thousands.is_none() && parsing.decimal_separator == b'.'),
+    }
+}
+
 /// Whether a row's value is one a column of `ty` can hold.
 fn value_fits(strings: &Vector, row: usize, ty: &LogicalType, parsing: &Parsing) -> bool {
     let value = strings.get_value(row);
@@ -2065,11 +2117,26 @@ fn typed_chunk(
             result.push(Vector::constant_null(ty.clone()));
             continue;
         }
+        let not_null = scan.force_not_null.get(index).copied().unwrap_or(false);
+        // a type parsed as a cast from VARCHAR parses the values where they are; where one doesn't parse, the
+        // cast from the strings below says which
+        if !not_null && plain(ty, &scan.parsing) {
+            let text = |row: usize| {
+                column
+                    .and_then(|c| rows.row(row).get(c))
+                    .filter(|field| !is_null(field, &scan.options, &file.dialect))
+                    .map(|field| &*field.text)
+            };
+            if let Some(typed) = parse_strings(ty, count, text) {
+                result.push(typed);
+                continue;
+            }
+        }
         let fields: Vec<_> = (0..count)
             .map(|row| column.and_then(|c| rows.row(row).get(c)))
             .collect();
-        let mut strings = varchar_vector(&fields, &scan.options, &file.dialect)?;
-        if scan.force_not_null.get(index).copied().unwrap_or(false) {
+        let mut strings = varchar_vector(&fields, &scan.options, &file.dialect);
+        if not_null {
             for row in 0..count {
                 if column.is_some() && strings.get_value(row).is_null() {
                     strings.set_value(row, &Value::varchar(""))?;
@@ -2605,13 +2672,13 @@ mod tests {
     use super::*;
 
     /// The starts of rows the state machine finds in `data`, every one of them.
-    fn machine_row_starts(data: &[u8], dialect: &Dialect) -> Option<Vec<usize>> {
+    fn machine_row_starts(data: &[u8], dialect: &Dialect, bytes_per_thread: usize) -> Option<Vec<usize>> {
         let mut starts = Vec::new();
         let mut ends = RowEnds {
             offset: 0,
             next: 0,
             size: data.len(),
-            bytes_per_thread: 1,
+            bytes_per_thread,
             carry_on: dialect.new_line == NewLine::CarryOn,
             starts: &mut starts,
             invalid: false,
@@ -2622,11 +2689,19 @@ mod tests {
 
     /// The starts of rows [`FastRowEnds`] finds in `data`, read in buffers of `buffer` bytes, and whether it went
     /// through all of it.
-    fn fast_row_starts(data: &[u8], dialect: &Dialect, buffer: usize) -> (Vec<usize>, bool) {
+    fn fast_row_starts(data: &[u8], dialect: &Dialect, buffer: usize, bytes_per_thread: usize) -> (Vec<usize>, bool) {
         let mut fast = FastRowEnds::new(dialect).expect("a plain dialect");
         let (mut starts, mut next) = (Vec::new(), 0);
         for (index, part) in data.chunks(buffer).enumerate() {
-            if !fast.scan(part, 0, index * buffer, data.len(), 1, &mut next, &mut starts) {
+            if !fast.scan(
+                part,
+                0,
+                index * buffer,
+                data.len(),
+                bytes_per_thread,
+                &mut next,
+                &mut starts,
+            ) {
                 return (starts, false);
             }
         }
@@ -2664,13 +2739,16 @@ mod tests {
                 strict: case % 4 < 2,
             };
             let buffer = 1 + (random() % 9) as usize;
-            let (fast, all) = fast_row_starts(&data, &dialect, buffer);
+            // parts of a row or of more than one: short of where the next can start, only quotes are looked at
+            let bytes_per_thread = 1 + (random() % 6) as usize;
+            let (fast, all) = fast_row_starts(&data, &dialect, buffer, bytes_per_thread);
             let text = String::from_utf8_lossy(&data);
             // what the state machine refuses is not plain
-            let Some(machine) = machine_row_starts(&data, &dialect) else {
+            let Some(machine) = machine_row_starts(&data, &dialect, bytes_per_thread) else {
                 assert!(
                     !all,
-                    "{text:?} in buffers of {buffer}, {dialect:?}: the state machine refuses it"
+                    "{text:?} in buffers of {buffer}, parts of {bytes_per_thread}, {dialect:?}: the state machine \
+                     refuses it"
                 );
                 continue;
             };
@@ -2704,10 +2782,10 @@ mod tests {
                 new_line,
                 ..dialect(b",")
             };
-            let machine = machine_row_starts(data, &dialect).expect("a valid file");
+            let machine = machine_row_starts(data, &dialect, 1).expect("a valid file");
             for buffer in 1..data.len() + 1 {
                 assert_eq!(
-                    fast_row_starts(data, &dialect, buffer),
+                    fast_row_starts(data, &dialect, buffer, 1),
                     (machine.clone(), true),
                     "buffers of {buffer}"
                 );
