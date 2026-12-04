@@ -226,6 +226,19 @@ Until then: cap result size with a setting, and return an error past it.
 - **Authentication, phase 1:** username + password via SCRAM-SHA-256 (what Postgres uses), with
   users in a config file holding salted hashes, never plain text. Phase 2: tokens (JWT/OIDC) for
   cloud deployments.
+- **Token logins (phase 240, `src/oidc.rs`):** with `[oidc]` (`issuer`, `audience`, `jwks_path`, `user_claim`,
+  `leeway_secs`), a Flight SQL client logs in with a JWT of its identity provider: in the handshake as `Authorization:
+  Bearer <jwt>` in place of Basic credentials, which gives a session token as before; or by sending the JWT as the
+  bearer token of every call, as ADBC's and the JDBC driver's token options do, whose first call opens a session for
+  it (on the `database` header, or the user's only database). The signature is checked with `ring` against the
+  provider's keys, a JWKS document saved as a file; RS256/384/512 and ES256/384 only, so `none` and HMAC tokens are
+  refused. Then `iss` must be the issuer, `aud` hold the audience, `exp` be in the future and `nbf` past (each within
+  `leeway_secs`), and `user_claim` (`sub` by default) name one of `[[users]]`, whose `databases` still say what it
+  may open; such a user may have no password, and then no password logs it in. A token whose key id the file lacks
+  makes the server read the file again, at most every 10 s, so a rotated key is taken without a restart. A session
+  opened by a JWT ends at the first call after the token expires. Failed token logins are logged and audited with
+  why. Not yet: fetching the keys from the provider's `jwks_uri` (it needs an HTTPS client), and token logins over
+  the Postgres protocol (it needs cleartext password authentication, carrying the token, in place of SCRAM).
 - **TLS:** `rustls`, required by default; plain TCP only with an explicit flag for local use.
 - **Tenancy:** one database file per tenant, picked by the `database` field of the Postgres
   startup message, under one data directory. A user is allowed only the databases the config lists.
@@ -345,7 +358,7 @@ Each one goes on its own branch and is useful without the server:
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
 | 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
-| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238) |
+| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240) |
 | 4 | Object storage (separate design, see §9) |
 
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets

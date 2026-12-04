@@ -264,6 +264,20 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 impl Flight {
     /// The user of `Basic` credentials, if the password is theirs.
     fn check_login(&self, metadata: &MetadataMap) -> Result<String, Status> {
+        if let Some(token) = header(metadata, "authorization").and_then(|value| value.strip_prefix("Bearer "))
+            && let Some(verifier) = &self.server.oidc
+            && crate::oidc::looks_like_jwt(token)
+        {
+            let name = verifier
+                .user(token)
+                .map_err(|reason| Status::unauthenticated(format!("bearer token refused: {reason}")))?;
+            if self.server.config.user(&name).is_none() {
+                return Err(Status::unauthenticated(format!(
+                    "bearer token refused: {name:?} is not one of the server's users"
+                )));
+            }
+            return Ok(name);
+        }
         let refused = || Status::unauthenticated("wrong user name or password");
         let credentials = header(metadata, "authorization")
             .and_then(|value| value.strip_prefix("Basic "))
@@ -272,6 +286,9 @@ impl Flight {
             .ok_or_else(|| Status::unauthenticated("log in with Basic credentials"))?;
         let (name, password) = credentials.split_once(':').ok_or_else(refused)?;
         let user = self.server.config.user(name).ok_or_else(refused)?;
+        if !user.has_password() {
+            return Err(refused());
+        }
         let (Some(salt), Some(stored)) = (
             crate::config::from_hex(&user.salt),
             crate::config::from_hex(&user.salted_password),
@@ -287,16 +304,186 @@ impl Flight {
     }
 
     /// The session of the call's bearer token. Closes the sessions idle too long first.
-    fn session(&self, metadata: &MetadataMap) -> Result<Arc<FlightSession>, Status> {
+    /// The session of the call's bearer token: a session token the handshake gave, or, with `[oidc]`, a JWT, whose
+    /// first call opens a session for it as a handshake would. A JWT's session lasts while the token is valid.
+    /// Closes the sessions idle too long first.
+    async fn session<T>(&self, request: &Request<T>) -> Result<Arc<FlightSession>, Status> {
         self.close_idle();
+        let metadata = request.metadata();
         let token = header(metadata, "authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| Status::unauthenticated("no session: log in with the handshake first"))?;
-        let session = crate::lock(&self.server.flight_sessions)
-            .get(token)
-            .cloned()
-            .ok_or_else(|| Status::unauthenticated("no such session, or it was closed: log in again"))?;
+        let found = crate::lock(&self.server.flight_sessions).get(token).cloned();
+        let jwt = self.server.oidc.is_some() && crate::oidc::looks_like_jwt(token);
+        let session = match found {
+            Some(session) => {
+                if jwt {
+                    // a token that has expired since ends its session
+                    let verifier = self.server.oidc.as_ref().expect("jwt");
+                    if let Err(reason) = verifier.user(token) {
+                        crate::lock(&self.server.flight_sessions).remove(token);
+                        return Err(Status::unauthenticated(format!(
+                            "the bearer token is no longer valid: {reason}"
+                        )));
+                    }
+                }
+                session
+            }
+            None if jwt => {
+                let name = self.login(request)?;
+                self.open_session(name, request, token.to_string()).await?
+            }
+            None => {
+                return Err(Status::unauthenticated(
+                    "no such session, or it was closed: log in again",
+                ));
+            }
+        };
         session.touch();
+        Ok(session)
+    }
+
+    /// The user a call logs in: its Basic credentials, or its JWT with `[oidc]`. A login refused is logged and
+    /// audited.
+    fn login<T>(&self, request: &Request<T>) -> Result<String, Status> {
+        let metadata = request.metadata();
+        self.check_login(metadata).inspect_err(|error| {
+            let client = client_address(request);
+            tracing::warn!(target: "pintail_server::login", client = %client, reason = %error.message(), "login failed");
+            let user = basic_user(metadata);
+            self.server
+                .audit_login("flight", &client, user.as_deref(), None, None, Login::Failed, Some(error.message()));
+        })
+    }
+
+    /// Opens a session of user `name` (logged in already) on the database the call names, or the user's only one,
+    /// under `token`, the bearer token its calls send.
+    async fn open_session<T>(
+        &self,
+        name: String,
+        request: &Request<T>,
+        token: String,
+    ) -> Result<Arc<FlightSession>, Status> {
+        let metadata = request.metadata();
+        let client = client_address(request);
+        let user = self.server.config.user(&name).expect("checked");
+        let database = match header(metadata, "database") {
+            Some(database) => database.to_string(),
+            None => match user.databases.as_slice() {
+                [only] if only != "*" => only.clone(),
+                _ => return Err(Status::invalid_argument("say which database in a `database` header")),
+            },
+        };
+        if !crate::config::valid_database_name(&database) || !user.may_open(&database) {
+            tracing::warn!(
+                target: "pintail_server::login", client = %client, user = %name, database = %database, "login failed"
+            );
+            let reason = "the user may not open the database";
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Failed,
+                Some(reason),
+            );
+            return Err(Status::permission_denied(format!(
+                "user {name:?} may not open database {database:?}"
+            )));
+        }
+        if *self.server.stopping.borrow() {
+            return Err(Status::unavailable("the server is stopping"));
+        }
+        let Ok(slot) = self.server.connections.clone().try_acquire_owned() else {
+            self.server.metrics.refused(Refusal::TooMany);
+            tracing::warn!(target: "pintail_server::session", client = %client, "client refused: max_connections reached");
+            let reason = "max_connections reached";
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Refused,
+                Some(reason),
+            );
+            return Err(Status::resource_exhausted(
+                "too many sessions: limits.max_connections reached",
+            ));
+        };
+        let Ok(tenant_slot) = self.server.tenant_connection(&database) else {
+            self.server.metrics.refused(Refusal::TooMany);
+            tracing::warn!(
+                target: "pintail_server::session", client = %client, database = %database,
+                "client refused: the database's max_connections reached"
+            );
+            let reason = Some("the database's max_connections reached");
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Refused,
+                reason,
+            );
+            return Err(Status::resource_exhausted(format!(
+                "too many sessions of database {database:?}: tenants.{database}.max_connections reached"
+            )));
+        };
+        let permit = self
+            .server
+            .query_permit(&database)
+            .await
+            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
+        let server = self.server.clone();
+        let opening = database.clone();
+        let connection = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            server.database(&opening)?.connect()
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(|error| status(&error))?;
+        let session = Arc::new(FlightSession {
+            who: Who {
+                protocol: "flight",
+                session: self.next_session.fetch_add(1, Ordering::Relaxed),
+                user: name,
+                database,
+                client,
+                audit: self.server.audit.clone(),
+            },
+            interrupt: connection.interrupt_handle(),
+            connection: Mutex::new(connection),
+            last_used: AtomicU64::new(0),
+            opened: Instant::now(),
+            statements: AtomicU64::new(0),
+            prepared: Mutex::default(),
+            next_handle: AtomicU64::new(1),
+            transaction: Mutex::default(),
+            running: Mutex::default(),
+            ran: Mutex::default(),
+            _slot: slot,
+            _tenant_slot: tenant_slot,
+        });
+        tracing::info!(
+            target: "pintail_server::session",
+            session = session.who.session, user = %session.who.user, database = %session.who.database,
+            client = %session.who.client, protocol = "flight", "session opened"
+        );
+        let who = &session.who;
+        self.server.audit_login(
+            "flight",
+            &who.client,
+            Some(&who.user),
+            Some(&who.database),
+            Some(who.session),
+            Login::Ok,
+            None,
+        );
+        crate::lock(&self.server.flight_sessions).insert(token, session.clone());
         Ok(session)
     }
 
@@ -360,8 +547,8 @@ impl Flight {
         ))
     }
 
-    fn cancel_flight_info(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
-        let session = self.session(request.metadata())?;
+    async fn cancel_flight_info(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(&request).await?;
         let cancel = CancelFlightInfoRequest::decode(request.into_inner().body)
             .map_err(|_| Status::invalid_argument("a CancelFlightInfo that is no CancelFlightInfoRequest"))?;
         let info = cancel
@@ -375,7 +562,7 @@ impl Flight {
 
     /// Runs `USE` for the `catalog` and `schema` asked for; an option it can't set is named in the result.
     async fn set_session_options(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let asked = options::SetSessionOptionsRequest::decode(request.into_inner().body)
             .map_err(|_| Status::invalid_argument("a SetSessionOptions that is no SetSessionOptionsRequest"))?;
         let refused = run(self.server.clone(), session, move |connection| {
@@ -401,7 +588,7 @@ impl Flight {
     }
 
     async fn get_session_options(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         options::GetSessionOptionsRequest::decode(request.into_inner().body)
             .map_err(|_| Status::invalid_argument("a GetSessionOptions that is no GetSessionOptionsRequest"))?;
         let current = run(self.server.clone(), session, |connection| {
@@ -420,8 +607,8 @@ impl Flight {
 
     /// Ends the session: its token stops working at once, and its connection (and any transaction it has open,
     /// rolled back) closes when the query it runs, if one, ends.
-    fn close_session(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
-        let session = self.session(request.metadata())?;
+    async fn close_session(&self, request: Request<Action>) -> Result<Vec<u8>, Status> {
+        let session = self.session(&request).await?;
         options::CloseSessionRequest::decode(request.into_inner().body)
             .map_err(|_| Status::invalid_argument("a CloseSession that is no CloseSessionRequest"))?;
         crate::lock(&self.server.flight_sessions).retain(|_, other| !Arc::ptr_eq(other, &session));
@@ -767,6 +954,13 @@ fn changed_rows(properties: Option<pintail::StatementProperties>, result: &pinta
     }
 }
 
+/// The address of the client of a call.
+fn client_address<T>(request: &Request<T>) -> String {
+    request
+        .remote_addr()
+        .map_or_else(|| "unknown".to_string(), |address| address.to_string())
+}
+
 /// The user name of a call's Basic credentials, without its password: for the audit line of a failed login.
 fn basic_user(metadata: &MetadataMap) -> Option<String> {
     let encoded = header(metadata, "authorization")?.strip_prefix("Basic ")?;
@@ -996,138 +1190,12 @@ impl FlightSqlService for Flight {
         &self,
         request: Request<Streaming<HandshakeRequest>>,
     ) -> Result<Response<Stream_<HandshakeResponse>>, Status> {
-        let client = request
-            .remote_addr()
-            .map_or_else(|| "unknown".to_string(), |address| address.to_string());
-        let metadata = request.metadata();
-        let name = self.check_login(metadata).inspect_err(|error| {
-            tracing::warn!(target: "pintail_server::login", client = %client, reason = %error.message(), "login failed");
-            let user = basic_user(metadata);
-            self.server
-                .audit_login("flight", &client, user.as_deref(), None, None, Login::Failed, Some(error.message()));
-        })?;
-        let user = self.server.config.user(&name).expect("checked");
-        let database = match header(metadata, "database") {
-            Some(database) => database.to_string(),
-            None => match user.databases.as_slice() {
-                [only] if only != "*" => only.clone(),
-                _ => return Err(Status::invalid_argument("say which database in a `database` header")),
-            },
-        };
-        if !crate::config::valid_database_name(&database) || !user.may_open(&database) {
-            tracing::warn!(
-                target: "pintail_server::login", client = %client, user = %name, database = %database, "login failed"
-            );
-            let reason = "the user may not open the database";
-            self.server.audit_login(
-                "flight",
-                &client,
-                Some(&name),
-                Some(&database),
-                None,
-                Login::Failed,
-                Some(reason),
-            );
-            return Err(Status::permission_denied(format!(
-                "user {name:?} may not open database {database:?}"
-            )));
-        }
-        if *self.server.stopping.borrow() {
-            return Err(Status::unavailable("the server is stopping"));
-        }
-        let Ok(slot) = self.server.connections.clone().try_acquire_owned() else {
-            self.server.metrics.refused(Refusal::TooMany);
-            tracing::warn!(target: "pintail_server::session", client = %client, "client refused: max_connections reached");
-            let reason = "max_connections reached";
-            self.server.audit_login(
-                "flight",
-                &client,
-                Some(&name),
-                Some(&database),
-                None,
-                Login::Refused,
-                Some(reason),
-            );
-            return Err(Status::resource_exhausted(
-                "too many sessions: limits.max_connections reached",
-            ));
-        };
-        let Ok(tenant_slot) = self.server.tenant_connection(&database) else {
-            self.server.metrics.refused(Refusal::TooMany);
-            tracing::warn!(
-                target: "pintail_server::session", client = %client, database = %database,
-                "client refused: the database's max_connections reached"
-            );
-            let reason = Some("the database's max_connections reached");
-            self.server.audit_login(
-                "flight",
-                &client,
-                Some(&name),
-                Some(&database),
-                None,
-                Login::Refused,
-                reason,
-            );
-            return Err(Status::resource_exhausted(format!(
-                "too many sessions of database {database:?}: tenants.{database}.max_connections reached"
-            )));
-        };
-        let permit = self
-            .server
-            .query_permit(&database)
-            .await
-            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
-        let server = self.server.clone();
-        let opening = database.clone();
-        let connection = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            server.database(&opening)?.connect()
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(|error| status(&error))?;
+        let name = self.login(&request)?;
         let mut token = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
             .map_err(|_| Status::internal("no randomness for a session token"))?;
         let token = crate::config::to_hex(&token);
-        let session = Arc::new(FlightSession {
-            who: Who {
-                protocol: "flight",
-                session: self.next_session.fetch_add(1, Ordering::Relaxed),
-                user: name,
-                database,
-                client,
-                audit: self.server.audit.clone(),
-            },
-            interrupt: connection.interrupt_handle(),
-            connection: Mutex::new(connection),
-            last_used: AtomicU64::new(0),
-            opened: Instant::now(),
-            statements: AtomicU64::new(0),
-            prepared: Mutex::default(),
-            next_handle: AtomicU64::new(1),
-            transaction: Mutex::default(),
-            running: Mutex::default(),
-            ran: Mutex::default(),
-            _slot: slot,
-            _tenant_slot: tenant_slot,
-        });
-        tracing::info!(
-            target: "pintail_server::session",
-            session = session.who.session, user = %session.who.user, database = %session.who.database,
-            client = %session.who.client, protocol = "flight", "session opened"
-        );
-        let who = &session.who;
-        self.server.audit_login(
-            "flight",
-            &who.client,
-            Some(&who.user),
-            Some(&who.database),
-            Some(who.session),
-            Login::Ok,
-            None,
-        );
-        crate::lock(&self.server.flight_sessions).insert(token.clone(), session);
+        self.open_session(name, &request, token.clone()).await?;
         let answer = HandshakeResponse {
             protocol_version: 0,
             payload: token.clone().into(),
@@ -1146,7 +1214,7 @@ impl FlightSqlService for Flight {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let checking = session.clone();
         let planned = query.clone();
         let plan = run(
@@ -1186,7 +1254,7 @@ impl FlightSqlService for Flight {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         if let Some(handle) = ran_handle(&ticket.statement_handle) {
             let batches = crate::lock(&session.ran)
                 .remove(&handle)
@@ -1217,7 +1285,7 @@ impl FlightSqlService for Flight {
         update: CommandStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = update.query;
         let logged = sql.clone();
         self.update(
@@ -1238,7 +1306,7 @@ impl FlightSqlService for Flight {
         query: ActionCreatePreparedStatementRequest,
         request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = query.query;
         let transaction = query.transaction_id;
         let checking = session.clone();
@@ -1292,7 +1360,7 @@ impl FlightSqlService for Flight {
         query: ActionClosePreparedStatementRequest,
         request: Request<Action>,
     ) -> Result<(), Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         crate::lock(&session.prepared).remove(query.prepared_statement_handle.as_ref());
         Ok(())
     }
@@ -1302,7 +1370,7 @@ impl FlightSqlService for Flight {
         query: CommandPreparedStatementQuery,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<DoPutPreparedStatementResult, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
         // the values of a query, or the rows of an update that comes next (clients bind both this way)
         let rows = parameter_rows(request.into_inner(), prepared.statement.parameter_names().len()).await?;
@@ -1317,7 +1385,7 @@ impl FlightSqlService for Flight {
         query: CommandPreparedStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
         session.check_transaction(&prepared.transaction)?;
         match plan(&prepared.statement) {
@@ -1349,7 +1417,7 @@ impl FlightSqlService for Flight {
         query: CommandPreparedStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
         let mut rows = crate::lock(&prepared.parameters).clone();
         // a query runs with one row of values; more would be more results, which one ticket can't give
@@ -1374,7 +1442,7 @@ impl FlightSqlService for Flight {
         query: CommandPreparedStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let prepared = session.prepared(&query.prepared_statement_handle)?;
         let mut rows = parameter_rows(request.into_inner(), prepared.statement.parameter_names().len()).await?;
         if rows.is_empty() {
@@ -1408,7 +1476,7 @@ impl FlightSqlService for Flight {
         query: CommandGetSqlInfo,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let schema = self.sql_info.schema();
         info(&query.as_any(), &schema, request.into_inner())
     }
@@ -1418,7 +1486,7 @@ impl FlightSqlService for Flight {
         query: CommandGetSqlInfo,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let batch = query.into_builder(&self.sql_info).build().map_err(arrow_status)?;
         Ok(one_batch(batch))
     }
@@ -1428,7 +1496,7 @@ impl FlightSqlService for Flight {
         query: CommandGetCatalogs,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let schema = query.into_builder().schema();
         info(&query.as_any(), &schema, request.into_inner())
     }
@@ -1438,7 +1506,7 @@ impl FlightSqlService for Flight {
         query: CommandGetCatalogs,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let rows = self.rows(session, CATALOGS).await?;
         let mut builder = query.into_builder();
         for row in rows {
@@ -1452,7 +1520,7 @@ impl FlightSqlService for Flight {
         query: CommandGetDbSchemas,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let schema = query.clone().into_builder().schema();
         info(&query.as_any(), &schema, request.into_inner())
     }
@@ -1462,7 +1530,7 @@ impl FlightSqlService for Flight {
         query: CommandGetDbSchemas,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let rows = self.rows(session, SCHEMAS).await?;
         let mut builder = query.into_builder();
         for row in rows {
@@ -1476,7 +1544,7 @@ impl FlightSqlService for Flight {
         query: CommandGetTables,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let schema = query.clone().into_builder().schema();
         info(&query.as_any(), &schema, request.into_inner())
     }
@@ -1486,7 +1554,7 @@ impl FlightSqlService for Flight {
         query: CommandGetTables,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let include_schema = query.include_schema;
         let tables = run(self.server.clone(), session, move |connection| -> pintail::Result<_> {
             let result = connection.query(TABLES)?;
@@ -1522,7 +1590,7 @@ impl FlightSqlService for Flight {
         query: CommandGetTableTypes,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let schema = query.into_builder().schema();
         info(&query.as_any(), &schema, request.into_inner())
     }
@@ -1532,7 +1600,7 @@ impl FlightSqlService for Flight {
         query: CommandGetTableTypes,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let mut builder = query.into_builder();
         for table_type in TABLE_TYPES {
             builder.append(table_type);
@@ -1545,7 +1613,7 @@ impl FlightSqlService for Flight {
         query: CommandGetPrimaryKeys,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         info(
             &query.as_any(),
             &flight_catalog::primary_keys_schema(),
@@ -1558,7 +1626,7 @@ impl FlightSqlService for Flight {
         query: CommandGetPrimaryKeys,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = flight_catalog::primary_keys(query.catalog.as_deref(), query.db_schema.as_deref(), &query.table);
         self.key_batch(session, sql, flight_catalog::primary_keys_schema())
             .await
@@ -1569,7 +1637,7 @@ impl FlightSqlService for Flight {
         query: CommandGetImportedKeys,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         info(
             &query.as_any(),
             &flight_catalog::foreign_keys_schema(),
@@ -1582,7 +1650,7 @@ impl FlightSqlService for Flight {
         query: CommandGetImportedKeys,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = flight_catalog::foreign_keys(KeySide::Imported {
             catalog: query.catalog.as_deref(),
             schema: query.db_schema.as_deref(),
@@ -1597,7 +1665,7 @@ impl FlightSqlService for Flight {
         query: CommandGetExportedKeys,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         info(
             &query.as_any(),
             &flight_catalog::foreign_keys_schema(),
@@ -1610,7 +1678,7 @@ impl FlightSqlService for Flight {
         query: CommandGetExportedKeys,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = flight_catalog::foreign_keys(KeySide::Exported {
             catalog: query.catalog.as_deref(),
             schema: query.db_schema.as_deref(),
@@ -1625,7 +1693,7 @@ impl FlightSqlService for Flight {
         query: CommandGetCrossReference,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         info(
             &query.as_any(),
             &flight_catalog::foreign_keys_schema(),
@@ -1638,7 +1706,7 @@ impl FlightSqlService for Flight {
         query: CommandGetCrossReference,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = flight_catalog::foreign_keys(KeySide::Cross {
             pk: (
                 query.pk_catalog.as_deref(),
@@ -1660,7 +1728,7 @@ impl FlightSqlService for Flight {
         query: CommandGetXdbcTypeInfo,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         info(&query.as_any(), &self.xdbc_types.schema(), request.into_inner())
     }
 
@@ -1669,7 +1737,7 @@ impl FlightSqlService for Flight {
         query: CommandGetXdbcTypeInfo,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        self.session(request.metadata())?;
+        self.session(&request).await?;
         let batch = query.into_builder(&self.xdbc_types).build().map_err(arrow_status)?;
         Ok(one_batch(batch))
     }
@@ -1679,7 +1747,7 @@ impl FlightSqlService for Flight {
         ingest: CommandStatementIngest,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         if let Some(option) = ingest.options.keys().next() {
             return Err(Status::invalid_argument(format!("no such ingest option: {option:?}")));
         }
@@ -1739,7 +1807,7 @@ impl FlightSqlService for Flight {
         _query: ActionBeginTransactionRequest,
         request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let flight = self.clone();
         let opening = session.clone();
         run(self.server.clone(), session, move |connection| {
@@ -1762,7 +1830,7 @@ impl FlightSqlService for Flight {
         query: ActionEndTransactionRequest,
         request: Request<Action>,
     ) -> Result<(), Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let sql = match EndTransaction::try_from(query.action) {
             Ok(EndTransaction::Commit) => "COMMIT",
             Ok(EndTransaction::Rollback) => "ROLLBACK",
@@ -1793,7 +1861,7 @@ impl FlightSqlService for Flight {
         query: ActionCancelQueryRequest,
         request: Request<Action>,
     ) -> Result<ActionCancelQueryResult, Status> {
-        let session = self.session(request.metadata())?;
+        let session = self.session(&request).await?;
         let info = FlightInfo::decode(query.info)
             .map_err(|_| Status::invalid_argument("a CancelQuery whose info is no FlightInfo"))?;
         // `CancelResult` (which the crate does not export) numbers its answers as `CancelStatus` does
@@ -1807,10 +1875,10 @@ impl FlightSqlService for Flight {
         request: Request<Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
         let body = match request.get_ref().r#type.as_str() {
-            CANCEL_FLIGHT_INFO => self.cancel_flight_info(request)?,
+            CANCEL_FLIGHT_INFO => self.cancel_flight_info(request).await?,
             options::SET_SESSION_OPTIONS => self.set_session_options(request).await?,
             options::GET_SESSION_OPTIONS => self.get_session_options(request).await?,
-            options::CLOSE_SESSION => self.close_session(request)?,
+            options::CLOSE_SESSION => self.close_session(request).await?,
             other => return Err(Status::invalid_argument(format!("no such action: {other:?}"))),
         };
         let result = arrow_flight::Result { body: body.into() };

@@ -18,6 +18,7 @@ mod flight_session_options;
 mod flight_sql_info;
 pub mod http;
 pub mod metrics;
+mod oidc;
 mod pgtypes;
 mod session;
 mod tls;
@@ -75,6 +76,8 @@ pub struct Server {
     flight_sessions: Mutex<HashMap<String, Arc<flight::FlightSession>>>,
     /// the audit log of `config.audit`
     audit: Option<Arc<audit::AuditLog>>,
+    /// the token logins of `config.oidc`
+    oidc: Option<oidc::Verifier>,
     /// the quotas of `config.tenants` that hold sessions and queries, by database
     tenants: HashMap<String, TenantSlots>,
 }
@@ -148,6 +151,7 @@ impl Server {
             .map(audit::AuditLog::open)
             .transpose()?
             .map(Arc::new);
+        let oidc = config.oidc.as_ref().map(oidc::Verifier::new).transpose()?;
         let semaphore = |permits: Option<usize>| permits.map(|permits| Arc::new(Semaphore::new(permits)));
         let tenants = config
             .tenants
@@ -174,6 +178,7 @@ impl Server {
             backup_interrupt: Mutex::default(),
             flight_sessions: Mutex::default(),
             audit,
+            oidc,
             tenants,
             config,
         }))
@@ -551,6 +556,9 @@ impl AuthSource for Users {
                 "42501",
                 format!("permission denied for database \"{database}\""),
             ));
+        }
+        if !user.has_password() {
+            return Err(fail());
         }
         let salt = config::from_hex(&user.salt).ok_or_else(fail)?;
         let salted = config::from_hex(&user.salted_password).ok_or_else(fail)?;

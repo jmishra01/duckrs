@@ -29,6 +29,7 @@ fn test_config() -> Config {
         backup: None,
         audit: None,
         tenants: Default::default(),
+        oidc: None,
         flight: None,
         users: vec![User {
             name: "alice".into(),

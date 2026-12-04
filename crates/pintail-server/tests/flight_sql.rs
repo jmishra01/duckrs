@@ -31,6 +31,7 @@ fn config() -> Config {
         backup: None,
         audit: None,
         tenants: Default::default(),
+        oidc: None,
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
@@ -1833,4 +1834,148 @@ async fn a_tenants_session_quota_holds_for_flight_logins() {
     };
     let _: Vec<_> = first.do_action(close).await.unwrap().try_collect().await.unwrap();
     logged_in(address).await;
+}
+
+/// An ES256 key of a test identity provider, its JWKS document, and JWTs it signs.
+struct Provider {
+    key: ring::signature::EcdsaKeyPair,
+}
+
+impl Provider {
+    fn new() -> (Self, String) {
+        use base64::Engine;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let random = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &random).unwrap();
+        let point = key.public_key().as_ref().to_vec();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let jwks = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "k1",
+            "x": b64.encode(&point[1..33]), "y": b64.encode(&point[33..65])}]});
+        (Provider { key }, jwks.to_string())
+    }
+
+    /// A token for `email`, valid for `seconds` more.
+    fn token(&self, email: &str, seconds: i64) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + seconds,
+                                        "email": email});
+        let header = serde_json::json!({"alg": "ES256", "kid": "k1"});
+        let message = format!("{}.{}", b64.encode(header.to_string()), b64.encode(claims.to_string()));
+        let signature = self
+            .key
+            .sign(&ring::rand::SystemRandom::new(), message.as_bytes())
+            .unwrap();
+        format!("{message}.{}", b64.encode(signature.as_ref()))
+    }
+}
+
+/// With `[oidc]`, a client logs in with a JWT: in the handshake, or by sending it as the bearer token of every call
+/// (as ADBC's and JDBC's token options do), whose first call opens its session. The token's claim names one of
+/// `[[users]]`, who may have no password. A session of a JWT ends when the token expires.
+#[tokio::test]
+async fn jwts_of_the_identity_provider_log_users_in() {
+    let (provider, jwks) = Provider::new();
+    let jwks_path = std::env::temp_dir().join(format!("pintail-flight-jwks-{}.json", std::process::id()));
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: jwks_path.clone(),
+        user_claim: "email".into(),
+        leeway_secs: 0,
+    });
+    config.users.push(User {
+        name: "carol@example.com".into(),
+        salt: String::new(),
+        salted_password: String::new(),
+        databases: vec!["sales".into()],
+    });
+    config.check().unwrap();
+    let (_server, address) = start(config).await;
+
+    // the handshake takes a JWT in place of Basic credentials, and gives a session token
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut raw = arrow_flight::flight_service_client::FlightServiceClient::new(channel.clone());
+    let mut request = tonic::Request::new(futures::stream::iter([arrow_flight::HandshakeRequest::default()]));
+    let bearer = format!("Bearer {}", provider.token("carol@example.com", 300));
+    request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+    let response = raw.handshake(request).await.unwrap();
+    let session = response
+        .metadata()
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut carol = FlightSqlServiceClient::new(channel);
+    carol.set_token(session.strip_prefix("Bearer ").unwrap().to_string());
+    assert_eq!(scalar(&mut carol, "SELECT 1").await.unwrap(), "1");
+
+    // or every call sends the JWT, and the first opens the session
+    let mut by_token = client(address).await;
+    by_token.set_token(provider.token("carol@example.com", 300));
+    assert_eq!(
+        scalar(&mut by_token, "CREATE TABLE t AS SELECT 5 AS n").await.unwrap(),
+        "1"
+    );
+    assert_eq!(
+        scalar(&mut by_token, "SELECT n FROM t").await.unwrap(),
+        "5",
+        "the same session"
+    );
+
+    // refused: a token for a user the server doesn't know, an expired one, a forged one, a password for carol
+    let refused = async |token: String| {
+        let mut client = client(address).await;
+        client.set_token(token);
+        scalar(&mut client, "SELECT 1").await.unwrap_err()
+    };
+    assert!(
+        refused(provider.token("mallory@example.com", 300))
+            .await
+            .contains("not one of the server's users")
+    );
+    assert!(
+        refused(provider.token("carol@example.com", -120))
+            .await
+            .contains("expired")
+    );
+    let (other, _) = Provider::new();
+    assert!(
+        refused(other.token("carol@example.com", 300))
+            .await
+            .contains("signature")
+    );
+    let error = client(address)
+        .await
+        .handshake("carol@example.com", "")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("wrong user name or password"), "{error}");
+    // a password still logs alice in
+    let mut alice = logged_in(address).await;
+    assert_eq!(scalar(&mut alice, "SELECT 2").await.unwrap(), "2");
+
+    // a session of a token that expires ends with it
+    let mut brief = client(address).await;
+    brief.set_token(provider.token("carol@example.com", 2));
+    assert_eq!(scalar(&mut brief, "SELECT 3").await.unwrap(), "3");
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    let error = scalar(&mut brief, "SELECT 4").await.unwrap_err();
+    assert!(
+        error.contains("no longer valid") && error.contains("expired"),
+        "{error}"
+    );
+    std::fs::remove_file(jwks_path).unwrap();
 }
