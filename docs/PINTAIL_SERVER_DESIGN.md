@@ -126,7 +126,9 @@ certificate):
   escapes the name patterns (Arrow's LIKE matches them); full outer joins, every kind of subquery, UNION and UNION
   ALL, GROUP BY of columns not selected; snapshot isolation reported as repeatable read, DDL inside transactions, no
   savepoints; results forward only and read only; no length limits, and `max_connections` as the connection limit.
-  Not given: `SqlSupportsConvert` (which casts there are).
+  Since phase 221 `SqlSupportsConvert` gives, for each JDBC type, those it casts to: each cast between their engine
+  types is tried once, at start, on a value, and one the engine answers with "Unimplemented type for cast" (as C++
+  does, when it runs the cast) is left out. A test pins those refusals to C++ DuckDB 2.0.1's 97.
 - **Keys and types (phase 207):** `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys` and `GetCrossReference`
   from `duckdb_constraints()`, one row per key column with its position, the referenced primary or unique key by
   name, and `NO_ACTION` as the update and delete rule (DuckDB's foreign keys take no actions). `GetXdbcTypeInfo`
@@ -276,7 +278,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

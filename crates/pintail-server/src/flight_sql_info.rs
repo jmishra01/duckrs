@@ -1,15 +1,16 @@
 //! What the Flight SQL server says of itself and of its SQL in `GetSqlInfo`: the values ADBC's `GetInfo` and the
 //! Flight SQL JDBC driver's `DatabaseMetaData` read. Keywords and function names come from the engine
-//! (`duckdb_keywords()`, `duckdb_functions()`), so the lists name only what it has; the rest is how the engine's SQL
-//! behaves with its default settings.
+//! (`duckdb_keywords()`, `duckdb_functions()`), so the lists name only what it has, and so do the conversions
+//! `SqlSupportsConvert` gives (each cast tried on the engine, phase 221); the rest is how the engine's SQL behaves with
+//! its default settings.
 
 use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder};
 use arrow_flight::sql::{
     SqlInfo, SqlNullOrdering, SqlOuterJoinsSupportLevel, SqlSupportedCaseSensitivity, SqlSupportedElementActions,
     SqlSupportedGroupBy, SqlSupportedResultSetConcurrency, SqlSupportedResultSetType, SqlSupportedSubqueries,
-    SqlSupportedTransaction, SqlSupportedUnions, SqlTransactionIsolationLevel, SupportedSqlGrammar,
+    SqlSupportedTransaction, SqlSupportedUnions, SqlSupportsConvert, SqlTransactionIsolationLevel, SupportedSqlGrammar,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The functions JDBC's escape syntax names (`{fn ...}`, the Open Group CLI list), by `DatabaseMetaData` group; a
 /// group lists those of them the engine has.
@@ -74,7 +75,8 @@ fn have(group: &[&str], functions: &BTreeSet<String>) -> Vec<String> {
 
 /// What `GetSqlInfo` answers, for a server that takes `max_connections` sessions.
 pub(crate) fn sql_info(max_connections: usize) -> Result<SqlInfoData, String> {
-    let (keywords, functions) = engine_names().map_err(|error| format!("flight: {error}"))?;
+    let engine = Engine::read().map_err(|error| format!("flight: {error}"))?;
+    let (keywords, functions) = (engine.keywords, engine.functions);
     let mut info = SqlInfoDataBuilder::new();
 
     // the server
@@ -127,6 +129,7 @@ pub(crate) fn sql_info(max_connections: usize) -> Result<SqlInfoData, String> {
     // the SQL
     info.append(SqlInfo::SqlSupportsColumnAliasing, true);
     info.append(SqlInfo::SqlNullPlusNullIsNull, true);
+    info.append(SqlInfo::SqlSupportsConvert, engine.convert);
     info.append(SqlInfo::SqlSupportsTableCorrelationNames, true);
     info.append(SqlInfo::SqlSupportsDifferentTableCorrelationNames, false);
     info.append(SqlInfo::SqlSupportsExpressionsInOrderBy, true);
@@ -233,21 +236,97 @@ pub(crate) fn sql_info(max_connections: usize) -> Result<SqlInfoData, String> {
     info.build().map_err(|error| error.to_string())
 }
 
-/// The engine's keywords (upper case) and the names of its scalar functions and macros, read from a database of
-/// its own: what every session's connection has before any extension or macro of its own.
-fn engine_names() -> pintail::Result<(Vec<String>, BTreeSet<String>)> {
-    let database = pintail::Database::open_in_memory()?;
-    let mut connection = database.connect()?;
-    let mut names = |sql: &str| -> pintail::Result<Vec<String>> {
-        let result = connection.query(sql)?;
-        Ok((0..result.row_count())
-            .filter_map(|row| result.value(0, row).try_to_string().ok())
-            .collect())
-    };
-    let keywords = names("SELECT DISTINCT upper(keyword_name) AS k FROM duckdb_keywords() ORDER BY k")?;
-    let functions =
-        names("SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type IN ('scalar', 'macro')")?;
-    Ok((keywords, functions.into_iter().collect()))
+/// The JDBC types `SqlSupportsConvert` speaks of, each with the engine type it stands for and a value of it to cast.
+const CONVERT: &[(SqlSupportsConvert, &str, &str)] = &[
+    (SqlSupportsConvert::SqlConvertBigint, "BIGINT", "1"),
+    (SqlSupportsConvert::SqlConvertBinary, "BLOB", "'\\x01'"),
+    (SqlSupportsConvert::SqlConvertBit, "BOOLEAN", "true"),
+    (SqlSupportsConvert::SqlConvertChar, "VARCHAR", "'1'"),
+    (SqlSupportsConvert::SqlConvertDate, "DATE", "'2020-01-02'"),
+    (SqlSupportsConvert::SqlConvertDecimal, "DECIMAL(18, 3)", "1.5"),
+    (SqlSupportsConvert::SqlConvertFloat, "DOUBLE", "1.5"),
+    (SqlSupportsConvert::SqlConvertInteger, "INTEGER", "1"),
+    (SqlSupportsConvert::SqlConvertIntervalDayTime, "INTERVAL", "'1 day'"),
+    (SqlSupportsConvert::SqlConvertIntervalYearMonth, "INTERVAL", "'1 month'"),
+    (SqlSupportsConvert::SqlConvertLongvarbinary, "BLOB", "'\\x01'"),
+    (SqlSupportsConvert::SqlConvertLongvarchar, "VARCHAR", "'1'"),
+    (SqlSupportsConvert::SqlConvertNumeric, "DECIMAL(18, 3)", "1.5"),
+    (SqlSupportsConvert::SqlConvertReal, "FLOAT", "1.5"),
+    (SqlSupportsConvert::SqlConvertSmallint, "SMALLINT", "1"),
+    (SqlSupportsConvert::SqlConvertTime, "TIME", "'01:02:03'"),
+    (
+        SqlSupportsConvert::SqlConvertTimestamp,
+        "TIMESTAMP",
+        "'2020-01-02 03:04:05'",
+    ),
+    (SqlSupportsConvert::SqlConvertTinyint, "TINYINT", "1"),
+    (SqlSupportsConvert::SqlConvertVarbinary, "BLOB", "'\\x01'"),
+    (SqlSupportsConvert::SqlConvertVarchar, "VARCHAR", "'1'"),
+];
+
+/// What `GetSqlInfo` reads of the engine, from a database of its own: what every session's connection has before
+/// any extension or macro of its own.
+struct Engine {
+    /// its keywords, upper case
+    keywords: Vec<String>,
+    /// the names of its scalar functions and macros
+    functions: BTreeSet<String>,
+    /// for each JDBC type, those it casts to
+    convert: BTreeMap<i32, Vec<i32>>,
+}
+
+impl Engine {
+    fn read() -> pintail::Result<Self> {
+        let database = pintail::Database::open_in_memory()?;
+        let mut connection = database.connect()?;
+        let mut names = |sql: &str| -> pintail::Result<Vec<String>> {
+            let result = connection.query(sql)?;
+            Ok((0..result.row_count())
+                .filter_map(|row| result.value(0, row).try_to_string().ok())
+                .collect())
+        };
+        let keywords = names("SELECT DISTINCT upper(keyword_name) AS k FROM duckdb_keywords() ORDER BY k")?;
+        let functions =
+            names("SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type IN ('scalar', 'macro')")?;
+        let convert = conversions(&mut connection)?;
+        Ok(Engine {
+            keywords,
+            functions: functions.into_iter().collect(),
+            convert,
+        })
+    }
+}
+
+/// For each JDBC type of `CONVERT`, those whose engine types its engine type casts to. A cast is tried on a value:
+/// the engine binds every cast and refuses one it has not got only when it runs it, as C++ does, with
+/// "Unimplemented type for cast"; any other error (a value the target can't hold) still means the cast is there.
+fn conversions(connection: &mut pintail::Connection) -> pintail::Result<BTreeMap<i32, Vec<i32>>> {
+    let mut casts: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    let mut convert = BTreeMap::new();
+    for (from, from_type, value) in CONVERT {
+        let mut targets = Vec::new();
+        for (to, to_type, _) in CONVERT {
+            let key = (*from_type, *to_type);
+            let casts_to = match casts.get(&key) {
+                Some(&known) => known,
+                None => {
+                    let sql = format!("SELECT CAST(CAST({value} AS {from_type}) AS {to_type})");
+                    let known = match connection.query(&sql) {
+                        Ok(_) => true,
+                        Err(error) if error.to_string().contains("Unimplemented type for cast") => false,
+                        Err(_) => true,
+                    };
+                    casts.insert(key, known);
+                    known
+                }
+            };
+            if casts_to {
+                targets.push(*to as i32);
+            }
+        }
+        convert.insert(*from as i32, targets);
+    }
+    Ok(convert)
 }
 
 #[cfg(test)]
@@ -256,7 +335,9 @@ mod tests {
 
     #[test]
     fn the_function_lists_name_what_the_engine_has() {
-        let (keywords, functions) = engine_names().unwrap();
+        let Engine {
+            keywords, functions, ..
+        } = Engine::read().unwrap();
         assert!(keywords.iter().any(|k| k == "SELECT"));
         assert!(keywords.iter().any(|k| k == "PIVOT"));
         assert_eq!(have(&["abs", "no_such_function"], &functions), ["ABS"]);
@@ -264,6 +345,158 @@ mod tests {
             assert!(have(group, &functions).iter().any(|name| name == some), "{some}");
         }
         sql_info(100).unwrap();
+    }
+
+    #[test]
+    fn conversions_are_the_casts_the_engine_has() {
+        let convert = Engine::read().unwrap().convert;
+        let to = |from: SqlSupportsConvert| convert[&(from as i32)].clone();
+        let (varchar, date, integer) = (
+            SqlSupportsConvert::SqlConvertVarchar as i32,
+            SqlSupportsConvert::SqlConvertDate as i32,
+            SqlSupportsConvert::SqlConvertInteger as i32,
+        );
+        // every type casts to text and to itself; text casts to every type
+        for (from, targets) in &convert {
+            assert!(
+                targets.contains(&varchar) && targets.contains(from),
+                "{from}: {targets:?}"
+            );
+        }
+        assert_eq!(to(SqlSupportsConvert::SqlConvertVarchar).len(), CONVERT.len());
+        // an integer is no date, and a date no integer, as in C++
+        assert!(to(SqlSupportsConvert::SqlConvertInteger).contains(&varchar));
+        assert!(!to(SqlSupportsConvert::SqlConvertInteger).contains(&date));
+        assert!(!to(SqlSupportsConvert::SqlConvertDate).contains(&integer));
+        assert!(to(SqlSupportsConvert::SqlConvertDate).contains(&(SqlSupportsConvert::SqlConvertTimestamp as i32)));
+    }
+
+    /// The casts among `CONVERT`'s engine types that C++ DuckDB 2.0.1 refuses with "Unimplemented type for cast".
+    const CPP_REFUSES: &str = "
+BIGINT -> BLOB
+BIGINT -> DATE
+BIGINT -> INTERVAL
+BIGINT -> TIME
+BIGINT -> TIMESTAMP
+BLOB -> BIGINT
+BLOB -> BOOLEAN
+BLOB -> DATE
+BLOB -> DECIMAL(18, 3)
+BLOB -> DOUBLE
+BLOB -> INTEGER
+BLOB -> INTERVAL
+BLOB -> FLOAT
+BLOB -> SMALLINT
+BLOB -> TIME
+BLOB -> TIMESTAMP
+BLOB -> TINYINT
+BOOLEAN -> BLOB
+BOOLEAN -> DATE
+BOOLEAN -> INTERVAL
+BOOLEAN -> TIME
+BOOLEAN -> TIMESTAMP
+DATE -> BIGINT
+DATE -> BLOB
+DATE -> BOOLEAN
+DATE -> DECIMAL(18, 3)
+DATE -> DOUBLE
+DATE -> INTEGER
+DATE -> INTERVAL
+DATE -> FLOAT
+DATE -> SMALLINT
+DATE -> TIME
+DATE -> TINYINT
+DECIMAL(18, 3) -> BLOB
+DECIMAL(18, 3) -> DATE
+DECIMAL(18, 3) -> INTERVAL
+DECIMAL(18, 3) -> TIME
+DECIMAL(18, 3) -> TIMESTAMP
+DOUBLE -> BLOB
+DOUBLE -> DATE
+DOUBLE -> INTERVAL
+DOUBLE -> TIME
+DOUBLE -> TIMESTAMP
+INTEGER -> BLOB
+INTEGER -> DATE
+INTEGER -> INTERVAL
+INTEGER -> TIME
+INTEGER -> TIMESTAMP
+INTERVAL -> BIGINT
+INTERVAL -> BLOB
+INTERVAL -> BOOLEAN
+INTERVAL -> DATE
+INTERVAL -> DECIMAL(18, 3)
+INTERVAL -> DOUBLE
+INTERVAL -> INTEGER
+INTERVAL -> FLOAT
+INTERVAL -> SMALLINT
+INTERVAL -> TIME
+INTERVAL -> TIMESTAMP
+INTERVAL -> TINYINT
+FLOAT -> BLOB
+FLOAT -> DATE
+FLOAT -> INTERVAL
+FLOAT -> TIME
+FLOAT -> TIMESTAMP
+SMALLINT -> BLOB
+SMALLINT -> DATE
+SMALLINT -> INTERVAL
+SMALLINT -> TIME
+SMALLINT -> TIMESTAMP
+TIME -> BIGINT
+TIME -> BLOB
+TIME -> BOOLEAN
+TIME -> DATE
+TIME -> DECIMAL(18, 3)
+TIME -> DOUBLE
+TIME -> INTEGER
+TIME -> INTERVAL
+TIME -> FLOAT
+TIME -> SMALLINT
+TIME -> TIMESTAMP
+TIME -> TINYINT
+TIMESTAMP -> BIGINT
+TIMESTAMP -> BLOB
+TIMESTAMP -> BOOLEAN
+TIMESTAMP -> DECIMAL(18, 3)
+TIMESTAMP -> DOUBLE
+TIMESTAMP -> INTEGER
+TIMESTAMP -> INTERVAL
+TIMESTAMP -> FLOAT
+TIMESTAMP -> SMALLINT
+TIMESTAMP -> TINYINT
+TINYINT -> BLOB
+TINYINT -> DATE
+TINYINT -> INTERVAL
+TINYINT -> TIME
+TINYINT -> TIMESTAMP
+";
+
+    #[test]
+    fn the_engine_refuses_the_casts_cpp_refuses() {
+        let mut connection = pintail::Database::open_in_memory().unwrap().connect().unwrap();
+        conversions(&mut connection).unwrap();
+        let mut refused = Vec::new();
+        // each engine type once, with one of its values
+        let types: BTreeMap<&str, &str> = CONVERT.iter().map(|(_, ty, value)| (*ty, *value)).collect();
+        for (from, value) in &types {
+            for to in types.keys() {
+                let sql = format!("SELECT CAST(CAST({value} AS {from}) AS {to})");
+                if let Err(error) = connection.query(&sql)
+                    && error.to_string().contains("Unimplemented type for cast")
+                {
+                    refused.push(format!("{from} -> {to}"));
+                }
+            }
+        }
+        let mut cpp: Vec<String> = CPP_REFUSES
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect();
+        cpp.sort();
+        refused.sort();
+        assert_eq!(refused, cpp);
     }
 
     #[test]
