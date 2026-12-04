@@ -275,6 +275,19 @@ Until then: cap result size with a setting, and return an error past it.
   command tag, rows, duration and outcome, and the SQLSTATE when it failed; never the SQL text,
   the parameter values or the error message (they can hold personal data). Sessions log when
   they open and close; failed logins and refused clients log as warnings.
+- **Audit log (phase 236, `src/audit.rs`):** `[audit]` with `path` and `statements` (`all` by default, `changes`, or
+  `none`) writes a file of JSON lines apart from the log: a `login` line per login over either protocol (`ok`,
+  `failed` with the reason, or `refused` for a client without TLS or past `max_connections`), a `statement` line per
+  statement with its SQL text as it ran (after the Postgres translations; a simple query's statements one by one),
+  its command, rows, duration, outcome and SQLSTATE, and a `session closed` line with its statement count. Each line
+  has the time (UTC, milliseconds), protocol, session, user, database and client address. Parameter values are never
+  written; `changes` leaves out statements that only read (`SELECT`, `VALUES`, `FROM`, `TABLE`, `SHOW`, `DESCRIBE`,
+  `SUMMARIZE`, `EXPLAIN`, by their first word; `WITH` is kept, since it can start a write). The file is created
+  readable by its owner only (0600) and opened to append, each line in one write, so sessions' lines never mix and
+  the file can be rotated by copying and truncating it. A line is written as its statement ends, so a statement the
+  process dies in has none; a line that can't be written is logged as an error and the statement is not refused.
+  Flight's internal metadata queries (`GetTables` and the like) are not statements and have no lines. A Postgres
+  login's line comes when its password is checked, before its first statement opens the database.
 - **Packaging:** a Docker image with the binary only; the data directory is a mounted volume.
 - **Backups:** `[backup]` with `dir`, `interval_minutes` (60) and `keep` (24). Each round, every
   `<data_dir>/<name>.db` whose file or WAL changed since its last backup is copied to
@@ -322,7 +335,7 @@ Each one goes on its own branch and is useful without the server:
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
 | 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
-| 3 | Token auth (OIDC), audit log, per-tenant quotas |
+| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236) |
 | 4 | Object storage (separate design, see §9) |
 
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets

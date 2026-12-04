@@ -6,6 +6,7 @@
 //! ([`pintail::Connection::query_stream`]), so a large result is never all in memory, and a Postgres cancel request
 //! interrupts the query through the connection's [`pintail::InterruptHandle`]. See `docs/PINTAIL_SERVER_DESIGN.md`.
 
+mod audit;
 pub mod backup;
 mod compat;
 pub mod config;
@@ -23,14 +24,15 @@ mod tls;
 
 pub use config::Config;
 
+use audit::Login;
 use futures::Sink;
 use metrics::{Metrics, QueryOutcome, Refusal};
-use pgwire::api::ClientInfo;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
 use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler};
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
+use pgwire::api::{ClientInfo, PgWireConnectionState};
 use pgwire::api::{ErrorHandler, PgWireServerHandlers};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::cancel::CancelRequest;
@@ -71,6 +73,8 @@ pub struct Server {
     backup_interrupt: Mutex<Option<InterruptHandle>>,
     /// the Flight SQL sessions by their bearer token
     flight_sessions: Mutex<HashMap<String, Arc<flight::FlightSession>>>,
+    /// the audit log of `config.audit`
+    audit: Option<Arc<audit::AuditLog>>,
 }
 
 /// What [`Server::shutdown`] did.
@@ -113,9 +117,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Server {
-    /// A server of `config`; fails when its TLS certificate or key can't be read.
+    /// A server of `config`; fails when its TLS certificate or key can't be read, or its audit file opened.
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
         let tls = config.tls.as_ref().map(tls::acceptor).transpose()?;
+        let audit = config
+            .audit
+            .as_ref()
+            .map(audit::AuditLog::open)
+            .transpose()?
+            .map(Arc::new);
         Ok(Arc::new(Self {
             tls,
             databases: Mutex::default(),
@@ -129,12 +139,37 @@ impl Server {
             clients: Mutex::default(),
             backup_interrupt: Mutex::default(),
             flight_sessions: Mutex::default(),
+            audit,
             config,
         }))
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Writes a login, or a client refused, to the audit log if the server has one.
+    #[allow(clippy::too_many_arguments)]
+    fn audit_login(
+        &self,
+        protocol: &str,
+        address: &str,
+        user: Option<&str>,
+        database: Option<&str>,
+        session: Option<i32>,
+        outcome: audit::Login,
+        reason: Option<&str>,
+    ) {
+        if let Some(audit) = &self.audit {
+            let attempt = audit::Attempt {
+                protocol,
+                address,
+                user,
+                database,
+                session,
+            };
+            audit.login(&attempt, outcome, reason);
+        }
     }
 
     /// Serves the clients `listener` accepts, until the task is dropped.
@@ -516,6 +551,9 @@ impl StartupHandler for Startup {
             if !client.is_secure() && !self.server.config.plaintext {
                 self.server.metrics.refused(Refusal::NoTls);
                 tracing::warn!(target: "pintail_server::login", client = %address, "client refused: no TLS");
+                let client = address.to_string();
+                self.server
+                    .audit_login("postgres", &client, None, None, None, Login::Refused, Some("no TLS"));
                 return Err(encode::server_error(
                     "28000",
                     "this server takes only connections with TLS (sslmode=require)",
@@ -527,22 +565,57 @@ impl StartupHandler for Startup {
                     target: "pintail_server::login",
                     client = %address, "client refused: max_connections reached"
                 );
+                let reason = Some("max_connections reached");
+                self.server.audit_login(
+                    "postgres",
+                    &address.to_string(),
+                    None,
+                    None,
+                    None,
+                    Login::Refused,
+                    reason,
+                );
                 encode::server_error("53300", "sorry, too many clients already")
             })?;
             self.session.hold_connection(permit);
         }
         // an unknown user, a database the user may not open, or a wrong password
-        self.sasl.on_startup(client, message).await.inspect_err(|error| {
-            let metadata = client.metadata();
-            tracing::warn!(
-                target: "pintail_server::login",
-                client = %address,
-                user = metadata.get("user").map_or("", String::as_str),
-                database = metadata.get("database").map_or("", String::as_str),
-                reason = %error,
-                "login failed"
-            );
-        })
+        let was_ready = matches!(client.state(), PgWireConnectionState::ReadyForQuery);
+        let result = self.sasl.on_startup(client, message).await;
+        let metadata = client.metadata();
+        let user = metadata.get("user").map(String::as_str);
+        let database = metadata.get("database").map(String::as_str).or(user);
+        let client_address = address.to_string();
+        match &result {
+            Err(error) => {
+                tracing::warn!(
+                    target: "pintail_server::login",
+                    client = %address,
+                    user = user.unwrap_or(""),
+                    database = metadata.get("database").map_or("", String::as_str),
+                    reason = %error,
+                    "login failed"
+                );
+                let reason = error.to_string();
+                self.server.audit_login(
+                    "postgres",
+                    &client_address,
+                    user,
+                    database,
+                    None,
+                    Login::Failed,
+                    Some(&reason),
+                );
+            }
+            // the last step of the login: the password was right
+            Ok(()) if !was_ready && matches!(client.state(), PgWireConnectionState::ReadyForQuery) => {
+                let session = Some(client.pid_and_secret_key().0);
+                self.server
+                    .audit_login("postgres", &client_address, user, database, session, Login::Ok, None);
+            }
+            Ok(()) => {}
+        }
+        result
     }
 }
 

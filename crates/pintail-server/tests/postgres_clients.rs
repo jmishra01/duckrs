@@ -27,6 +27,7 @@ fn test_config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        audit: None,
         flight: None,
         users: vec![User {
             name: "alice".into(),
@@ -1453,4 +1454,127 @@ fn backup_needs_its_own_directory_outside_the_data() {
     assert!(config.check().is_ok());
     config.backup = backup("/var/lib/pintail/backups");
     assert!(config.check().unwrap_err().contains("outside"));
+}
+
+/// The lines of an audit file, each a JSON object; waits up to 5 s for one matching `until`, if given.
+async fn audit_lines(path: &std::path::Path, until: impl Fn(&serde_json::Value) -> bool) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        if lines.iter().any(&until) || Instant::now() > deadline {
+            return lines;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_audit_log_has_logins_statements_and_sessions() {
+    use pintail_server::config::{Audit, AuditStatements};
+    let dir = TempDir::new("audit");
+    let path = dir.0.join("audit.jsonl");
+    let mut config = test_config();
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::All,
+    });
+    let address = start_with(config).await;
+    let error = connect_as(address, "alice", "wrong", "sales").await.unwrap_err();
+    assert!(error.to_lowercase().contains("password"), "{error}");
+    let client = connect(address).await;
+    client
+        .batch_execute("CREATE TABLE t (s VARCHAR);\nINSERT INTO t VALUES ('a\"b')")
+        .await
+        .unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM t WHERE s <> $1", &[&"a secret value"])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(client.simple_query("SELECT * FROM missing").await.is_err());
+    drop(client);
+
+    let lines = audit_lines(&path, |line| line["event"] == "session closed").await;
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("a secret value"), "parameter values are never written");
+    let failed = &lines[0];
+    assert_eq!(
+        (
+            &failed["event"],
+            &failed["outcome"],
+            &failed["user"],
+            &failed["protocol"]
+        ),
+        (&"login".into(), &"failed".into(), &"alice".into(), &"postgres".into()),
+        "{failed}"
+    );
+    let ok = &lines[1];
+    assert_eq!(
+        (&ok["event"], &ok["outcome"], &ok["database"]),
+        (&"login".into(), &"ok".into(), &"sales".into())
+    );
+    let session = ok["session"].clone();
+    let statements: Vec<_> = lines.iter().filter(|line| line["event"] == "statement").collect();
+    let sql: Vec<_> = statements.iter().map(|line| line["sql"].as_str().unwrap()).collect();
+    assert_eq!(
+        sql,
+        [
+            "CREATE TABLE t (s VARCHAR);",
+            "INSERT INTO t VALUES ('a\"b')",
+            "SELECT count(*) FROM t WHERE s <> $1",
+            "SELECT * FROM missing"
+        ]
+    );
+    for line in &statements {
+        assert_eq!(
+            (&line["session"], &line["user"], &line["protocol"]),
+            (&session, &"alice".into(), &"postgres".into())
+        );
+        assert!(
+            line["time"].as_str().unwrap().ends_with('Z') && line["client"].as_str().unwrap().contains("127.0.0.1")
+        );
+    }
+    assert_eq!(
+        (&statements[1]["command"], &statements[1]["rows"]),
+        (&"INSERT".into(), &1.into())
+    );
+    assert_eq!(
+        (&statements[3]["outcome"], &statements[3]["sqlstate"]),
+        (&"error".into(), &"42P01".into())
+    );
+    let closed = lines.last().unwrap();
+    assert_eq!(
+        (&closed["event"], &closed["session"], &closed["statements"]),
+        (&"session closed".into(), &session, &4.into())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // `changes` leaves out what only reads; the file is appended to
+    let mut config = test_config();
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::Changes,
+    });
+    let address = start_with(config).await;
+    let client = connect(address).await;
+    client
+        .batch_execute("SELECT 1; CREATE TABLE u (n INTEGER); SHOW TABLES")
+        .await
+        .unwrap();
+    drop(client);
+    let after = audit_lines(&path, |line| {
+        line["event"] == "session closed" && line["statements"] == 3
+    })
+    .await;
+    let sql: Vec<_> = after[lines.len()..]
+        .iter()
+        .filter_map(|line| line["sql"].as_str())
+        .collect();
+    assert_eq!(sql, ["CREATE TABLE u (n INTEGER);"]);
 }

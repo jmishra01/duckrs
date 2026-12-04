@@ -1,6 +1,7 @@
 //! One client session: its [`pintail::Connection`], the simple and extended query protocols on it, and its key for
 //! cancel requests.
 
+use crate::audit::AuditLog;
 use crate::compat::{self, Translated};
 use crate::encode;
 use crate::metrics::QueryOutcome;
@@ -39,17 +40,26 @@ pub struct Session {
 /// Whose a session is, for its log lines.
 #[derive(Debug)]
 pub(crate) struct Who {
+    /// `postgres` or `flight`
+    pub(crate) protocol: &'static str,
     /// the session's process id, as clients see it (`pg_backend_pid` in Postgres)
     pub(crate) session: i32,
     pub(crate) user: String,
     pub(crate) database: String,
     pub(crate) client: String,
+    /// the server's audit log, if it has one
+    pub(crate) audit: Option<Arc<AuditLog>>,
 }
 
 /// Logs a statement that ended: who ran it, its command tag, rows, duration and outcome. Never its text or parameter
 /// values, which can hold personal data; nor the error's message, which can quote them: its SQLSTATE says what kind.
-pub(crate) fn log_statement(who: &Who, command: &str, started: Instant, rows: u64, error: Option<ErrorKind>) {
+/// The audit log, if the server has one, gets its text too.
+pub(crate) fn log_statement(who: &Who, sql: &str, started: Instant, rows: u64, error: Option<ErrorKind>) {
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let command = &*command(sql);
+    if let Some(audit) = &who.audit {
+        audit.statement(who, sql, command, rows, duration_ms, error);
+    }
     let outcome = QueryOutcome::of(error).label();
     match error {
         None => tracing::info!(
@@ -90,6 +100,10 @@ impl Drop for Open {
             statements = self.statements.load(Ordering::Relaxed), seconds = self.opened.elapsed().as_secs_f64(),
             "session closed"
         );
+        if let Some(audit) = &self.who.audit {
+            let statements = self.statements.load(Ordering::Relaxed);
+            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64());
+        }
     }
 }
 
@@ -153,10 +167,12 @@ impl Session {
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes().to_vec());
         let who = Arc::new(Who {
+            protocol: "postgres",
             session: pid,
             user,
             database,
             client: client.socket_addr().to_string(),
+            audit: self.server.audit.clone(),
         });
         let server = self.server.clone();
         // the setup is work for the database like a query: past max_running_queries it waits its turn
@@ -373,12 +389,12 @@ async fn run_blocking(
 }
 
 /// Streams the result of `run` to `sender`, then its end; gives back the kind of its error, and logs it as the
-/// statement `command`.
+/// statement `sql`.
 fn stream_to(
     connection: &mut Connection,
     sender: &mpsc::Sender<Message>,
     who: &Who,
-    command: &str,
+    sql: &str,
     run: impl FnOnce(&mut Connection, &mut dyn FnMut(StreamItem) -> pintail::Result<()>) -> pintail::Result<()>,
 ) -> Option<ErrorKind> {
     let started = Instant::now();
@@ -392,7 +408,7 @@ fn stream_to(
             .map_err(|_| pintail::Error::new(pintail::ErrorKind::Interrupt, "the client stopped reading the result"))
     });
     let error = result.as_ref().err().map(|error| error.kind);
-    log_statement(who, command, started, rows, error);
+    log_statement(who, sql, started, rows, error);
     let _ = sender.blocking_send(Message::End(result));
     error
 }
@@ -522,7 +538,7 @@ impl SimpleQueryHandler for Session {
             .into_iter()
             .map(|statement| match open.translate(statement) {
                 Translated::Sql(sql) => (sql.into_owned(), None),
-                Translated::Done(tag) => (String::new(), Some(tag)),
+                Translated::Done(tag) => (statement.to_string(), Some(tag)),
             })
             .collect();
         let who = open.who.clone();
@@ -532,7 +548,7 @@ impl SimpleQueryHandler for Session {
             for (index, (text, answered)) in statements.iter().enumerate() {
                 let started = Instant::now();
                 if let Some(tag) = answered {
-                    log_statement(&who, tag, started, 0, None);
+                    log_statement(&who, text, started, 0, None);
                     let done = Outcome::Done {
                         command: (*tag).to_string(),
                         transaction: None,
@@ -546,13 +562,13 @@ impl SimpleQueryHandler for Session {
                 let returns_rows = properties.is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
                 // the last query streams its rows; the statements before it run to their end first
                 if index == last && returns_rows {
-                    return stream_to(connection, sender, &who, &command(text), |connection, on_item| {
+                    return stream_to(connection, sender, &who, text, |connection, on_item| {
                         connection.query_stream(text, on_item)
                     });
                 }
                 let outcome = outcome(text, properties, connection.query(text));
                 let failed = failure(&outcome);
-                log_statement(&who, &command(text), started, outcome_rows(&outcome), failed);
+                log_statement(&who, text, started, outcome_rows(&outcome), failed);
                 if failed.is_some() {
                     let _ = sender.blocking_send(Message::Outcome(outcome));
                     return failed;
@@ -697,7 +713,7 @@ impl ExtendedQueryHandler for Session {
         let statement = portal.statement.statement.clone();
         if let Some(tag) = statement.answered {
             open.statements.fetch_add(1, Ordering::Relaxed);
-            log_statement(&open.who, tag, Instant::now(), 0, None);
+            log_statement(&open.who, &statement.sql, Instant::now(), 0, None);
             return Ok(Response::Execution(Tag::new(tag)));
         }
         let values: Vec<Value> = encode::parameters(portal, &statement.parameter_types)?;
@@ -706,13 +722,12 @@ impl ExtendedQueryHandler for Session {
         open.statements.fetch_add(1, Ordering::Relaxed);
         let receiver = run_blocking(&open, move |connection, sender| {
             let started = Instant::now();
-            let tag = command(&statement.sql);
             let returns_rows = statement
                 .properties
                 .is_none_or(|p| p.return_type == StatementReturnType::QueryResult);
             let outcome = match &statement.prepared {
                 Some(prepared) if returns_rows => {
-                    return stream_to(connection, sender, &who, &tag, |connection, on_item| {
+                    return stream_to(connection, sender, &who, &statement.sql, |connection, on_item| {
                         connection.execute_stream(prepared, &values, on_item)
                     });
                 }
@@ -724,7 +739,7 @@ impl ExtendedQueryHandler for Session {
                 None => outcome(&statement.sql, statement.properties, connection.query(&statement.sql)),
             };
             let failed = failure(&outcome);
-            log_statement(&who, &tag, started, outcome_rows(&outcome), failed);
+            log_statement(&who, &statement.sql, started, outcome_rows(&outcome), failed);
             let _ = sender.blocking_send(Message::Outcome(outcome));
             failed
         })
