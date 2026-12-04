@@ -268,6 +268,8 @@ pub struct Tenant {
     pub memory_limit: Option<String>,
     /// The threads one of its queries runs on.
     pub threads: Option<usize>,
+    /// The space its file may use (`"10GB"`): past it, statements that could grow it are refused (`53100`).
+    pub max_database_size: Option<String>,
 }
 
 /// The limits of the `[limits]` section.
@@ -389,6 +391,18 @@ impl Config {
                 return Err(format!(
                     "tenants.{name}.memory_limit {limit:?} is not a size such as \"4GB\""
                 ));
+            }
+            if let Some(size) = &tenant.max_database_size {
+                if crate::quota::parse_size(size).is_none() {
+                    return Err(format!(
+                        "tenants.{name}.max_database_size {size:?} is not a size such as \"10GB\""
+                    ));
+                }
+                if self.data_dir.is_none() {
+                    return Err(format!(
+                        "tenants.{name}.max_database_size needs data_dir: databases in memory have no file"
+                    ));
+                }
             }
         }
         if let Some(backup) = &self.backup {

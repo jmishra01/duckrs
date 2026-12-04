@@ -49,6 +49,27 @@ pub(crate) struct Who {
     pub(crate) client: String,
     /// the server's audit log, if it has one
     pub(crate) audit: Option<Arc<AuditLog>>,
+    /// the storage quota of the database, if it has one
+    pub(crate) quota: Option<Arc<crate::quota::Quota>>,
+}
+
+impl Who {
+    /// Refuses a statement of `properties` that could grow the session's database while it is at its storage quota.
+    pub(crate) fn check_growth(&self, properties: Option<pintail::StatementProperties>) -> pintail::Result<()> {
+        self.quota.as_ref().map_or(Ok(()), |quota| quota.check(properties))
+    }
+
+    /// As [`Who::check_growth`] for `sql`; `sql` that doesn't parse counts as growing it when `unknown_grows`.
+    pub(crate) fn check_growth_of(
+        &self,
+        connection: &Connection,
+        sql: &str,
+        unknown_grows: bool,
+    ) -> pintail::Result<()> {
+        self.quota
+            .as_ref()
+            .map_or(Ok(()), |quota| quota.check_sql(connection, sql, unknown_grows))
+    }
 }
 
 /// Logs a statement that ended: who ran it, its command tag, rows, duration and outcome. Never its text or parameter
@@ -170,6 +191,7 @@ impl Session {
             protocol: "postgres",
             session: pid,
             user,
+            quota: self.server.quota_of(&database),
             database,
             client: client.socket_addr().to_string(),
             audit: self.server.audit.clone(),
@@ -563,10 +585,12 @@ impl SimpleQueryHandler for Session {
                 // the last query streams its rows; the statements before it run to their end first
                 if index == last && returns_rows {
                     return stream_to(connection, sender, &who, text, |connection, on_item| {
+                        who.check_growth(properties)?;
                         connection.query_stream(text, on_item)
                     });
                 }
-                let outcome = outcome(text, properties, connection.query(text));
+                let ran = who.check_growth(properties).and_then(|()| connection.query(text));
+                let outcome = outcome(text, properties, ran);
                 let failed = failure(&outcome);
                 log_statement(&who, text, started, outcome_rows(&outcome), failed);
                 if failed.is_some() {
@@ -728,15 +752,22 @@ impl ExtendedQueryHandler for Session {
             let outcome = match &statement.prepared {
                 Some(prepared) if returns_rows => {
                     return stream_to(connection, sender, &who, &statement.sql, |connection, on_item| {
+                        who.check_growth(statement.properties)?;
                         connection.execute_stream(prepared, &values, on_item)
                     });
                 }
                 Some(prepared) => outcome(
                     &statement.sql,
                     statement.properties,
-                    connection.execute(prepared, &values),
+                    who.check_growth(statement.properties)
+                        .and_then(|()| connection.execute(prepared, &values)),
                 ),
-                None => outcome(&statement.sql, statement.properties, connection.query(&statement.sql)),
+                None => {
+                    let ran = who
+                        .check_growth(statement.properties)
+                        .and_then(|()| connection.query(&statement.sql));
+                    outcome(&statement.sql, statement.properties, ran)
+                }
             };
             let failed = failure(&outcome);
             log_statement(&who, &statement.sql, started, outcome_rows(&outcome), failed);
