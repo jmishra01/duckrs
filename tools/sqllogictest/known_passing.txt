@@ -1028,6 +1028,7 @@ test/sql/aggregate/distinct/grouped/string_agg.test
 test/sql/aggregate/distinct/issue19616.test
 test/sql/aggregate/distinct/issue2656.test
 test/sql/aggregate/distinct/issue9241.test
+test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite.test
 test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite_join_order.test
 test/sql/aggregate/distinct/rewrite/distinct_aggregate_rewrite_order_by_keys.test
 test/sql/aggregate/distinct/test_distinct.test
@@ -2302,6 +2303,7 @@ test/sql/cte/materialized/dml_materialized_cte.test
 test/sql/cte/materialized/incorrect_recursive_cte_materialized.test
 test/sql/cte/materialized/internal_3004.test
 test/sql/cte/materialized/materialized_cte_modifiers.test
+test/sql/cte/materialized/materialized_cte_parallel_scan.test
 test/sql/cte/materialized/materialized_cte_prepared.test
 test/sql/cte/materialized/recursive_array_slice_materialized.test
 test/sql/cte/materialized/recursive_cte_complex_pipelines.test

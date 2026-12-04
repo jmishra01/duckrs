@@ -11,6 +11,7 @@ pub mod copy_batch;
 pub mod csv;
 pub mod csv_sniffer;
 pub mod csv_state_machine;
+mod cte_fanout;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
@@ -355,10 +356,47 @@ fn single_value_partitions(op: &LogicalOperator, columns: Vec<usize>) -> bool {
     }
 }
 
+/// `LogicalOperator::HasSideEffects`
+fn has_side_effects(op: &LogicalOperator) -> bool {
+    matches!(
+        op.kind,
+        LogicalOperatorKind::Insert { .. }
+            | LogicalOperatorKind::Update { .. }
+            | LogicalOperatorKind::Delete { .. }
+            | LogicalOperatorKind::MergeInto { .. }
+            | LogicalOperatorKind::CopyToFile { .. }
+            | LogicalOperatorKind::CopyToParquet { .. }
+            | LogicalOperatorKind::UserCopyTo { .. }
+    ) || op.children.iter().any(has_side_effects)
+}
+
+/// `ContainsRecursiveCTE` of `CreatePlan(LogicalMaterializedCTE &)`
+fn contains_recursive_cte(op: &LogicalOperator) -> bool {
+    matches!(op.kind, LogicalOperatorKind::RecursiveCte { .. }) || op.children.iter().any(contains_recursive_cte)
+}
+
+/// `EstimateMaterializationSize`: the bytes of the rows of a CTE's definition, by its estimate.
+fn materialization_size(definition: &LogicalOperator) -> u64 {
+    let width: u64 = definition
+        .types()
+        .iter()
+        .map(|ty| ty.physical_type().size().max(1) as u64)
+        .fold(0, u64::saturating_add);
+    base_cardinality(definition).saturating_mul(width)
+}
+
 fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     if matches!(op.kind, LogicalOperatorKind::ColumnSelect { .. }) {
         return create_column_select(op);
     }
+    // `CreatePlan(LogicalMaterializedCTE &)`: what decides how the CTE hands out its rows
+    let cte_fanout = matches!(op.kind, LogicalOperatorKind::MaterializedCte { .. }).then(|| {
+        (
+            !contains_recursive_cte(&op.children[0]) && !contains_recursive_cte(&op.children[1]),
+            has_side_effects(&op.children[0]),
+            materialization_size(&op.children[0]),
+        )
+    });
     if let LogicalOperatorKind::MaterializedCte { data, .. } = &mut op.kind {
         // each run of a plan has a table of its own, as copies of a plan can run at once
         let old = Arc::as_ptr(data);
@@ -713,21 +751,22 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
         } => Box::new(PhysicalRecursiveCte::new(
             types, children, union_all, working, recurring, key, *recursive,
         )),
-        LogicalOperatorKind::WorkingTable { working, .. } => Box::new(PhysicalWorkingTable { types, working }),
-        LogicalOperatorKind::CteRef { data, .. } => Box::new(PhysicalWorkingTable { types, working: data }),
+        LogicalOperatorKind::WorkingTable { working, .. } => Box::new(PhysicalWorkingTable::new(types, working)),
+        LogicalOperatorKind::CteRef { data, .. } => Box::new(PhysicalWorkingTable::new(types, data)),
         LogicalOperatorKind::MaterializedCte {
             name,
             table_index,
             data,
             ..
-        } => Box::new(physical::PhysicalMaterializedCte::new(
-            types,
-            children,
-            name,
-            table_index,
-            data,
-        )),
-        LogicalOperatorKind::DelimGet { delim, .. } => Box::new(PhysicalWorkingTable { types, working: delim }),
+        } => {
+            let mut cte = physical::PhysicalMaterializedCte::new(types, children, name, table_index, data);
+            let (exchange, side_effects, estimated_size) = cte_fanout.expect("a materialized CTE");
+            cte.exchange = exchange;
+            cte.side_effects = side_effects;
+            cte.estimated_size = estimated_size;
+            Box::new(cte)
+        }
+        LogicalOperatorKind::DelimGet { delim, .. } => Box::new(PhysicalWorkingTable::new(types, delim)),
         LogicalOperatorKind::DelimJoin {
             join_type,
             conditions,
@@ -886,15 +925,8 @@ struct Pipeline<'a> {
 }
 
 impl Pipeline<'_> {
-    /// Pushes `chunk` through the operators from `index` on, into the sink, as many times as
-    /// each operator has output for it (`PipelineExecutor::Execute`).
-    fn push(&self, chunk: DataChunk, index: usize, states: &mut [OperatorState]) -> Result<()> {
-        self.push_into(chunk, index, states, &mut |chunk| {
-            self.sink.sink_input(self.input, chunk)
-        })
-    }
-
-    /// [`Self::push`], to wherever `sink` puts a chunk.
+    /// Pushes `chunk` through the operators from `index` on, into `sink`, as many times as each
+    /// operator has output for it (`PipelineExecutor::Execute`).
     fn push_into(
         &self,
         chunk: DataChunk,
@@ -935,6 +967,58 @@ impl Pipeline<'_> {
         self.operators.iter().any(|op| op.is_finished())
     }
 
+    fn operator_states(&self) -> Vec<OperatorState> {
+        self.operators.iter().map(|op| op.operator_state()).collect()
+    }
+
+    /// `PipelineExecutor::FinishProcessing`: what the operators hold back goes on up, into `sink`.
+    fn finish_operators(
+        &self,
+        states: &mut [OperatorState],
+        sink: &mut dyn FnMut(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        for index in 0..self.operators.len() {
+            while !self.is_finished()
+                && let Some(chunk) = self.operators[index].final_execute(&mut states[index])?
+            {
+                self.push_into(chunk, index + 1, states, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes a chunk of a CTE's rows through the pipelines of its direct consumers that still want
+    /// rows, each into `sink` (`PipelineBroadcastExchange::Push` to direct consumers).
+    fn push_direct(
+        direct: &[&Pipeline<'_>],
+        states: &mut [Vec<OperatorState>],
+        chunk: &DataChunk,
+        sink: &mut dyn FnMut(usize, &Pipeline<'_>, &DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let profiler = profiler::current();
+        for (position, (consumer, states)) in direct.iter().zip(states.iter_mut()).enumerate() {
+            if consumer.is_finished() {
+                continue;
+            }
+            if let Some(profiler) = &profiler {
+                profiler.record(consumer.source, std::time::Duration::ZERO, chunk, false);
+            }
+            consumer.push_into(chunk.clone(), 0, states, &mut |chunk| sink(position, consumer, chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the CTE this pipeline sinks into can stop: none of its rows are kept, and every
+    /// consumer it pushes into is finished (`STOP_WHEN_UNCONSUMED`).
+    fn unconsumed(&self, direct: &[&Pipeline<'_>]) -> bool {
+        !direct.is_empty()
+            && self
+                .sink
+                .as_materialized_cte()
+                .is_some_and(|cte| !cte.side_effects && !cte.store.load(Ordering::Relaxed))
+            && direct.iter().all(|consumer| consumer.is_finished())
+    }
+
     /// What threads can read, if the whole pipeline can run on them.
     fn parallel_source(&self, threads: usize) -> Option<(SharedSourceState, usize)> {
         if threads < 2
@@ -946,8 +1030,18 @@ impl Pipeline<'_> {
         self.source.parallel_source()
     }
 
-    /// `TaskScheduler`: threads claim morsels of the source, and each sinks on its own.
-    fn run_parallel(&self, threads: usize, shared: SharedSourceState, morsels: usize) -> Result<()> {
+    /// `TaskScheduler`: threads claim morsels of the source, and each sinks on its own. Each thread
+    /// pushes the rows too through the `direct` consumers of the CTE this pipeline sinks into, with
+    /// states of its own; their batches follow those of pipeline `me`.
+    fn run_parallel(
+        &self,
+        threads: usize,
+        shared: SharedSourceState,
+        morsels: usize,
+        direct: &[&Pipeline<'_>],
+        me: usize,
+    ) -> Result<()> {
+        let base = me << 40;
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let error = Mutex::new(None);
@@ -957,7 +1051,10 @@ impl Pipeline<'_> {
         let worker = || -> Result<()> {
             let mut local = self.sink.local_sink_state_input(self.input);
             let mut states: Vec<OperatorState> = self.operators.iter().map(|op| op.operator_state()).collect();
-            while !failed.load(Ordering::Relaxed) {
+            let mut consumer_locals: Vec<LocalSinkState> =
+                direct.iter().map(|d| d.sink.local_sink_state_input(d.input)).collect();
+            let mut consumer_states: Vec<Vec<OperatorState>> = direct.iter().map(|d| d.operator_states()).collect();
+            while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 if index >= morsels {
                     break;
@@ -969,7 +1066,11 @@ impl Pipeline<'_> {
                         profiler.record(self.source, started.elapsed(), &chunk, profiler::is_scan(self.source));
                     }
                     self.push_into(chunk, 0, &mut states, &mut |chunk| {
-                        self.sink.sink_local_input(self.input, &mut local, index, chunk)
+                        self.sink.sink_local_input(self.input, &mut local, index, chunk)?;
+                        Self::push_direct(direct, &mut consumer_states, chunk, &mut |position, d, chunk| {
+                            d.sink
+                                .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
+                        })
                     })?;
                     if started.is_some() {
                         started = Some(std::time::Instant::now());
@@ -977,6 +1078,20 @@ impl Pipeline<'_> {
                     Ok(())
                 })?;
                 self.sink.batch_done_local(&mut local, index)?;
+                for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
+                    d.sink.batch_done_local(consumer_local, base + index)?;
+                }
+            }
+            // what the consumers' operators hold back, as a batch after all others of this thread
+            let last = base + morsels;
+            for ((d, mut consumer_local), mut consumer_states) in
+                direct.iter().zip(consumer_locals).zip(consumer_states)
+            {
+                d.finish_operators(&mut consumer_states, &mut |chunk| {
+                    d.sink.sink_local_input(d.input, &mut consumer_local, last, chunk)
+                })?;
+                d.sink.batch_done_local(&mut consumer_local, last)?;
+                d.sink.combine_local_input(d.input, consumer_local)?;
             }
             self.sink.combine_local_input(self.input, local)
         };
@@ -997,13 +1112,30 @@ impl Pipeline<'_> {
         error.into_inner().map_or(Ok(()), Err)
     }
 
-    /// `PipelineExecutor::Execute` + `PipelineFinishEvent`.
-    fn run(&self, threads: usize) -> Result<()> {
-        if let Some((shared, morsels)) = self.parallel_source(threads) {
-            self.run_parallel(threads, shared, morsels)?;
+    /// `PipelineExecutor::Execute` + `PipelineFinishEvent` of pipeline `me` of `pipelines`. A direct
+    /// consumer of a CTE got its rows from the CTE's pipelines, and only finishes.
+    fn run(
+        &self,
+        threads: usize,
+        me: usize,
+        pipelines: &[Pipeline<'_>],
+        schedule: &cte_fanout::Schedule,
+    ) -> Result<()> {
+        let direct: Vec<&Pipeline<'_>> = schedule.direct[me].iter().map(|&j| &pipelines[j]).collect();
+        if schedule.fed[me] {
+            // fed by the CTE's pipelines
+        } else if let Some((shared, morsels)) = self.parallel_source(threads) {
+            self.run_parallel(threads, shared, morsels, &direct, me)?;
         } else {
             let mut state = self.source.source_state();
-            let mut operator_states: Vec<OperatorState> = self.operators.iter().map(|op| op.operator_state()).collect();
+            let mut operator_states = self.operator_states();
+            let mut consumer_states: Vec<Vec<OperatorState>> = direct.iter().map(|d| d.operator_states()).collect();
+            let mut sink = |chunk: &DataChunk| -> Result<()> {
+                self.sink.sink_input(self.input, chunk)?;
+                Self::push_direct(&direct, &mut consumer_states, chunk, &mut |_, d, chunk| {
+                    d.sink.sink_input(d.input, chunk)
+                })
+            };
             let profiler = profiler::current();
             loop {
                 let (chunk, time) = profiler::timed(profiler.as_deref(), || self.source.get_data(&mut state));
@@ -1011,21 +1143,17 @@ impl Pipeline<'_> {
                 if let Some(profiler) = &profiler {
                     profiler.record(self.source, time, &chunk, profiler::is_scan(self.source));
                 }
-                self.push(chunk, 0, &mut operator_states)?;
-                if self.is_finished() {
+                self.push_into(chunk, 0, &mut operator_states, &mut sink)?;
+                if self.is_finished() || self.unconsumed(&direct) {
                     break;
                 }
             }
             if let Some(profiler) = &profiler {
                 profiler.set_rows_scanned(self.source);
             }
-            // `PipelineExecutor::FinishProcessing`: what the operators hold back goes on up
-            for index in 0..self.operators.len() {
-                while !self.is_finished()
-                    && let Some(chunk) = self.operators[index].final_execute(&mut operator_states[index])?
-                {
-                    self.push(chunk, index + 1, &mut operator_states)?;
-                }
+            self.finish_operators(&mut operator_states, &mut sink)?;
+            for (d, mut states) in direct.iter().zip(consumer_states) {
+                d.finish_operators(&mut states, &mut |chunk| d.sink.sink_input(d.input, chunk))?;
             }
         }
         if self.finish_input {
@@ -1171,8 +1299,9 @@ pub fn execute_plan(root: &dyn PhysicalOperator) -> Result<()> {
 pub fn execute_plan_with(root: &dyn PhysicalOperator, threads: usize) -> Result<()> {
     let mut pipelines = Vec::new();
     build_pipelines(root, &mut pipelines);
-    for pipeline in &pipelines {
-        pipeline.run(threads)?;
+    let schedule = cte_fanout::select(&pipelines);
+    for &index in &schedule.order {
+        pipelines[index].run(threads, index, &pipelines, &schedule)?;
     }
     Ok(())
 }
