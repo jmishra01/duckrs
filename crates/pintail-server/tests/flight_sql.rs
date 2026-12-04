@@ -1224,3 +1224,71 @@ async fn sql_info_describes_the_sql() {
     let aliasing = answer(SqlInfo::SqlSupportsColumnAliasing);
     assert!(aliasing.as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
 }
+
+/// `GetSchema` gives a query's schema without running it, and `PollFlightInfo` the query's `FlightInfo`, complete:
+/// the calls ADBC's `ExecuteSchema` and incremental execution make.
+#[tokio::test]
+async fn get_schema_and_poll_flight_info_answer_for_a_query() {
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+    use arrow_flight::{FlightDescriptor, IpcMessage};
+    use pintail::arrow::datatypes::Schema;
+    use prost::Message;
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE t (id INTEGER, name VARCHAR)".into(), None)
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {}", client.token().unwrap());
+    let descriptor = |sql: &str| {
+        let command = CommandStatementQuery {
+            query: sql.into(),
+            transaction_id: None,
+        };
+        let mut request = tonic::Request::new(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+        request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+        request
+    };
+
+    // a query that would fail if it ran: the schema comes from preparing it alone
+    let sql = "SELECT id, name, error('ran') AS e FROM t";
+    let result = client
+        .inner_mut()
+        .get_schema(descriptor(sql))
+        .await
+        .unwrap()
+        .into_inner();
+    let schema = Schema::try_from(IpcMessage(result.schema)).unwrap();
+    let names: Vec<&str> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(names, ["id", "name", "e"]);
+    assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+
+    let poll = client
+        .inner_mut()
+        .poll_flight_info(descriptor("SELECT 42 AS answer"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(poll.flight_descriptor.is_none(), "complete at once");
+    assert_eq!(poll.progress, Some(1.0));
+    let info = poll.info.unwrap();
+    assert_eq!(info.clone().try_decode_schema().unwrap().field(0).name(), "answer");
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<RecordBatch> = client.do_get(ticket).await.unwrap().try_collect().await.unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 42);
+
+    // the session's token is still needed
+    let mut anonymous = tonic::Request::new(FlightDescriptor::new_cmd(
+        CommandStatementQuery {
+            query: "SELECT 1".into(),
+            transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec(),
+    ));
+    anonymous
+        .metadata_mut()
+        .insert("authorization", "Bearer nobody".parse().unwrap());
+    let error = client.inner_mut().get_schema(anonymous).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated, "{error}");
+}
