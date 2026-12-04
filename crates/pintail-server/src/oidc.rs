@@ -451,8 +451,19 @@ impl Verifier {
             .databases_claim
             .as_deref()
             .and_then(|claim| databases_of(&claims[claim]));
-        Ok(Identity { name, databases })
+        Ok(Identity {
+            name,
+            databases,
+            expires: expires.saturating_add(config.leeway_secs),
+        })
     }
+}
+
+/// The time now, in seconds since the Unix epoch.
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Who a token logs in: its user, and the databases its `databases_claim` lists, if the server has one and the token
@@ -461,6 +472,8 @@ impl Verifier {
 pub(crate) struct Identity {
     pub(crate) name: String,
     pub(crate) databases: Option<Vec<String>>,
+    /// when the token stops being taken: its `exp` plus `leeway_secs`, in seconds since the Unix epoch
+    pub(crate) expires: u64,
 }
 
 /// The database names of a claim: a JSON array of strings, or a string of names apart by spaces or commas. `"*"`

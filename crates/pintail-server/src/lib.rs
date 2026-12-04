@@ -660,7 +660,11 @@ impl AuthSource for Users {
 /// The token logins of `[oidc]` over the Postgres protocol, for a user without a password: the client sends its JWT
 /// as its password (cleartext, inside TLS), and the token's claim must name the user it logs in as.
 #[derive(Debug)]
-struct Tokens(Arc<Server>);
+struct Tokens {
+    server: Arc<Server>,
+    /// when the connection's session ends: when its token stops being taken (seconds since the Unix epoch)
+    expires: Arc<std::sync::atomic::AtomicU64>,
+}
 
 #[async_trait::async_trait]
 impl AuthSource for Tokens {
@@ -677,7 +681,7 @@ impl AuthSource for Tokens {
             )
         };
         let verifier = self
-            .0
+            .server
             .oidc
             .as_ref()
             .ok_or_else(|| refused("the server takes no tokens"))?;
@@ -686,8 +690,12 @@ impl AuthSource for Tokens {
         if identity.name != name {
             return Err(refused(&format!("the token is {:?}'s", identity.name)));
         }
-        let user = self.0.token_user(&identity).ok_or_else(|| refused("no such user"))?;
+        let user = self
+            .server
+            .token_user(&identity)
+            .ok_or_else(|| refused("no such user"))?;
         may_open(&user, login)?;
+        self.expires.store(identity.expires.max(1), Ordering::Relaxed);
         Ok(None)
     }
 }
@@ -733,7 +741,13 @@ impl PgWireServerHandlers for Handlers {
             server: self.server.clone(),
             session: self.session.clone(),
             sasl: SASLAuthStartupHandler::new(parameters.clone()).with_scram(scram),
-            token: CleartextPasswordAuthStartupHandler::new(Tokens(self.server.clone()), parameters),
+            token: CleartextPasswordAuthStartupHandler::new(
+                Tokens {
+                    server: self.server.clone(),
+                    expires: self.session.token_expiry(),
+                },
+                parameters,
+            ),
             by_token: AtomicBool::new(false),
         })
     }
