@@ -935,12 +935,24 @@ impl Binder<'_> {
                     .map(|(names, types)| (names.as_slice(), types.as_slice())),
             )
         };
+        // a file larger than a buffer is sniffed from its start: a buffer of it, or twice as much, and so on, until
+        // what sniffing finds doesn't depend on what comes after (C++'s sniffer reads on into the buffers after the
+        // first), short of all of it, which is then what sniffing all of the file finds, or its error
         let start = match crate::execution::csv::streamed_size(path, &arguments.options) {
-            Some(_) => {
-                let size = crate::execution::csv::buffer_size(&arguments.options);
-                let first = file_system::read_range(path, 0, size)?;
-                // what sniffing all of the file finds, unless a scan of it got to the end of the buffer
-                sniff_of(&first).ok().filter(|sniffed| !sniffed.reached_end)
+            Some(file_size) => {
+                let mut size = crate::execution::csv::buffer_size(&arguments.options).max(1);
+                loop {
+                    if size as u64 >= file_size {
+                        break None;
+                    }
+                    let first = file_system::read_range(path, 0, size)?;
+                    match sniff_of(&first) {
+                        Ok(sniffed) if !sniffed.reached_end => break Some(sniffed),
+                        // with more of the file, sniffing may find otherwise (and a start cut short of the rows
+                        // sniffing samples may be what it found wrong); its error is that of all of the file
+                        _ => size = size.saturating_mul(2),
+                    }
+                }
             }
             None => None,
         };
