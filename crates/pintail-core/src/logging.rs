@@ -1424,6 +1424,72 @@ fn physical_operator_message(operator_type: &str, class: &str, event: &str, info
     )
 }
 
+/// Whether the statement of `target` logs `ParquetPrefetch` entries.
+pub fn logs_parquet_prefetch(target: Option<&Arc<LogTarget>>) -> bool {
+    target.is_some_and(|target| {
+        let logger = target.logger.lock().expect("not poisoned");
+        logger.should_log("ParquetPrefetch", LogLevel::Debug)
+    })
+}
+
+/// What `LogRowGroupPrefetch` logs of a row group the scan of a Parquet file prefetched
+/// (`ParquetPrefetchLogType::ConstructLogMessage`).
+#[derive(Debug, Clone)]
+pub struct ParquetPrefetchEntry<'a> {
+    pub file_path: &'a str,
+    pub row_group_id: usize,
+    pub fully_filtered: bool,
+    pub strategy: &'a str,
+    pub prefetch_groups: &'a [Vec<String>],
+    pub minimal_filters: &'a [String],
+    pub accepted_column_gap: u64,
+}
+
+/// `DUCKDB_LOG(context, ParquetPrefetchLogType, ...)`, with the logger of the statement the scan runs in. Errors
+/// of logging do not fail the scan.
+pub fn log_parquet_prefetch(target: Option<&Arc<LogTarget>>, entry: &ParquetPrefetchEntry<'_>) {
+    use pintail_common::types::LogicalType;
+    let Some(target) = target else {
+        return;
+    };
+    let (name, level) = ("ParquetPrefetch", LogLevel::Debug);
+    let logger = target.logger.lock().expect("not poisoned").clone();
+    if !logger.should_log(name, level) {
+        return;
+    }
+    let names = |names: &[String]| {
+        Value::list(
+            LogicalType::VARCHAR,
+            names.iter().map(|n| Value::varchar(n.as_str())).collect(),
+        )
+        .expect("a list of VARCHAR")
+    };
+    let groups = Value::list(
+        LogicalType::list(LogicalType::VARCHAR),
+        entry.prefetch_groups.iter().map(|group| names(group)).collect(),
+    )
+    .expect("a list of lists");
+    let message = Value::struct_value(vec![
+        ("file_path".to_string(), Value::varchar(entry.file_path)),
+        ("row_group_id".to_string(), Value::bigint(entry.row_group_id as i64)),
+        ("fully_filtered".to_string(), Value::boolean(entry.fully_filtered)),
+        ("strategy".to_string(), Value::varchar(entry.strategy)),
+        ("prefetch_groups".to_string(), groups),
+        ("minimal_filters".to_string(), names(entry.minimal_filters)),
+        (
+            "accepted_column_gap".to_string(),
+            Value::ubigint(entry.accepted_column_gap),
+        ),
+    ]);
+    let _ = logger.log(
+        &target.manager,
+        name,
+        level,
+        &message.try_to_string().unwrap_or_default(),
+        false,
+    );
+}
+
 /// `DUCKDB_LOG(context, PhysicalOperatorLogType, ...)` of a table scan, with the logger of the statement it runs
 /// in. Errors of logging do not fail the scan.
 pub fn log_physical_operator(target: Option<&Arc<LogTarget>>, class: &str, event: &str, info: &[(&str, String)]) {
