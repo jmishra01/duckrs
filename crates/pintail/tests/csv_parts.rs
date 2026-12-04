@@ -90,3 +90,53 @@ fn a_bad_row_in_a_later_part_fails_as_on_one_thread() {
     assert_eq!(error(&mut c), whole);
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Rows longer than what a part reads past where the next is meant to start, some of them values that hold line ends:
+/// a part whose last row goes on past what it read reads on for it. (The file is read a part at a time, not whole.)
+#[test]
+fn long_rows_across_parts_read_as_on_one_thread() {
+    let directory = std::env::temp_dir().join(format!("pintail-csv-parts-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    for (name, new_line) in [("n.csv", "\n"), ("rn.csv", "\r\n")] {
+        let mut text = format!("id,t,n{new_line}");
+        // short rows first, some quoted, for the sniffer's sample to fit in a buffer: the file is then read a part at a time
+        let short = 25_000;
+        for i in 0..short {
+            let value = if i % 3 == 0 {
+                format!("\"s, {i}\"")
+            } else {
+                "s".to_string()
+            };
+            text += &format!("{i},{value},{}{new_line}", i % 13);
+        }
+        let rows = short + 3_000;
+        for i in short..rows {
+            let value = match i % 50 {
+                // 50 KB, with line ends in it
+                7 => format!("\"{}\"", format!("long{new_line}text, {i} ").repeat(2_500)),
+                // 9 KB and more
+                21 => "x".repeat(9_000 + i),
+                _ if i % 3 == 0 => format!("\"quoted, {i}\""),
+                _ => format!("plain {i}"),
+            };
+            text += &format!("{i},{value},{}{new_line}", i % 13);
+        }
+        let path = directory.join(name);
+        std::fs::write(&path, text).unwrap();
+        // parts of 400 KB, with 6 KB read past each
+        let query = format!(
+            "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003) \
+             FROM read_csv('{}', max_line_size = 100000, buffer_size = 1000000)",
+            path.display()
+        );
+        run(&mut c, "SET threads = 1");
+        let whole = one(&mut c, &query);
+        assert_eq!(whole[0], rows.to_string(), "{name}");
+        run(&mut c, "SET threads = 4");
+        assert_eq!(one(&mut c, &query), whole, "{name} in parts");
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}
