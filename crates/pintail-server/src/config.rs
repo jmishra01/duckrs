@@ -47,6 +47,9 @@ pub struct Config {
     /// Backups of the database files on a schedule; none without the section.
     #[serde(default)]
     pub backup: Option<Backup>,
+    /// The audit log of logins, sessions and statements; none without the section.
+    #[serde(default)]
+    pub audit: Option<Audit>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -144,6 +147,30 @@ fn default_backup_interval() -> u64 {
 
 fn default_backup_keep() -> usize {
     24
+}
+
+/// The `[audit]` section: a file of JSON lines, one per login (or client refused), session closed and statement,
+/// with the statement's SQL text. Apart from `[log]`, which never has the text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    /// the file, created readable by its owner only if it is not there, and appended to
+    pub path: PathBuf,
+    #[serde(default)]
+    pub statements: AuditStatements,
+}
+
+/// Which statements the audit log has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditStatements {
+    /// every statement
+    #[default]
+    All,
+    /// all but those that only read (`SELECT`, `SHOW`, `EXPLAIN`, ...)
+    Changes,
+    /// none: logins and sessions only
+    None,
 }
 
 /// The `[log]` section. The server logs to standard error: its start and stop, sessions, refused clients and failed
@@ -383,6 +410,28 @@ mod tests {
             assert!(config.check().unwrap_err().contains("is not hex"));
             assert!(config.tls.is_some() && config.http.is_some());
         }
+    }
+
+    #[test]
+    fn the_audit_section_parses() {
+        let config: Config = toml::from_str("plaintext = true\n[audit]\npath = \"a.jsonl\"").unwrap();
+        let audit = config.audit.unwrap();
+        assert_eq!(
+            (audit.path, audit.statements),
+            (PathBuf::from("a.jsonl"), AuditStatements::All)
+        );
+        for (text, statements) in [("changes", AuditStatements::Changes), ("none", AuditStatements::None)] {
+            let toml = format!("[audit]\npath = \"a\"\nstatements = \"{text}\"");
+            assert_eq!(
+                toml::from_str::<Config>(&toml).unwrap().audit.unwrap().statements,
+                statements
+            );
+        }
+        assert!(toml::from_str::<Config>("[audit]\npath = \"a\"\nstatements = \"reads\"").is_err());
+        assert!(
+            toml::from_str::<Config>("[audit]\nstatements = \"all\"").is_err(),
+            "path is needed"
+        );
     }
 
     #[test]
