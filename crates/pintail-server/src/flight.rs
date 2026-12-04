@@ -248,6 +248,7 @@ fn status(error: &pintail::Error) -> Status {
         ErrorKind::Interrupt => Status::cancelled(message),
         ErrorKind::Permission => Status::permission_denied(message),
         ErrorKind::Internal | ErrorKind::Fatal => Status::internal(message),
+        _ if crate::quota::is_quota_error(error) => Status::resource_exhausted(message),
         _ => Status::invalid_argument(message),
     }
 }
@@ -452,6 +453,7 @@ impl Flight {
                 protocol: "flight",
                 session: self.next_session.fetch_add(1, Ordering::Relaxed),
                 user: name,
+                quota: self.server.quota_of(&database),
                 database,
                 client,
                 audit: self.server.audit.clone(),
@@ -519,7 +521,10 @@ impl Flight {
             running.check_transaction(&transaction)?;
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
-            let result = statement(connection);
+            let result = running
+                .who
+                .check_growth_of(connection, &sql, false)
+                .and_then(|()| statement(connection));
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             let rows = result.as_ref().map_or(0, |result| result.row_count() as u64);
@@ -655,18 +660,21 @@ impl Flight {
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
             let (mut rows, mut bytes) = (0usize, 0usize);
-            let result = execute(connection, &mut |item| {
-                let item = match item {
-                    ArrowStreamItem::Schema(schema) => Item::Schema(schema),
-                    ArrowStreamItem::Batch(batch) => {
-                        rows += batch.num_rows();
-                        bytes += batch.get_array_memory_size();
-                        Item::Batch(batch)
-                    }
-                };
-                sender
-                    .blocking_send(item)
-                    .map_err(|_| pintail::Error::new(ErrorKind::Interrupt, "the client stopped reading the result"))
+            let checked = running.who.check_growth_of(connection, &sql, false);
+            let result = checked.and_then(|()| {
+                execute(connection, &mut |item| {
+                    let item = match item {
+                        ArrowStreamItem::Schema(schema) => Item::Schema(schema),
+                        ArrowStreamItem::Batch(batch) => {
+                            rows += batch.num_rows();
+                            bytes += batch.get_array_memory_size();
+                            Item::Batch(batch)
+                        }
+                    };
+                    sender
+                        .blocking_send(item)
+                        .map_err(|_| pintail::Error::new(ErrorKind::Interrupt, "the client stopped reading the result"))
+                })
             });
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
@@ -722,7 +730,10 @@ impl Flight {
             running.check_transaction(&transaction)?;
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
-            let result = change(connection);
+            let result = running
+                .who
+                .check_growth_of(connection, &sql, true)
+                .and_then(|()| change(connection));
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             let rows = result.as_ref().map_or(0, |n| u64::try_from(*n).unwrap_or(0));

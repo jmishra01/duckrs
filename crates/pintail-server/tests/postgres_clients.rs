@@ -1597,6 +1597,7 @@ async fn a_tenants_quotas_hold_for_its_database_only() {
             statement_timeout_ms: Some(1_500),
             memory_limit: Some("512MB".into()),
             threads: Some(2),
+            max_database_size: None,
         },
     );
     let address = start_with(config).await;
@@ -1746,4 +1747,69 @@ async fn a_user_without_a_password_logs_in_with_a_jwt() {
             .await
             .is_err()
     );
+}
+
+/// A database past `max_database_size` refuses the statements that would grow it (`53100`), and still reads and
+/// deletes; once it is measured under its quota again, it takes rows again.
+#[tokio::test]
+async fn a_database_at_its_storage_quota_refuses_what_would_grow_it() {
+    use pintail_server::config::Tenant;
+    let dir = TempDir::new("storage-quota");
+    let mut config = test_config();
+    config.data_dir = Some(dir.0.clone());
+    config.tenants.insert(
+        "sales".into(),
+        Tenant {
+            max_database_size: Some("1500KB".into()),
+            ..Default::default()
+        },
+    );
+    let address = start_with(config).await;
+    let client = connect(address).await;
+    client
+        .batch_execute("CREATE TABLE t AS SELECT md5(i::VARCHAR) AS s FROM range(200000) r(i)")
+        .await
+        .unwrap();
+
+    // the server measures the database every few seconds: an insert is refused once it has
+    let started = Instant::now();
+    let refused = loop {
+        match client.simple_query("INSERT INTO t VALUES ('x')").await {
+            Err(error) => break error,
+            Ok(_) if started.elapsed() < Duration::from_secs(15) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(_) => panic!("a database past its quota still grows"),
+        }
+    };
+    assert_eq!(sqlstate(&refused), "53100");
+    let message = refused.as_db_error().unwrap().message();
+    assert!(message.contains("max_database_size"), "{message}");
+    let error = client.simple_query("CREATE TABLE u (i INTEGER)").await.unwrap_err();
+    assert_eq!(sqlstate(&error), "53100");
+    let error = client.query("INSERT INTO t VALUES ($1)", &[&"y"]).await.unwrap_err();
+    assert_eq!(sqlstate(&error), "53100");
+
+    // reading and making room still run
+    let count = simple_rows(&client, "SELECT count(*) FROM t").await;
+    assert!(
+        count[0][0].as_deref().is_some_and(|n| n.starts_with("200")),
+        "{count:?}"
+    );
+    client
+        .batch_execute("DELETE FROM t; DROP TABLE t; CHECKPOINT")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        match client.simple_query("CREATE TABLE u (i INTEGER)").await {
+            Ok(_) => break,
+            Err(error) if started.elapsed() < Duration::from_secs(15) => {
+                assert_eq!(sqlstate(&error), "53100");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("the database stays full after it shrank: {error}"),
+        }
+    }
+    client.batch_execute("INSERT INTO u VALUES (1)").await.unwrap();
 }

@@ -2101,3 +2101,47 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         "the old key is gone"
     );
 }
+
+/// Over Flight too, a database past `max_database_size` refuses what would grow it.
+#[tokio::test]
+async fn a_database_at_its_storage_quota_refuses_flight_updates() {
+    let dir = std::env::temp_dir().join(format!("pintail-flight-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = config();
+    config.data_dir = Some(dir.clone());
+    config.tenants.insert(
+        "sales".into(),
+        pintail_server::config::Tenant {
+            max_database_size: Some("1500KB".into()),
+            ..Default::default()
+        },
+    );
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    client
+        .execute_update(
+            "CREATE TABLE t AS SELECT md5(i::VARCHAR) AS s FROM range(200000) r(i)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let refused = loop {
+        match client.execute_update("INSERT INTO t VALUES ('x')".into(), None).await {
+            Err(error) => break error.to_string(),
+            Ok(_) if started.elapsed() < Duration::from_secs(15) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(_) => panic!("a database past its quota still grows"),
+        }
+    };
+    assert!(refused.contains("max_database_size"), "{refused}");
+    assert!(
+        refused.contains("exhausted") || refused.contains("Exhausted"),
+        "{refused}"
+    );
+    assert_eq!(scalar(&mut client, "SELECT count(*) > 0 FROM t").await.unwrap(), "true");
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
+}
