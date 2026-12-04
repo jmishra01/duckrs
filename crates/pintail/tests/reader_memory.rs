@@ -91,3 +91,46 @@ fn reader_buffers_count_against_the_memory_limit() {
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A CSV file is read a buffer at a time, as C++ reads it, also with buffers smaller than what the sniffer samples
+/// and with lines nearly as long as a buffer: within a limit far below the file's size, the scan reads what it reads
+/// without a limit.
+#[test]
+fn small_csv_buffers_stream_within_the_memory_limit() {
+    let directory = std::env::temp_dir().join(format!("pintail-csv-streaming-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    let csv = directory.join("rows.csv");
+    // 24 MB
+    run(
+        &mut c,
+        &format!(
+            "COPY (SELECT i AS k, i * 0.5 AS v, 'a comment that is not short, number ' || i AS s \
+             FROM range(400000) r(i)) TO '{}' (HEADER)",
+            csv.display()
+        ),
+    );
+    for (options, limit) in [
+        // the sniffer's 20,480 rows don't fit in a buffer
+        ("buffer_size = 1000000", "5MB"),
+        // twice the longest line is more than a buffer
+        ("buffer_size = 4000000, max_line_size = 3000000", "12MB"),
+    ] {
+        let query = format!(
+            "SELECT count(*), sum(v), max(s) FROM read_csv('{}', {options})",
+            csv.display()
+        );
+        for threads in [1, 4] {
+            run(&mut c, &format!("SET threads = {threads}"));
+            run(&mut c, "RESET memory_limit");
+            let unlimited = one(&mut c, &query);
+            assert_eq!(unlimited[0], "400000", "{options}");
+            run(&mut c, &format!("SET memory_limit = '{limit}'"));
+            assert_eq!(one(&mut c, &query), unlimited, "{options} on {threads} threads");
+        }
+    }
+    run(&mut c, "RESET memory_limit");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
