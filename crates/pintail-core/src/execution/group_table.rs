@@ -75,8 +75,9 @@ struct Stretch {
 
 /// The groups of a table by the offsets of their values from the minima of their ranges, side by side in the bits
 /// of a slot (`PhysicalPerfectHashAggregate`): a row whose values are in their ranges finds its group by its slot,
-/// with no hash and no comparison. It has only ids the table gave out, so a slot without one, or a row out of the
-/// ranges, finds its group in the table as any row does.
+/// with no hash and no comparison. It has only ids the table gave out, so a slot without one finds its group in the
+/// table as any row does. The ranges come from statistics, so a value out of them means the statistics were wrong:
+/// that is an error, as it is in C++ (`PerfectAggregateHashTable::AddChunk`).
 #[derive(Debug)]
 struct DirectIndex {
     ranges: Vec<PerfectHashGroup>,
@@ -84,16 +85,17 @@ struct DirectIndex {
     ids: Vec<u32>,
 }
 
-/// No slot: a row with a value out of its range.
+/// No slot: groups of types the ranges do not fit.
 const NO_SLOT: u32 = u32::MAX;
 
 impl DirectIndex {
     /// The slot of each row of `groups`, or [`NO_SLOT`]: per column `bits` bits of the value's offset from the
-    /// minimum plus one, where 0 is NULL.
-    fn slots(&self, groups: &DataChunk) -> Vec<u32> {
+    /// minimum plus one, where 0 is NULL. An error for a value out of its range.
+    fn slots(&self, groups: &DataChunk) -> Result<Vec<u32>> {
         let count = groups.len();
         let mut slots = vec![0u32; count];
         let mut shift = 0;
+        let mut out_of_range = false;
         for (column, range) in groups.columns().iter().zip(&self.ranges) {
             let format = column.to_unified(count);
             // the values offsets 1 to `2^bits - 1` stand for, in the column's type: an offset is the difference
@@ -103,7 +105,7 @@ impl DirectIndex {
                 ($t:ty) => {{
                     let data = format.data::<$t>();
                     let Ok(min) = <$t>::try_from(range.min) else {
-                        return vec![NO_SLOT; count];
+                        return Ok(vec![NO_SLOT; count]);
                     };
                     let max = <$t>::try_from(last).unwrap_or(<$t>::MAX);
                     let all_valid = format.validity.all_valid();
@@ -113,12 +115,12 @@ impl DirectIndex {
                             continue;
                         }
                         let value = data[index];
-                        *slot = if (min..=max).contains(&value) {
+                        if (min..=max).contains(&value) {
                             // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
-                            *slot | (((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift)
+                            *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
                         } else {
-                            NO_SLOT
-                        };
+                            out_of_range = true;
+                        }
                     }
                 }};
             }
@@ -131,11 +133,20 @@ impl DirectIndex {
                 PhysicalType::UInt16 => offsets!(u16),
                 PhysicalType::UInt32 => offsets!(u32),
                 PhysicalType::UInt64 => offsets!(u64),
-                _ => return vec![NO_SLOT; count],
+                _ => return Ok(vec![NO_SLOT; count]),
             }
             shift += range.bits;
         }
-        slots
+        if out_of_range {
+            return Err(pintail_common::Error::new(
+                pintail_common::ErrorKind::DataCorruption,
+                format!(
+                    "Perfect hash aggregate: aggregate group exceeded total groups {}.",
+                    1u64 << shift
+                ),
+            ));
+        }
+        Ok(slots)
     }
 }
 
@@ -287,7 +298,7 @@ impl GroupTable {
             return Ok(None);
         };
         let count = groups.len();
-        let slots = direct.slots(groups);
+        let slots = direct.slots(groups)?;
         let mut ids = vec![0usize; count];
         let mut misses: Vec<u32> = Vec::new();
         for (row, &slot) in slots.iter().enumerate() {
