@@ -778,17 +778,67 @@ async fn run<T: Send + 'static>(
     session: Arc<FlightSession>,
     work: impl FnOnce(&mut Connection) -> T + Send + 'static,
 ) -> Result<T, Status> {
+    // a client that gives up on the call (its deadline passed, it went away) drops this future: the guard then
+    // interrupts the work if it runs, or the work is skipped if it has not started
+    let call = Arc::new(Mutex::new(Call::Waiting));
+    let _abandon = Abandon {
+        call: call.clone(),
+        session: session.clone(),
+    };
     let permit = server
         .query_permit()
         .await
         .map_err(|error| Status::resource_exhausted(error.to_string()))?;
-    tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut connection = crate::lock(&session.connection);
-        work(&mut connection)
+        {
+            let mut state = crate::lock(&call);
+            if *state == Call::Abandoned {
+                return None;
+            }
+            *state = Call::Running;
+        }
+        let value = work(&mut connection);
+        // under the lock the guard interrupts with, so an interrupt that came as the work ended is not left set
+        // for the session's next statement
+        let mut state = crate::lock(&call);
+        *state = Call::Done;
+        session.interrupt.clear();
+        Some(value)
     })
     .await
-    .map_err(|error| Status::internal(error.to_string()))
+    .map_err(|error| Status::internal(error.to_string()))?;
+    done.ok_or_else(|| Status::cancelled("the client gave up on the call"))
+}
+
+/// Where the work of a call is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Waiting,
+    Running,
+    Done,
+    Abandoned,
+}
+
+/// Dropped with the future of a call: when the call did not end, interrupts its work or keeps it from starting.
+struct Abandon {
+    call: Arc<Mutex<Call>>,
+    session: Arc<FlightSession>,
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        let mut state = crate::lock(&self.call);
+        match *state {
+            Call::Done => {}
+            Call::Running => {
+                self.session.interrupt.interrupt();
+                *state = Call::Abandoned;
+            }
+            Call::Waiting | Call::Abandoned => *state = Call::Abandoned,
+        }
+    }
 }
 
 /// What the blocking side of a query sends the stream of its `DoGet`.

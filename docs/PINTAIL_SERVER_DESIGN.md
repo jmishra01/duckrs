@@ -87,7 +87,10 @@ certificate):
   every later call sends. A session unused for `session_idle_secs` (600) is closed.
 - **Queries:** `GetFlightInfo(CommandStatementQuery)` prepares the statement for its schema and
   gives a ticket holding the SQL; `DoGet` runs it under `max_running_queries` and streams a batch
-  per chunk. A client that stops reading interrupts the query.
+  per chunk. A client that stops reading interrupts the query. Since phase 228 a client that gives up on any other
+  call (its deadline passes, it goes away) interrupts the statement the call runs, or keeps it from starting, so the
+  session's connection is free again: an update, an ingest, a prepare, a metadata query. The interrupt is cleared
+  under the lock it is set with as the statement ends, so it never stops the session's next statement.
 - **Updates:** `DoPut(CommandStatementUpdate)` returns the rows changed.
 - Statements are counted in `/metrics` and logged as the Postgres ones are; shutdown ends idle
   sessions at once and interrupts running ones.
@@ -296,7 +299,7 @@ Each one goes on its own branch and is useful without the server:
 |---|---|
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
-| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226) |
+| 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas |
 | 4 | Object storage (separate design, see §9) |
 

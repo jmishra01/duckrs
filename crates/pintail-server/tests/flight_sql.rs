@@ -1480,3 +1480,40 @@ async fn ingest_takes_a_batch_sent_as_one_large_message() {
     };
     assert!(error.message().contains("too large"), "{error}");
 }
+
+/// A client that gives up on a call (its deadline passes) stops the statement the call runs, so the session's
+/// connection is free for its next statement; a query that stops being read already did. (Should this regress, the
+/// test hangs rather than fails: the count that is not interrupted keeps its runtime from shutting down.)
+#[tokio::test]
+async fn an_update_whose_client_gives_up_is_interrupted() {
+    let (_server, address) = start(config()).await;
+    let mut client = logged_in(address).await;
+    let token = client.token().unwrap().clone();
+    // the same session, over a channel whose calls give up after half a second
+    let hasty = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .timeout(Duration::from_millis(500))
+        .connect()
+        .await
+        .unwrap();
+    let mut hasty = FlightSqlServiceClient::new(hasty);
+    hasty.set_token(token);
+    let error = hasty
+        .execute_update(
+            "CREATE TABLE slow AS SELECT count(*) AS c FROM range(1000000000000)".into(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("timeout") || error.to_string().contains("deadline"),
+        "{error}"
+    );
+    // without the interrupt, this waits for the count, which does not end
+    let next = tokio::time::timeout(Duration::from_secs(20), query(&mut client, "SELECT 7 AS x")).await;
+    let (_, batches) = next.expect("the session's connection is still busy").unwrap();
+    assert_eq!(column::<pintail::arrow::array::Int32Array>(&batches[0], 0).value(0), 7);
+    // the interrupted statement left nothing, and the interrupt did not stop the statement after it
+    let error = query(&mut client, "SELECT * FROM slow").await.unwrap_err();
+    assert!(error.contains("slow"), "{error}");
+}
