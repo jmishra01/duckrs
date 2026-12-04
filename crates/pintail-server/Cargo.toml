@@ -32,8 +32,13 @@ arrow-ipc = { version = "60", features = ["lz4", "zstd"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
 base64 = "0.22"
 prost = "0.14"
-# token logins: the JWKS file and a JWT's header and claims
+# token logins: the JWKS document and a JWT's header and claims
 serde_json = "1"
+# the provider's keys fetched from its jwks_uri ([oidc]): HTTP/1.1 over tokio-rustls, the Mozilla roots
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+webpki-roots = "1"
 
 [dev-dependencies]
 serde_json = "1"

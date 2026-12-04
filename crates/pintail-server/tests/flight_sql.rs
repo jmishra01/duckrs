@@ -1839,10 +1839,11 @@ async fn a_tenants_session_quota_holds_for_flight_logins() {
 /// An ES256 key of a test identity provider, its JWKS document, and JWTs it signs.
 struct Provider {
     key: ring::signature::EcdsaKeyPair,
+    kid: &'static str,
 }
 
 impl Provider {
-    fn new() -> (Self, String) {
+    fn new(kid: &'static str) -> (Self, String) {
         use base64::Engine;
         use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
         let random = ring::rand::SystemRandom::new();
@@ -1850,9 +1851,9 @@ impl Provider {
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &random).unwrap();
         let point = key.public_key().as_ref().to_vec();
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let jwks = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "k1",
+        let jwks = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": kid,
             "x": b64.encode(&point[1..33]), "y": b64.encode(&point[33..65])}]});
-        (Provider { key }, jwks.to_string())
+        (Provider { key, kid }, jwks.to_string())
     }
 
     /// A token for `email`, valid for `seconds` more.
@@ -1865,7 +1866,7 @@ impl Provider {
             .as_secs() as i64;
         let claims = serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + seconds,
                                         "email": email});
-        let header = serde_json::json!({"alg": "ES256", "kid": "k1"});
+        let header = serde_json::json!({"alg": "ES256", "kid": self.kid});
         let message = format!("{}.{}", b64.encode(header.to_string()), b64.encode(claims.to_string()));
         let signature = self
             .key
@@ -1880,14 +1881,17 @@ impl Provider {
 /// `[[users]]`, who may have no password. A session of a JWT ends when the token expires.
 #[tokio::test]
 async fn jwts_of_the_identity_provider_log_users_in() {
-    let (provider, jwks) = Provider::new();
+    let (provider, jwks) = Provider::new("k1");
     let jwks_path = std::env::temp_dir().join(format!("pintail-flight-jwks-{}.json", std::process::id()));
     std::fs::write(&jwks_path, jwks).unwrap();
     let mut config = config();
     config.oidc = Some(pintail_server::config::Oidc {
         issuer: "https://id.example".into(),
         audience: "pintail".into(),
-        jwks_path: jwks_path.clone(),
+        jwks_path: Some(jwks_path.clone()),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
         user_claim: "email".into(),
         leeway_secs: 0,
     });
@@ -1951,7 +1955,7 @@ async fn jwts_of_the_identity_provider_log_users_in() {
             .await
             .contains("expired")
     );
-    let (other, _) = Provider::new();
+    let (other, _) = Provider::new("k1");
     assert!(
         refused(other.token("carol@example.com", 300))
             .await
@@ -1978,4 +1982,122 @@ async fn jwts_of_the_identity_provider_log_users_in() {
         "{error}"
     );
     std::fs::remove_file(jwks_path).unwrap();
+}
+
+/// An HTTPS server of a JWKS document, with the test certificate: what it serves can be changed, and it counts the
+/// requests it answers.
+async fn jwks_server(jwks: Arc<std::sync::Mutex<String>>, served: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+    use rustls_pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls;
+    let cert = rustls_pki_types::CertificateDer::pem_file_iter(fixture("server.crt"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(cert, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (acceptor, jwks, served) = (acceptor.clone(), jwks.clone(), served.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                assert!(
+                    request.starts_with(b"GET /keys HTTP/1.1\r\n"),
+                    "{}",
+                    String::from_utf8_lossy(&request)
+                );
+                let body = jwks.lock().unwrap().clone();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    address
+}
+
+/// With `[oidc] jwks_uri`, the server fetches the provider's keys over HTTPS when it starts serving, and again when
+/// a token names a key id it lacks, so a rotated key logs users in without a restart; the old key then logs in nobody.
+#[tokio::test]
+async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
+    let (old, old_jwks) = Provider::new("k1");
+    let jwks = Arc::new(std::sync::Mutex::new(old_jwks));
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider_address = jwks_server(jwks.clone(), served.clone()).await;
+    let mut config = config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: None,
+        jwks_uri: Some(format!("https://localhost:{}/keys", provider_address.port())),
+        jwks_ca_path: Some(fixture("ca.crt")),
+        jwks_refresh_secs: 3_600,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+    });
+    config.users.push(User {
+        name: "carol@example.com".into(),
+        salt: String::new(),
+        salted_password: String::new(),
+        databases: vec!["sales".into()],
+    });
+    config.check().unwrap();
+    let (_server, address) = start(config).await;
+    let login = async |provider: &Provider| {
+        let mut client = client(address).await;
+        client.set_token(provider.token("carol@example.com", 300));
+        scalar(&mut client, "SELECT 1").await
+    };
+    let until_ok = async |provider: &Provider, seconds: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            match login(provider).await {
+                Ok(one) => return one,
+                Err(error) => assert!(std::time::Instant::now() < deadline, "{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    assert_eq!(until_ok(&old, 10).await, "1");
+    assert_eq!(
+        served.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "fetched once, not per login"
+    );
+
+    // the provider rotates its key: the first token of the new key id makes the server fetch again
+    let (new, new_jwks) = Provider::new("k2");
+    *jwks.lock().unwrap() = new_jwks;
+    assert!(login(&new).await.unwrap_err().contains("signature"));
+    let started = std::time::Instant::now();
+    assert_eq!(until_ok(&new, 15).await, "1");
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+    assert_eq!(served.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(
+        login(&old).await.unwrap_err().contains("signature"),
+        "the old key is gone"
+    );
 }

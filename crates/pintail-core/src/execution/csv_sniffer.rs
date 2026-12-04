@@ -140,6 +140,9 @@ fn can_cast_time(text: &str, ty: &LogicalType) -> bool {
 
 /// Whether `text` becomes a `ty` strictly, through a one value cast.
 fn casts(text: &str, ty: &LogicalType) -> bool {
+    if let Some(parses) = crate::function::cast::parses_as(ty, text.as_bytes()) {
+        return parses;
+    }
     let mut single = Vector::new(LogicalType::VARCHAR, 1);
     if single.set_value(0, &Value::varchar(text)).is_err() {
         return false;

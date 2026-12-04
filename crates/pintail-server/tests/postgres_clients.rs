@@ -1656,3 +1656,94 @@ async fn a_tenants_quotas_hold_for_its_database_only() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A JWT for `email`, valid for `seconds` more, signed by `key`, and the JWKS document of `key` (key id `k1`).
+fn jwt(key: &ring::signature::EcdsaKeyPair, email: &str, seconds: i64) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claims =
+        serde_json::json!({"iss": "https://id.example", "aud": "pintail", "exp": now + seconds, "email": email});
+    let header = serde_json::json!({"alg": "ES256", "kid": "k1"});
+    let message = format!("{}.{}", b64.encode(header.to_string()), b64.encode(claims.to_string()));
+    let signature = key.sign(&ring::rand::SystemRandom::new(), message.as_bytes()).unwrap();
+    format!("{message}.{}", b64.encode(signature.as_ref()))
+}
+
+fn es256_key() -> (ring::signature::EcdsaKeyPair, String) {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let random = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &random).unwrap();
+    let point = key.public_key().as_ref().to_vec();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let jwks = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "k1",
+        "x": b64.encode(&point[1..33]), "y": b64.encode(&point[33..65])}]});
+    (key, jwks.to_string())
+}
+
+/// With `[oidc]`, a user without a password logs in over the Postgres protocol with a JWT as its password (cleartext
+/// password authentication, inside TLS when the server has it); the token must name that user. Users with a password
+/// keep SCRAM.
+#[tokio::test]
+async fn a_user_without_a_password_logs_in_with_a_jwt() {
+    let (key, jwks) = es256_key();
+    let dir = TempDir::new("pg-jwt");
+    let jwks_path = dir.0.join("jwks.json");
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = test_config();
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: Some(jwks_path),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+    });
+    for name in ["carol@example.com", "dave@example.com"] {
+        config.users.push(User {
+            name: name.into(),
+            salt: String::new(),
+            salted_password: String::new(),
+            databases: vec!["sales".into()],
+        });
+    }
+    let address = start_with(config).await;
+    let carol = "carol@example.com";
+    let client = connect_as(address, carol, &jwt(&key, carol, 300), "sales")
+        .await
+        .unwrap();
+    assert_eq!(simple_rows(&client, "SELECT 1").await, [[Some("1".to_string())]]);
+
+    let refused = async |user: &str, token: String, database: &str| {
+        connect_as(address, user, &token, database).await.unwrap_err()
+    };
+    let error = refused(carol, jwt(&key, "dave@example.com", 300), "sales").await;
+    assert!(
+        error.contains("token authentication failed") && error.contains("dave"),
+        "{error}"
+    );
+    assert!(refused(carol, jwt(&key, carol, -60), "sales").await.contains("expired"));
+    let (other, _) = es256_key();
+    assert!(
+        refused(carol, jwt(&other, carol, 300), "sales")
+            .await
+            .contains("signature")
+    );
+    assert!(refused(carol, "a password".into(), "sales").await.contains("not a JWT"));
+    let error = refused(carol, jwt(&key, carol, 300), "hr").await;
+    assert!(error.contains("permission denied"), "{error}");
+    // a user with a password still logs in with it, and a token is no password for it
+    connect(address).await;
+    assert!(
+        connect_as(address, "alice", &jwt(&key, "alice", 300), "sales")
+            .await
+            .is_err()
+    );
+}

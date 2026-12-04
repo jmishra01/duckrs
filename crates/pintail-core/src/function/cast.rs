@@ -839,6 +839,34 @@ pub fn parse_strings<'a>(ty: &LogicalType, count: usize, text: impl Fn(usize) ->
     }
 }
 
+/// Whether `text` casts to `ty` (a VARCHAR to `ty` cast, `TRY_CAST`), for the types [`parse_strings`] reads, with the
+/// same per-value parse: without making vectors of one value. `None` for other types.
+pub fn parses_as(ty: &LogicalType, text: &[u8]) -> Option<bool> {
+    if ty.alias().is_some() {
+        return None;
+    }
+    let integer = |low: i128, high: i128| try_cast_string_to_integer(text).is_some_and(|v| (low..=high).contains(&v));
+    Some(match ty.id() {
+        LogicalTypeId::Date => time_casts::parse_date(text).is_some(),
+        LogicalTypeId::Decimal => {
+            let (width, scale) = ty.decimal_properties()?;
+            string_to_decimal(text, width, scale).is_some()
+        }
+        LogicalTypeId::Boolean => try_cast_string_to_bool(text).is_some(),
+        LogicalTypeId::Double => try_cast_string_to_double(text).is_some(),
+        LogicalTypeId::TinyInt => integer(i8::MIN.into(), i8::MAX.into()),
+        LogicalTypeId::SmallInt => integer(i16::MIN.into(), i16::MAX.into()),
+        LogicalTypeId::Integer => integer(i32::MIN.into(), i32::MAX.into()),
+        LogicalTypeId::BigInt => integer(i64::MIN.into(), i64::MAX.into()),
+        LogicalTypeId::UTinyInt => integer(0, u8::MAX.into()),
+        LogicalTypeId::USmallInt => integer(0, u16::MAX.into()),
+        LogicalTypeId::UInteger => integer(0, u32::MAX.into()),
+        LogicalTypeId::UBigInt => integer(0, u64::MAX.into()),
+        LogicalTypeId::HugeInt => try_cast_string_to_hugeint(text).is_some(),
+        _ => return None,
+    })
+}
+
 /// Any value to VARCHAR (`StringCast` and friends), row by row.
 fn to_varchar(source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
     let constant = source.vector_type() == pintail_common::vector::VectorType::Constant;
@@ -935,6 +963,10 @@ fn plain_decimal(input: &[u8], width: u8, scale: u8) -> Option<i128> {
     let mut fraction: i64 = 0;
     let mut fraction_digits: Option<usize> = None;
     for &c in digits {
+        // (checked before a digit is added, which an i64 holds only up to 18 digits)
+        if c.is_ascii_digit() && integer_digits + fraction_digits.unwrap_or(0) >= 18 {
+            return None;
+        }
         match (c, &mut fraction_digits) {
             (b'0'..=b'9', None) => {
                 integer = integer * 10 + i64::from(c - b'0');
@@ -946,9 +978,6 @@ fn plain_decimal(input: &[u8], width: u8, scale: u8) -> Option<i128> {
             }
             (b'.', None) => fraction_digits = Some(0),
             _ => return None,
-        }
-        if integer_digits + fraction_digits.unwrap_or(0) > 18 {
-            return None;
         }
     }
     let fraction_digits = fraction_digits.unwrap_or(0);
@@ -1795,7 +1824,7 @@ mod tests {
     fn plain_decimal_matches_any_decimal() {
         // `|` between them, as some are empty or have spaces
         let inputs = "0|1|-1|12.5|-12.50|0.07|1.|-0|-0.00|007|99.99|100.00|999999999999999999|1234567890123.45|12.345|\
-                      .5|-||1e2| 1|1_0|+1|1.2.3|--1|9999999999999.99";
+                      .5|-||1e2| 1|1_0|+1|1.2.3|--1|9999999999999.99|1234567890123456789|99999999999999999.99";
         for (width, scale) in [(15, 2), (4, 2), (2, 0), (18, 3), (38, 10), (3, 3)] {
             for input in inputs.split('|') {
                 let plain = plain_decimal(input.as_bytes(), width, scale);
@@ -1874,6 +1903,45 @@ mod tests {
                     assert_eq!(Some(plain), any, "{input:?}");
                 }
                 assert_eq!(string_to_integer(input.as_bytes(), hugeint), any, "{input:?}");
+            }
+        }
+    }
+
+    /// `parses_as` says what the VARCHAR cast in try mode does, value by value.
+    #[test]
+    fn parses_as_matches_the_cast() {
+        let texts = "0|-0|1|-1|+1|007|127|128|-128|-129|255|256|32767|65536|2147483648|-2147483649|\
+                     9223372036854775807|9223372036854775808|18446744073709551616|1e3|1.5|-1.5|.5|1.|.|-|+|| 1|1 |\
+                     1_000|0x1F|0b11|inf|-inf|nan|infinity|abc|t|f|true|false|yes|no|y|n|TRUE|\
+                     1992-01-02|1992-1-2|1992-01-02 10:00:00|1992-01-02T10:00:00|92-01-02|1992/01/02|1992-02-30|\
+                     -infinity|epoch|99999-01-01|0001-01-01|1992-01-02 |  1992-01-02|1992-01-02x|12.345|\
+                     99999.99|123456.789|-0.001|1e-3|12,5|3.14159265358979|1.7976931348623157e309";
+        let types = [
+            LogicalType::DATE,
+            LogicalType::BOOLEAN,
+            LogicalType::DOUBLE,
+            LogicalType::TINYINT,
+            LogicalType::SMALLINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::UTINYINT,
+            LogicalType::USMALLINT,
+            LogicalType::UINTEGER,
+            LogicalType::UBIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::decimal(15, 2),
+            LogicalType::decimal(4, 1),
+            LogicalType::decimal(18, 3),
+            LogicalType::decimal(38, 10),
+        ];
+        for ty in &types {
+            for text in texts.split('|') {
+                let mut single = Vector::new(LogicalType::VARCHAR, 1);
+                single.set_value(0, &Value::varchar(text)).unwrap();
+                let mut result = Vector::new(ty.clone(), 1);
+                let cast =
+                    cast_vector(&single, &mut result, 1, CastMode::Try).is_ok() && !result.get_value(0).is_null();
+                assert_eq!(parses_as(ty, text.as_bytes()), Some(cast), "{text:?} as {ty}");
             }
         }
     }
