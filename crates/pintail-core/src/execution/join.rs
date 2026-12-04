@@ -35,8 +35,8 @@
 
 use super::expression_executor::{MULTIPLE_ROWS, execute, select};
 use super::physical::{
-    LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered, check_buffered_rows,
-    parallel_expression,
+    ExternalInput, LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered,
+    check_buffered_rows, parallel_expression,
 };
 use super::temporary::{Buffered, Held, OperatorMemory, PartitionedSpill, SpillFile, current, estimated_bytes};
 use crate::optimizer::range_joins::{range_order, reorder_conditions};
@@ -119,6 +119,11 @@ impl PhysicalOperator for PhysicalCrossProduct {
     }
     fn operator_state(&self) -> OperatorState {
         Box::new(CrossProductState::default())
+    }
+    /// Without right rows nothing comes out, whatever the input (`CrossProductExecutor::Execute` returns
+    /// `FINISHED` on an empty RHS), so the input stops: a source without end is not read to its end.
+    fn is_finished(&self) -> bool {
+        self.right.lock().is_empty()
     }
     fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let state = state.downcast_mut::<CrossProductState>().expect("cross product state");
@@ -2165,6 +2170,15 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    /// `PhysicalHashJoin`: its probe and its build can take a CTE's rows as they come, one pushed
+    /// chunk at a time
+    fn external_input(&self) -> ExternalInput {
+        if self.name() == "HASH_JOIN" {
+            ExternalInput::SerializedFanout
+        } else {
+            ExternalInput::Unsupported
+        }
+    }
     fn explain_details(&self) -> Vec<String> {
         vec![format!("Join Type: {}", self.join_type.name())]
     }

@@ -1148,6 +1148,7 @@ pub(super) fn physical_tree(
         Some(logical) => operator_info(logical, true),
         None => op.explain_details().into_iter().map(|d| (String::new(), d)).collect(),
     };
+    info.extend(op.fanout_details());
     // the filters the plan gave a scan once it was planned (a Top-N's), after those it had
     let pushed = op.planned_filters();
     if !pushed.is_empty() {

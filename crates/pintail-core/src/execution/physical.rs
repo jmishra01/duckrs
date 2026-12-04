@@ -248,6 +248,40 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn has_unmatched_source(&self) -> bool {
         false
     }
+
+    /// Whether a pipeline with this operator, or into this sink, can take its rows straight from the
+    /// pipelines of a materialized CTE as they make them (`GetExternalInputSupport` and
+    /// `GetExternalInputCost`).
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Unsupported
+    }
+
+    /// The materialized CTE this operator is, if it is one.
+    fn as_materialized_cte(&self) -> Option<&PhysicalMaterializedCte> {
+        None
+    }
+
+    /// The scan of a CTE's rows this operator is, if it is one.
+    fn as_working_table(&self) -> Option<&PhysicalWorkingTable> {
+        None
+    }
+
+    /// Lines of `EXPLAIN` that the operator only knows once its pipelines are built: how a CTE hands
+    /// out its rows (`PhysicalCTE::ParamsToString` and `PhysicalCTEConsumerSource::ParamsToString`).
+    fn fanout_details(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+/// `PipelineExternalInputSupport` and `PipelineExternalInputCost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalInput {
+    Unsupported,
+    /// rows go through it as they come
+    Pipelined,
+    /// each pushed chunk is serialized through it (a hash join): with several consumers the CTE
+    /// can be cheaper to store
+    SerializedFanout,
 }
 
 /// Where a table scan is.
@@ -2375,6 +2409,9 @@ pub struct PhysicalFilter {
 }
 
 impl PhysicalOperator for PhysicalFilter {
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
     fn explain_details(&self) -> Vec<String> {
         vec![self.condition.to_string()]
     }
@@ -2818,6 +2855,42 @@ pub struct PhysicalMaterializedCte {
     batches: [Mutex<LocalBatches>; 2],
     /// how many rows threads sank, for the memory limit
     parallel_rows: AtomicUsize,
+    /// whether its rows can go straight to the pipelines that read them (`PhysicalCTE::exchange`):
+    /// not in or around a recursive CTE
+    pub exchange: bool,
+    /// whether its definition writes (`cte_body_has_side_effects`): it then runs to its end even if
+    /// nothing reads its rows any more
+    pub side_effects: bool,
+    /// the bytes its rows take, by the estimate (`EstimateMaterializationSize`)
+    pub estimated_size: u64,
+    /// how its rows go to what reads them, once the pipelines are built
+    pub fanout: Mutex<CteFanout>,
+    /// whether its rows are kept for scans that read them after it is done: not when every scan of
+    /// it takes them as they come (`STREAMING_FANOUT`)
+    pub store: AtomicBool,
+}
+
+/// How a materialized CTE hands out its rows (`PipelineBroadcastExchangeConsumerSummary`): its
+/// scans either take them as they come (direct) or read them once it is done (materialized).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CteFanout {
+    /// whether the pipelines are built and each scan has its mode (`CTEPipelineSelectionState`)
+    pub resolved: bool,
+    pub direct: usize,
+    pub materialized: usize,
+}
+
+impl CteFanout {
+    /// `PhysicalCTE::GetExecutionMode`
+    pub fn execution_mode(&self) -> &'static str {
+        if self.direct == 0 {
+            "MATERIALIZED"
+        } else if self.materialized > 0 {
+            "HYBRID_FANOUT"
+        } else {
+            "STREAMING_FANOUT"
+        }
+    }
 }
 
 impl PhysicalMaterializedCte {
@@ -2841,7 +2914,18 @@ impl PhysicalMaterializedCte {
             output,
             batches: Default::default(),
             parallel_rows: AtomicUsize::new(0),
+            exchange: true,
+            side_effects: false,
+            estimated_size: 0,
+            fanout: Mutex::new(CteFanout::default()),
+            store: AtomicBool::new(true),
         }
+    }
+
+    /// Whether the rows of child `input` are kept: those of the definition only while a scan reads
+    /// them after it is done.
+    fn keeps(&self, input: usize) -> bool {
+        input == 1 || self.store.load(Ordering::Relaxed)
     }
 
     /// The collection child `input` sinks into.
@@ -2868,6 +2952,37 @@ impl PhysicalOperator for PhysicalMaterializedCte {
     fn name(&self) -> &'static str {
         "CTE"
     }
+    fn as_materialized_cte(&self) -> Option<&PhysicalMaterializedCte> {
+        Some(self)
+    }
+    /// `PhysicalCTE::ParamsToString`, after the CTE name and table index. There is no exchange
+    /// buffer, so there are no buffered consumers.
+    fn fanout_details(&self) -> Vec<(String, String)> {
+        let entry = |key: &str, value: String| (key.to_string(), value);
+        let fanout = self.fanout.lock();
+        if self.exchange && !fanout.resolved {
+            let mut details = vec![entry("Execution Mode", "PIPELINE_DEPENDENT".to_string())];
+            if self.side_effects {
+                details.push(entry("Run To Completion", "true".to_string()));
+            }
+            return details;
+        }
+        let mut details = vec![entry("Execution Mode", fanout.execution_mode().to_string())];
+        if fanout.direct > 0 {
+            if self.side_effects {
+                details.push(entry("Run To Completion", "true".to_string()));
+            }
+            details.push(entry("Fanout Mode", "DIRECT".to_string()));
+            details.push(entry("Consumers", fanout.direct.to_string()));
+            details.push(entry("Direct Consumers", fanout.direct.to_string()));
+            details.push(entry("Buffered Consumers", "0".to_string()));
+            details.push(entry("Chunk Storage", "NONE".to_string()));
+        }
+        if self.exchange && fanout.materialized > 0 {
+            details.push(entry("Materialized Consumers", fanout.materialized.to_string()));
+        }
+        details
+    }
     fn explain_details(&self) -> Vec<String> {
         vec![
             format!("CTE Name: {}", self.name),
@@ -2887,6 +3002,9 @@ impl PhysicalOperator for PhysicalMaterializedCte {
         vec![0, 1]
     }
     fn sink_input(&self, input: usize, chunk: &DataChunk) -> Result<()> {
+        if !self.keeps(input) {
+            return Ok(());
+        }
         self.take_batches(input);
         self.buffered.add_chunk(chunk);
         let mut data = self.target(input).lock();
@@ -2911,6 +3029,9 @@ impl PhysicalOperator for PhysicalMaterializedCte {
         batch: usize,
         chunk: &DataChunk,
     ) -> Result<()> {
+        if !self.keeps(input) {
+            return Ok(());
+        }
         let local: &mut LocalBatches = local.downcast_mut().expect("CTE local state");
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.children[input].types().to_vec())));
@@ -2948,16 +3069,43 @@ impl PhysicalOperator for PhysicalMaterializedCte {
     }
 }
 
-/// The rows of the last round of a recursive CTE.
+/// The rows of the last round of a recursive CTE, of a materialized CTE, or of a delim join.
 #[derive(Debug)]
 pub struct PhysicalWorkingTable {
     pub types: Vec<LogicalType>,
     pub working: Arc<Mutex<ColumnDataCollection>>,
+    /// as a consumer of a materialized CTE that pushes its rows into this scan's pipeline: which
+    /// one (`PhysicalCTEConsumerSource::consumer_idx`)
+    pub direct: Mutex<Option<usize>>,
+}
+
+impl PhysicalWorkingTable {
+    pub fn new(types: Vec<LogicalType>, working: Arc<Mutex<ColumnDataCollection>>) -> Self {
+        Self {
+            types,
+            working,
+            direct: Mutex::new(None),
+        }
+    }
 }
 
 impl PhysicalOperator for PhysicalWorkingTable {
     fn name(&self) -> &'static str {
         "CTE_SCAN"
+    }
+    fn as_working_table(&self) -> Option<&PhysicalWorkingTable> {
+        Some(self)
+    }
+    /// `PhysicalCTEConsumerSource::ParamsToString`, after the CTE index: the profiler shows the
+    /// parameters of the source that ran, which is the consumer source of a direct consumer.
+    fn fanout_details(&self) -> Vec<(String, String)> {
+        match *self.direct.lock() {
+            Some(consumer) => vec![
+                ("CTE Mode".to_string(), "DIRECT".to_string()),
+                ("Consumer".to_string(), consumer.to_string()),
+            ],
+            None => Vec::new(),
+        }
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
@@ -3290,6 +3438,9 @@ pub struct PhysicalProjection {
 }
 
 impl PhysicalOperator for PhysicalProjection {
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
     fn name(&self) -> &'static str {
         "PROJECTION"
     }
@@ -3350,6 +3501,9 @@ pub struct PhysicalSecureView {
 }
 
 impl PhysicalOperator for PhysicalSecureView {
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
     fn name(&self) -> &'static str {
         "SECURE_VIEW"
     }
@@ -5012,6 +5166,14 @@ impl PhysicalAggregate {
 }
 
 impl PhysicalOperator for PhysicalAggregate {
+    /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
+    fn external_input(&self) -> ExternalInput {
+        if self.partitioned {
+            ExternalInput::Unsupported
+        } else {
+            ExternalInput::Pipelined
+        }
+    }
     fn name(&self) -> &'static str {
         if self.groups.is_empty() && self.grouping_sets.len() == 1 {
             "UNGROUPED_AGGREGATE"
