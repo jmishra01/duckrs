@@ -24,11 +24,12 @@
 //! more arrive. It is all or nothing: in the session's transaction if it names one, else in one of its own.
 
 use crate::Server;
+use crate::audit::Login;
 use crate::flight_catalog::{self, KeySide};
 use crate::flight_session_options as options;
 use crate::flight_sql_info;
 use crate::metrics::{QueryOutcome, Refusal};
-use crate::session::{Who, command, log_statement};
+use crate::session::{Who, log_statement};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -96,6 +97,8 @@ pub(crate) struct FlightSession {
     ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
+    /// one of its database's `[tenants]` `max_connections`, if it has a quota
+    _tenant_slot: Option<OwnedSemaphorePermit>,
 }
 
 /// A statement a client prepared, and the rows of parameter values it bound last: one for a query, one per run for
@@ -174,6 +177,10 @@ impl Drop for FlightSession {
             statements = self.statements.load(Ordering::Relaxed), seconds = self.opened.elapsed().as_secs_f64(),
             "session closed"
         );
+        if let Some(audit) = &self.who.audit {
+            let statements = self.statements.load(Ordering::Relaxed);
+            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64());
+        }
     }
 }
 
@@ -328,7 +335,7 @@ impl Flight {
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             let rows = result.as_ref().map_or(0, |result| result.row_count() as u64);
-            log_statement(&running.who, &command(&sql), started, rows, kind);
+            log_statement(&running.who, &sql, started, rows, kind);
             let result = result.map_err(|error| status(&error))?;
             pintail::record_batches(&result, usize::MAX).map_err(|error| status(&error))
         })
@@ -476,7 +483,7 @@ impl Flight {
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             server.metrics.sent(rows, bytes);
-            log_statement(&running.who, &command(&sql), started, rows as u64, kind);
+            log_statement(&running.who, &sql, started, rows as u64, kind);
             {
                 // a cancel that came as the query ended must not stop the next statement of a transaction
                 let mut ticket = crate::lock(&running.running);
@@ -531,7 +538,7 @@ impl Flight {
             let kind = result.as_ref().err().map(|error| error.kind);
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             let rows = result.as_ref().map_or(0, |n| u64::try_from(*n).unwrap_or(0));
-            log_statement(&running.who, &command(&sql), started, rows, kind);
+            log_statement(&running.who, &sql, started, rows, kind);
             result.map_err(|error| status(&error))
         })
         .await?
@@ -552,7 +559,7 @@ impl Flight {
         self.server
             .metrics
             .query(QueryOutcome::of(kind), Some(started.elapsed()));
-        log_statement(&session.who, &command(sql), started, 0, kind);
+        log_statement(&session.who, sql, started, 0, kind);
         result.map_err(|error| status(&error))
     }
 
@@ -760,6 +767,14 @@ fn changed_rows(properties: Option<pintail::StatementProperties>, result: &pinta
     }
 }
 
+/// The user name of a call's Basic credentials, without its password: for the audit line of a failed login.
+fn basic_user(metadata: &MetadataMap) -> Option<String> {
+    let encoded = header(metadata, "authorization")?.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    text.split_once(':').map(|(name, _)| name.to_string())
+}
+
 /// What a statement's `FlightInfo` does: a query runs when its ticket is read; anything else runs at once.
 enum Plan {
     Query(Schema),
@@ -908,7 +923,7 @@ async fn run<T: Send + 'static>(
         session: session.clone(),
     };
     let permit = server
-        .query_permit()
+        .query_permit(&session.who.database)
         .await
         .map_err(|error| Status::resource_exhausted(error.to_string()))?;
     let done = tokio::task::spawn_blocking(move || {
@@ -987,6 +1002,9 @@ impl FlightSqlService for Flight {
         let metadata = request.metadata();
         let name = self.check_login(metadata).inspect_err(|error| {
             tracing::warn!(target: "pintail_server::login", client = %client, reason = %error.message(), "login failed");
+            let user = basic_user(metadata);
+            self.server
+                .audit_login("flight", &client, user.as_deref(), None, None, Login::Failed, Some(error.message()));
         })?;
         let user = self.server.config.user(&name).expect("checked");
         let database = match header(metadata, "database") {
@@ -1000,6 +1018,16 @@ impl FlightSqlService for Flight {
             tracing::warn!(
                 target: "pintail_server::login", client = %client, user = %name, database = %database, "login failed"
             );
+            let reason = "the user may not open the database";
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Failed,
+                Some(reason),
+            );
             return Err(Status::permission_denied(format!(
                 "user {name:?} may not open database {database:?}"
             )));
@@ -1010,13 +1038,43 @@ impl FlightSqlService for Flight {
         let Ok(slot) = self.server.connections.clone().try_acquire_owned() else {
             self.server.metrics.refused(Refusal::TooMany);
             tracing::warn!(target: "pintail_server::session", client = %client, "client refused: max_connections reached");
+            let reason = "max_connections reached";
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Refused,
+                Some(reason),
+            );
             return Err(Status::resource_exhausted(
                 "too many sessions: limits.max_connections reached",
             ));
         };
+        let Ok(tenant_slot) = self.server.tenant_connection(&database) else {
+            self.server.metrics.refused(Refusal::TooMany);
+            tracing::warn!(
+                target: "pintail_server::session", client = %client, database = %database,
+                "client refused: the database's max_connections reached"
+            );
+            let reason = Some("the database's max_connections reached");
+            self.server.audit_login(
+                "flight",
+                &client,
+                Some(&name),
+                Some(&database),
+                None,
+                Login::Refused,
+                reason,
+            );
+            return Err(Status::resource_exhausted(format!(
+                "too many sessions of database {database:?}: tenants.{database}.max_connections reached"
+            )));
+        };
         let permit = self
             .server
-            .query_permit()
+            .query_permit(&database)
             .await
             .map_err(|error| Status::resource_exhausted(error.to_string()))?;
         let server = self.server.clone();
@@ -1034,10 +1092,12 @@ impl FlightSqlService for Flight {
         let token = crate::config::to_hex(&token);
         let session = Arc::new(FlightSession {
             who: Who {
+                protocol: "flight",
                 session: self.next_session.fetch_add(1, Ordering::Relaxed),
                 user: name,
                 database,
                 client,
+                audit: self.server.audit.clone(),
             },
             interrupt: connection.interrupt_handle(),
             connection: Mutex::new(connection),
@@ -1050,11 +1110,22 @@ impl FlightSqlService for Flight {
             running: Mutex::default(),
             ran: Mutex::default(),
             _slot: slot,
+            _tenant_slot: tenant_slot,
         });
         tracing::info!(
             target: "pintail_server::session",
             session = session.who.session, user = %session.who.user, database = %session.who.database,
             client = %session.who.client, protocol = "flight", "session opened"
+        );
+        let who = &session.who;
+        self.server.audit_login(
+            "flight",
+            &who.client,
+            Some(&who.user),
+            Some(&who.database),
+            Some(who.session),
+            Login::Ok,
+            None,
         );
         crate::lock(&self.server.flight_sessions).insert(token.clone(), session);
         let answer = HandshakeResponse {
@@ -1078,11 +1149,15 @@ impl FlightSqlService for Flight {
         let session = self.session(request.metadata())?;
         let checking = session.clone();
         let planned = query.clone();
-        let plan = run(self.server.clone(), session.clone(), move |connection| -> Result<Plan, Status> {
-            checking.check_transaction(&planned.transaction_id)?;
-            let statement = connection.prepare(&planned.query).map_err(|error| status(&error))?;
-            Ok(plan(&statement))
-        })
+        let plan = run(
+            self.server.clone(),
+            session.clone(),
+            move |connection| -> Result<Plan, Status> {
+                checking.check_transaction(&planned.transaction_id)?;
+                let statement = connection.prepare(&planned.query).map_err(|error| status(&error))?;
+                Ok(plan(&statement))
+            },
+        )
         .await??;
         let ticket = match plan {
             Plan::Query(schema) => {

@@ -47,6 +47,12 @@ pub struct Config {
     /// Backups of the database files on a schedule; none without the section.
     #[serde(default)]
     pub backup: Option<Backup>,
+    /// The audit log of logins, sessions and statements; none without the section.
+    #[serde(default)]
+    pub audit: Option<Audit>,
+    /// Quotas of a database (a tenant), by its name: `[tenants.sales]`. What one leaves out is `[limits]`'s.
+    #[serde(default)]
+    pub tenants: std::collections::BTreeMap<String, Tenant>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -146,6 +152,30 @@ fn default_backup_keep() -> usize {
     24
 }
 
+/// The `[audit]` section: a file of JSON lines, one per login (or client refused), session closed and statement,
+/// with the statement's SQL text. Apart from `[log]`, which never has the text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    /// the file, created readable by its owner only if it is not there, and appended to
+    pub path: PathBuf,
+    #[serde(default)]
+    pub statements: AuditStatements,
+}
+
+/// Which statements the audit log has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditStatements {
+    /// every statement
+    #[default]
+    All,
+    /// all but those that only read (`SELECT`, `SHOW`, `EXPLAIN`, ...)
+    Changes,
+    /// none: logins and sessions only
+    None,
+}
+
 /// The `[log]` section. The server logs to standard error: its start and stop, sessions, refused clients and failed
 /// logins, and one line per statement with its session, user, database, command, rows, duration and outcome. Never
 /// the SQL text or its parameter values, which can hold personal data.
@@ -176,6 +206,23 @@ pub enum LogLevel {
     #[default]
     Info,
     Debug,
+}
+
+/// The quotas of one database, its tenant (`[tenants.<database>]`), each in place of `[limits]`'s for it. The
+/// server-wide `max_connections` and `max_running_queries` still hold too: a tenant's are at most a share of them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tenant {
+    /// Sessions of the database at once; a client past them is refused (`53300`).
+    pub max_connections: Option<usize>,
+    /// Queries of the database running at once; one past them waits its turn, as for `[limits]`.
+    pub max_running_queries: Option<usize>,
+    /// How long one of its statements may run, in milliseconds; 0 is no limit.
+    pub statement_timeout_ms: Option<u64>,
+    /// The memory its queries may hold (`memory_limit`).
+    pub memory_limit: Option<String>,
+    /// The threads one of its queries runs on.
+    pub threads: Option<usize>,
 }
 
 /// The limits of the `[limits]` section.
@@ -256,9 +303,26 @@ impl Config {
             return Err("limits.threads must be at least 1".into());
         }
         if let Some(limit) = &self.limits.memory_limit
-            && (limit.is_empty() || !limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' '))
+            && !is_size(limit)
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        for (name, tenant) in &self.tenants {
+            if !valid_database_name(name) {
+                return Err(format!("[tenants.{name}]: {name:?} is not a database name"));
+            }
+            if tenant.max_connections == Some(0) || tenant.max_running_queries == Some(0) || tenant.threads == Some(0) {
+                return Err(format!(
+                    "tenants.{name}: max_connections, max_running_queries and threads must be at least 1"
+                ));
+            }
+            if let Some(limit) = &tenant.memory_limit
+                && !is_size(limit)
+            {
+                return Err(format!(
+                    "tenants.{name}.memory_limit {limit:?} is not a size such as \"4GB\""
+                ));
+            }
         }
         if let Some(backup) = &self.backup {
             let Some(data_dir) = &self.data_dir else {
@@ -288,6 +352,12 @@ impl Config {
     pub fn user(&self, name: &str) -> Option<&User> {
         self.users.iter().find(|user| user.name == name)
     }
+}
+
+/// Whether `limit` looks like a size (`"4GB"`, `"1.5 GiB"`): it is put in a `SET`, so it holds only letters, digits,
+/// dots and spaces.
+fn is_size(limit: &str) -> bool {
+    !limit.is_empty() && limit.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ' ')
 }
 
 /// Whether `name` can be a database name: it becomes a file name, so it can't hold a path.
@@ -383,6 +453,49 @@ mod tests {
             assert!(config.check().unwrap_err().contains("is not hex"));
             assert!(config.tls.is_some() && config.http.is_some());
         }
+    }
+
+    #[test]
+    fn tenants_parse_and_are_checked() {
+        let text = "plaintext = true\n[tenants.sales]\nmax_connections = 5\nmemory_limit = \"1GB\"\nthreads = 2";
+        let config: Config = toml::from_str(text).unwrap();
+        config.check().unwrap();
+        let sales = &config.tenants["sales"];
+        assert_eq!(
+            (sales.max_connections, sales.max_running_queries, sales.threads),
+            (Some(5), None, Some(2))
+        );
+        for (text, wrong) in [
+            ("[tenants.\"../x\"]\nthreads = 1", "not a database name"),
+            ("[tenants.sales]\nmax_running_queries = 0", "at least 1"),
+            ("[tenants.sales]\nmemory_limit = \"1GB'; SET x = 1; --\"", "not a size"),
+        ] {
+            let config: Config = toml::from_str(&format!("plaintext = true\n{text}")).unwrap();
+            assert!(config.check().unwrap_err().contains(wrong), "{text}");
+        }
+        assert!(toml::from_str::<Config>("[tenants.sales]\nmax_sessions = 1").is_err());
+    }
+
+    #[test]
+    fn the_audit_section_parses() {
+        let config: Config = toml::from_str("plaintext = true\n[audit]\npath = \"a.jsonl\"").unwrap();
+        let audit = config.audit.unwrap();
+        assert_eq!(
+            (audit.path, audit.statements),
+            (PathBuf::from("a.jsonl"), AuditStatements::All)
+        );
+        for (text, statements) in [("changes", AuditStatements::Changes), ("none", AuditStatements::None)] {
+            let toml = format!("[audit]\npath = \"a\"\nstatements = \"{text}\"");
+            assert_eq!(
+                toml::from_str::<Config>(&toml).unwrap().audit.unwrap().statements,
+                statements
+            );
+        }
+        assert!(toml::from_str::<Config>("[audit]\npath = \"a\"\nstatements = \"reads\"").is_err());
+        assert!(
+            toml::from_str::<Config>("[audit]\nstatements = \"all\"").is_err(),
+            "path is needed"
+        );
     }
 
     #[test]

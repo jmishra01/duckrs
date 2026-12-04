@@ -51,6 +51,50 @@ fn offset_index(file: &mut File, chunk: &ColumnChunkMetaData) -> Option<Vec<Page
         .collect()
 }
 
+/// `ColumnReader::RegisterPrefetch` with a page index: the byte ranges of `chunk` the rows `ranges` of its row
+/// group of `rows` rows are read from, what is before its first data page (the dictionary) and the pages that
+/// hold one of them. `None` where it has no OffsetIndex that can be used.
+pub(super) fn page_ranges(
+    path: &str,
+    file_size: u64,
+    chunk: &ColumnChunkMetaData,
+    rows: u64,
+    ranges: &[RowRange],
+) -> Option<Vec<(u64, u64)>> {
+    let mut file = File::open(path).ok()?;
+    let locations = offset_index(&mut file, chunk)?;
+    if !offset_index_is_valid(&locations, rows, file_size, chunk) {
+        return None;
+    }
+    let chunk_start = chunk_offset(chunk);
+    let first_data_page = locations[0].offset as u64;
+    let mut result = Vec::new();
+    if chunk_start < first_data_page {
+        result.push((chunk_start, first_data_page - chunk_start));
+    }
+    for (page, location) in locations.iter().enumerate() {
+        let begin = location.first_row_index as u64;
+        let end = locations.get(page + 1).map_or(rows, |next| next.first_row_index as u64);
+        // `PageIndexNeedsRows`
+        if ranges.iter().any(|range| range.begin < end && begin < range.end) {
+            result.push((location.offset as u64, location.compressed_page_size as u64));
+        }
+    }
+    Some(result)
+}
+
+/// `ParquetColumnChunkFileOffset`: where a column chunk starts, its dictionary or index page if it has one.
+pub(super) fn chunk_offset(chunk: &ColumnChunkMetaData) -> u64 {
+    let mut offset = chunk.data_page_offset();
+    if let Some(dictionary) = chunk.dictionary_page_offset() {
+        offset = offset.min(dictionary);
+    }
+    if let Some(index) = chunk.index_page_offset() {
+        offset = offset.min(index);
+    }
+    offset.max(0) as u64
+}
+
 /// `HasColumnIndex` and `HasOffsetIndex`.
 fn has_page_index(chunk: &ColumnChunkMetaData) -> bool {
     let positive =
@@ -96,6 +140,24 @@ fn offset_index_is_valid(locations: &[PageLocation], rows: u64, file_size: u64, 
     true
 }
 
+/// [`offset_index_is_valid`] of an offset index the `parquet` crate read.
+pub(super) fn arrow_offset_index_is_valid(
+    locations: &[parquet::file::page_index::offset_index::PageLocation],
+    rows: u64,
+    file_size: u64,
+    chunk: &ColumnChunkMetaData,
+) -> bool {
+    let locations: Vec<PageLocation> = locations
+        .iter()
+        .map(|location| PageLocation {
+            offset: location.offset,
+            compressed_page_size: location.compressed_page_size as i64,
+            first_row_index: location.first_row_index,
+        })
+        .collect();
+    offset_index_is_valid(&locations, rows, file_size, chunk)
+}
+
 /// `PageRowCount`.
 fn page_rows(locations: &[PageLocation], page: usize, rows: u64) -> u64 {
     let begin = locations[page].first_row_index as u64;
@@ -138,7 +200,7 @@ fn intersect(left: &[RowRange], right: &[RowRange]) -> Vec<RowRange> {
 }
 
 /// The columns `expr` reads.
-fn referenced(expr: &BoundExpr, columns: &mut Vec<usize>) {
+pub(super) fn referenced(expr: &BoundExpr, columns: &mut Vec<usize>) {
     if let BoundExprKind::Reference(at) = expr.kind
         && !columns.contains(&at)
     {

@@ -17,6 +17,7 @@ sha2 = "0.10"
 ring = "0.17"
 arrow = { version = "60", default-features = false }
 parquet = { version = "60", features = ["arrow_canonical_extension_types"] }
+bytes = "1"
 pintail = { path = "crates/pintail" }
 pintail-common = { path = "crates/pintail-common" }
 pintail-core = { path = "crates/pintail-core" }

@@ -1,0 +1,619 @@
+// Ported from duckdb/extension/parquet/include/thrift_tools.hpp (`ReadHead`, `ReadHeadComparator`,
+// `ReadAheadBuffer`, `ThriftFileTransport`), duckdb/extension/parquet/parquet_prefetch_cost_model.cpp,
+// duckdb/src/storage/external_file_cache/caching_file_system.cpp (`ReadThroughputEstimator`) and the prefetch
+// parts of duckdb/extension/parquet/parquet_reader.cpp @ rust-port-baseline
+//
+//! Prefetching the byte ranges of a row group. The ranges the scan will read are registered first, ranges
+//! closer than the accepted gap merging into one read head; the heads are then read whole, each with one read,
+//! and the `parquet` crate's page reader is served from them ([`PrefetchFile`]). A head registered but not
+//! fetched is read when the page reader first reaches it, so the payload of a row group whose filter columns
+//! match nothing is never read.
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use parquet::file::reader::{ChunkReader, Length};
+use pintail_common::{Error, ErrorKind, Result};
+use std::fs::File;
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// `ReadHeadComparator::DEFAULT_ACCEPTED_COLUMN_GAP`: 16 KiB.
+pub const DEFAULT_ACCEPTED_COLUMN_GAP: u64 = 1 << 14;
+/// `PrefetchCostModel::GAP_MIN`: 4 KiB.
+pub const GAP_MIN: u64 = 1 << 12;
+/// `PrefetchCostModel::GAP_MAX`: 32 MiB.
+pub const GAP_MAX: u64 = 32 << 20;
+
+/// `ParquetReaderPrefetchConfig::WHOLE_GROUP_PREFETCH_MINIMUM_SCAN`: the part of a row group's span the scan
+/// reads for it to be read whole.
+pub const WHOLE_GROUP_PREFETCH_MINIMUM_SCAN: f64 = 0.95;
+/// `ParquetReaderPrefetchConfig::PREFETCH_FILTER_MINIMUM_MATCH_RATIO`: the part of the row groups with a row
+/// that passes the filters, past which the filters are taken not to be selective.
+pub const PREFETCH_FILTER_MINIMUM_MATCH_RATIO: f64 = 0.9;
+/// `ParquetReaderPrefetchConfig::FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN`: before any row group was filtered,
+/// the filter columns are read first only if they are at most this part of the span.
+pub const FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN: f64 = 0.05;
+
+/// What reading a range that no head holds reads at once.
+const FALLBACK_READ: u64 = 8 << 10;
+
+/// `ParquetPrefetchStrategy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    /// the whole row group in one read
+    WholeGroup,
+    /// the filter columns first, the others only if a row passes
+    PrefetchFilters,
+    /// all the columns read, at once
+    ColumnWiseEager,
+    PrefetchFiltersPages,
+    ColumnWiseEagerPages,
+}
+
+impl Strategy {
+    /// `ParquetPrefetchStrategyToString`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Strategy::WholeGroup => "whole_group",
+            Strategy::PrefetchFilters => "prefetch_filters",
+            Strategy::ColumnWiseEager => "column_wise_eager",
+            Strategy::PrefetchFiltersPages => "prefetch_filters_pages",
+            Strategy::ColumnWiseEagerPages => "column_wise_eager_pages",
+        }
+    }
+
+    /// Whether the payload columns are read only once a row passes the filters.
+    pub fn lazy(self) -> bool {
+        matches!(self, Strategy::PrefetchFilters | Strategy::PrefetchFiltersPages)
+    }
+}
+
+/// `ParquetPrefetchStrategyOption`: the `prefetch_strategy` option of `read_parquet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrategyOption {
+    #[default]
+    Auto,
+    WholeGroup,
+}
+
+/// What the scan prefetches with: the settings and options it was bound with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrefetchOptions {
+    /// `disable_parquet_prefetching`
+    pub disabled: bool,
+    pub strategy: StrategyOption,
+    /// `parquet_prefetch_column_gap`, if set
+    pub column_gap: Option<u64>,
+}
+
+/// `ReadThroughputEstimator`: a least-squares fit of the time of the reads on their sizes.
+#[derive(Debug, Default, Clone)]
+pub struct ThroughputEstimator {
+    samples: u64,
+    sum_bytes: f64,
+    sum_seconds: f64,
+    sum_bytes_sq: f64,
+    sum_bytes_seconds: f64,
+}
+
+impl ThroughputEstimator {
+    pub fn add_sample(&mut self, seconds: f64, bytes: u64) {
+        let b = bytes as f64;
+        self.samples += 1;
+        self.sum_bytes += b;
+        self.sum_seconds += seconds;
+        self.sum_bytes_sq += b * b;
+        self.sum_bytes_seconds += b * seconds;
+    }
+
+    /// The latency and the bandwidth, once reads of two sizes give them (`TryEstimate`).
+    pub fn estimate(&self) -> Option<(f64, f64)> {
+        if self.samples < 2 {
+            return None;
+        }
+        let n = self.samples as f64;
+        let variance = self.sum_bytes_sq - self.sum_bytes * self.sum_bytes / n;
+        if !positive(variance) {
+            return None;
+        }
+        let slope = (self.sum_bytes_seconds - self.sum_bytes * self.sum_seconds / n) / variance;
+        let intercept = (self.sum_seconds - slope * self.sum_bytes) / n;
+        if !positive(slope) || !positive(intercept) {
+            return None;
+        }
+        Some((intercept, 1.0 / slope))
+    }
+}
+
+/// `PrefetchCostModelState`: the latency and bandwidth of the reads, as an average of the estimates.
+#[derive(Debug, Default, Clone)]
+pub struct CostModel {
+    latency: f64,
+    bandwidth: f64,
+    measured: bool,
+}
+
+impl CostModel {
+    /// `PrefetchCostModelState::ALPHA`
+    const ALPHA: f64 = 0.5;
+
+    /// `RefineFromEstimate`
+    pub fn refine(&mut self, (latency, bandwidth): (f64, f64)) {
+        if !positive(latency) || !positive(bandwidth) {
+            return;
+        }
+        if !self.measured {
+            (self.latency, self.bandwidth, self.measured) = (latency, bandwidth, true);
+        } else {
+            self.latency = Self::ALPHA * latency + (1.0 - Self::ALPHA) * self.latency;
+            self.bandwidth = Self::ALPHA * bandwidth + (1.0 - Self::ALPHA) * self.bandwidth;
+        }
+    }
+
+    /// `TryGetColumnGapSize`: the bytes a read of its own costs as much time as, within [`GAP_MIN`, `GAP_MAX`].
+    pub fn column_gap(&self) -> Option<u64> {
+        if !self.measured {
+            return None;
+        }
+        let gap = self.latency * self.bandwidth;
+        Some(if !positive(gap) {
+            GAP_MIN
+        } else if gap >= GAP_MAX as f64 {
+            GAP_MAX
+        } else {
+            (gap as u64).max(GAP_MIN)
+        })
+    }
+}
+
+/// `ReadHead`: a range of the file read with one read.
+#[derive(Debug)]
+struct ReadHead {
+    location: u64,
+    size: u64,
+    data: Option<Bytes>,
+}
+
+impl ReadHead {
+    fn end(&self) -> u64 {
+        self.location + self.size
+    }
+}
+
+/// `ReadAheadBuffer` of a file: its read heads, and those that registered ranges still merge into.
+#[derive(Debug)]
+pub struct ReadAhead {
+    path: String,
+    file: Arc<File>,
+    len: u64,
+    /// in the order they were registered (C++ puts each in front: its index from the back)
+    heads: Vec<ReadHead>,
+    /// `merge_set`: the heads ranges merge into, in the order of the set
+    merge: Vec<usize>,
+    gap: u64,
+    estimator: ThroughputEstimator,
+    /// what the fetched heads hold of the memory limit
+    held: Option<crate::execution::temporary::Held>,
+    /// the `FileSystem` log of the reads, kept from when the file was opened
+    logger: Option<Arc<crate::logging::LogTarget>>,
+}
+
+impl ReadAhead {
+    pub fn new(path: &str, file: Arc<File>, len: u64, logger: Option<Arc<crate::logging::LogTarget>>) -> Self {
+        Self {
+            path: path.to_string(),
+            file,
+            len,
+            heads: Vec::new(),
+            merge: Vec::new(),
+            gap: DEFAULT_ACCEPTED_COLUMN_GAP,
+            estimator: ThroughputEstimator::default(),
+            held: None,
+            logger,
+        }
+    }
+
+    pub fn gap(&self) -> u64 {
+        self.gap
+    }
+
+    /// `SetAcceptedColumnGap`
+    pub fn set_gap(&mut self, gap: u64) {
+        debug_assert!(self.merge.is_empty());
+        self.gap = gap;
+    }
+
+    pub fn estimate(&self) -> Option<(f64, f64)> {
+        self.estimator.estimate()
+    }
+
+    /// `ReadHeadComparator`: `a` comes before `b`, with the gap between them.
+    fn before(&self, (a_start, a_end): (u64, u64), b_start: u64) -> bool {
+        let a_end = a_end.checked_add(self.gap).unwrap_or(a_end);
+        a_start < b_start && a_end < b_start
+    }
+
+    fn span(&self, head: usize) -> (u64, u64) {
+        (self.heads[head].location, self.heads[head].end())
+    }
+
+    /// `AddReadHead`: registers `[pos, pos + len)`, merged into a head it is within the gap of if `merge`.
+    pub fn add(&mut self, pos: u64, len: u64, merge: bool) -> Result<()> {
+        let key = (pos, pos + len);
+        // `std::set::find`: the first head not before the range, if the range is not before it either
+        let at = self.merge.iter().position(|&head| !self.before(self.span(head), pos));
+        if merge
+            && let Some(at) = at
+            && !self.before(key, self.heads[self.merge[at]].location)
+        {
+            let head = &mut self.heads[self.merge[at]];
+            let start = head.location.min(pos);
+            head.size = head.end().max(key.1) - start;
+            head.location = start;
+            return Ok(());
+        }
+        if key.1 > self.len {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "Prefetch registered for bytes outside file: {}, attempted range: [{pos}, {}), file size: {}",
+                    self.path, key.1, self.len
+                ),
+            ));
+        }
+        self.heads.push(ReadHead {
+            location: pos,
+            size: len,
+            data: None,
+        });
+        if merge {
+            let head = self.heads.len() - 1;
+            self.merge.insert(at.unwrap_or(self.merge.len()), head);
+        }
+        Ok(())
+    }
+
+    /// `FinalizeRegistration`: what is registered from now on merges only with what follows.
+    pub fn finalize(&mut self) {
+        self.merge.clear();
+    }
+
+    /// `ClearPrefetch`
+    pub fn clear(&mut self) {
+        self.heads.clear();
+        self.merge.clear();
+        if let Some(held) = &mut self.held {
+            let _ = held.set(0, String::new);
+        }
+    }
+
+    pub fn head_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// `GetReadHead`: the head `[pos, pos + len)` is within, a fetched one first, the one registered last first.
+    fn find(&self, pos: u64, len: u64) -> Option<usize> {
+        let mut unfetched = None;
+        for (at, head) in self.heads.iter().enumerate().rev() {
+            if pos >= head.location && pos < head.end() && len <= head.end() - pos {
+                if head.data.is_some() {
+                    return Some(at);
+                }
+                unfetched.get_or_insert(at);
+            }
+        }
+        unfetched
+    }
+
+    /// The end of the head that holds `pos` (a byte of it), if one does.
+    pub fn head_end(&self, pos: u64) -> Option<(usize, u64)> {
+        self.find(pos, 1).map(|at| (at, self.heads[at].end()))
+    }
+
+    /// `ReadHead::Fetch`: reads the head, timing the read for the cost model.
+    fn fetch(&mut self, at: usize) -> Result<()> {
+        if self.heads[at].data.is_some() {
+            return Ok(());
+        }
+        let (location, size) = (self.heads[at].location, self.heads[at].size);
+        if location + size > self.len {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "Prefetch registered requested for bytes outside file",
+            ));
+        }
+        let held = self.held.get_or_insert_with(|| {
+            crate::execution::temporary::current().held(pintail_common::memory_tag::MemoryTag::ExternalFileCache)
+        });
+        let bytes = held.bytes() + size as usize;
+        held.set(bytes, || crate::execution::temporary::block_error(size as usize))?;
+        let start = Instant::now();
+        let data = read_range(&self.file, &self.path, location, size)?;
+        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "READ", Some((size as i64, location)));
+        self.estimator.add_sample(start.elapsed().as_secs_f64(), size);
+        self.heads[at].data = Some(data);
+        Ok(())
+    }
+
+    /// Fetches the heads `range` of the order they were registered in (`CollectIOTasks`).
+    pub fn fetch_range(&mut self, range: std::ops::Range<usize>) -> Result<()> {
+        for at in range {
+            self.fetch(at)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes `[pos, pos + len)` from the head that holds them, fetching it if it has not been.
+    fn bytes(&mut self, pos: u64, len: u64) -> Result<Option<Bytes>> {
+        let Some(at) = self.find(pos, len) else {
+            return Ok(None);
+        };
+        self.fetch(at)?;
+        let head = &self.heads[at];
+        let from = (pos - head.location) as usize;
+        Ok(head.data.as_ref().map(|data| data.slice(from..from + len as usize)))
+    }
+
+    /// `ParquetLoggerPrefetchMetrics::GeneratePrefetchGroup`: the columns `requested` by the head they are read
+    /// with, in the order of the heads, and with them the chunks of `chunks` the heads read as well
+    /// (`*path*`), each group by the offsets in the file.
+    pub fn prefetch_groups(
+        &self,
+        requested: &mut Vec<(String, u64)>,
+        chunks: &[(String, u64, u64)],
+    ) -> Vec<Vec<String>> {
+        if requested.is_empty() {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = Vec::new();
+        let mut buckets: std::collections::HashMap<usize, Vec<(String, u64)>> = std::collections::HashMap::new();
+        for (name, offset) in requested.iter() {
+            let Some(head) = self.find(*offset, 1) else {
+                continue;
+            };
+            buckets.entry(head).or_insert_with(|| {
+                order.push(head);
+                Vec::new()
+            });
+            buckets
+                .get_mut(&head)
+                .expect("just added")
+                .push((name.clone(), *offset));
+        }
+        for (path, start, size) in chunks {
+            if requested.iter().any(|(_, offset)| offset == start) {
+                continue;
+            }
+            let Some(head) = self.find(*start, 1) else {
+                continue;
+            };
+            if start + size > self.heads[head].end() {
+                continue;
+            }
+            if let Some(bucket) = buckets.get_mut(&head) {
+                bucket.push((format!("*{path}*"), *start));
+            }
+        }
+        requested.clear();
+        order
+            .into_iter()
+            .map(|head| {
+                let mut bucket = buckets.remove(&head).expect("a bucket per head");
+                bucket.sort_by_key(|(_, offset)| *offset);
+                bucket.into_iter().map(|(name, _)| name).collect()
+            })
+            .collect()
+    }
+}
+
+/// Reads `[location, location + size)` of `file`.
+fn read_range(file: &File, path: &str, location: u64, size: u64) -> Result<Bytes> {
+    let mut data = vec![0u8; size as usize];
+    read_exact_at(file, &mut data, location)
+        .map_err(|e| Error::new(ErrorKind::Io, format!("Could not read from file \"{path}\": {e}")))?;
+    Ok(Bytes::from(data))
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buffer, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buffer = &mut buffer[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// `x > 0`, false for NaN too.
+fn positive(x: f64) -> bool {
+    x > 0.0
+}
+
+/// `ESTIMATED_FOOTER_RATIO`, `MIN_PREFETCH_SIZE` and `MAX_PREFETCH_SIZE` of `LoadMetadata`.
+const ESTIMATED_FOOTER_RATIO: u64 = 1000;
+const MIN_FOOTER_PREFETCH: u64 = 16384;
+const MAX_FOOTER_PREFETCH: u64 = 262144;
+
+/// `ThriftFileTransport`: the file the `parquet` crate reads a row group from, served from the read heads where
+/// they hold what it reads, and read directly where they don't.
+#[derive(Debug, Clone)]
+pub struct PrefetchFile {
+    file: Arc<File>,
+    len: u64,
+    pub heads: Arc<Mutex<ReadAhead>>,
+}
+
+impl PrefetchFile {
+    pub fn open(path: &str) -> Result<Self> {
+        let file =
+            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let file = Arc::new(file);
+        let mut heads = ReadAhead::new(path, Arc::clone(&file), len, crate::logging::current_file_logger());
+        // `ParquetReader::LoadMetadata`: the end of the file is read ahead, a thousandth of the file, to hold the
+        // footer in one read where it fits
+        let tail = (len / ESTIMATED_FOOTER_RATIO)
+            .clamp(MIN_FOOTER_PREFETCH, MAX_FOOTER_PREFETCH)
+            .next_power_of_two()
+            .min(len);
+        if tail > 0 {
+            heads.add(len - tail, tail, false)?;
+            heads.finalize();
+        }
+        Ok(Self {
+            heads: Arc::new(Mutex::new(heads)),
+            file,
+            len,
+        })
+    }
+
+    /// A reader of the same file, with read heads of its own.
+    pub fn reopen(&self) -> Self {
+        let (path, logger) = {
+            let heads = self.heads.lock();
+            (heads.path.clone(), heads.logger.clone())
+        };
+        Self {
+            heads: Arc::new(Mutex::new(ReadAhead::new(
+                &path,
+                Arc::clone(&self.file),
+                self.len,
+                logger,
+            ))),
+            file: Arc::clone(&self.file),
+            len: self.len,
+        }
+    }
+
+    fn read(&self, pos: u64, len: u64) -> parquet::errors::Result<Bytes> {
+        let mut heads = self.heads.lock();
+        if let Some(bytes) = heads
+            .bytes(pos, len)
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?
+        {
+            return Ok(bytes);
+        }
+        let len = len.min(self.len.saturating_sub(pos));
+        let mut data = vec![0u8; len as usize];
+        read_exact_at(&self.file, &mut data, pos)?;
+        crate::logging::log_file_system_to(heads.logger.as_ref(), &heads.path, "READ", Some((len as i64, pos)));
+        Ok(Bytes::from(data))
+    }
+}
+
+impl Length for PrefetchFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl ChunkReader for PrefetchFile {
+    type T = PrefetchRead;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<PrefetchRead> {
+        Ok(PrefetchRead {
+            file: self.clone(),
+            pos: start,
+            buffer: Bytes::new(),
+        })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.read(start, length as u64)
+    }
+}
+
+/// A reader from an offset of a [`PrefetchFile`]: from the head that holds it, or else a little at a time from
+/// the file.
+pub struct PrefetchRead {
+    file: PrefetchFile,
+    pos: u64,
+    buffer: Bytes,
+}
+
+impl Read for PrefetchRead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buffer.is_empty() {
+            if self.pos >= self.file.len {
+                return Ok(0);
+            }
+            let head = self.file.heads.lock().head_end(self.pos);
+            let len = match head {
+                Some((_, end)) => end - self.pos,
+                None => FALLBACK_READ.min(self.file.len - self.pos),
+            };
+            self.buffer = self.file.read(self.pos, len).map_err(std::io::Error::other)?;
+        }
+        let n = out.len().min(self.buffer.len());
+        out[..n].copy_from_slice(&self.buffer[..n]);
+        self.buffer = self.buffer.slice(n..);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heads(gap: u64) -> ReadAhead {
+        let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
+        let mut heads = ReadAhead::new("test", file, 1 << 30, None);
+        heads.set_gap(gap);
+        heads
+    }
+
+    #[test]
+    fn ranges_within_the_gap_merge() {
+        let mut heads = heads(100);
+        heads.add(0, 10, true).unwrap();
+        heads.add(50, 10, true).unwrap();
+        heads.add(500, 10, true).unwrap();
+        assert_eq!(heads.head_count(), 2);
+        assert_eq!(heads.span(0), (0, 60));
+        heads.finalize();
+        heads.add(60, 10, true).unwrap();
+        assert_eq!(heads.head_count(), 3);
+    }
+
+    #[test]
+    fn groups_name_what_a_head_reads_along() {
+        let mut heads = heads(100);
+        heads.add(0, 10, true).unwrap();
+        heads.add(40, 10, true).unwrap();
+        let chunks = vec![
+            ("a".to_string(), 0, 10),
+            ("b".to_string(), 20, 10),
+            ("c".to_string(), 40, 10),
+        ];
+        let mut requested = vec![("c".to_string(), 40), ("a".to_string(), 0)];
+        assert_eq!(
+            heads.prefetch_groups(&mut requested, &chunks),
+            vec![vec!["a", "*b*", "c"]]
+        );
+    }
+
+    #[test]
+    fn the_cost_model_fits_latency_and_bandwidth() {
+        let mut estimator = ThroughputEstimator::default();
+        estimator.add_sample(0.001 + 1000.0 / 1e9, 1000);
+        estimator.add_sample(0.001 + 1e6 / 1e9, 1_000_000);
+        let (latency, bandwidth) = estimator.estimate().unwrap();
+        assert!((latency - 0.001).abs() < 1e-9 && (bandwidth - 1e9).abs() < 1.0);
+        let mut model = CostModel::default();
+        model.refine((latency, bandwidth));
+        assert_eq!(model.column_gap(), Some(1_000_000));
+    }
+}

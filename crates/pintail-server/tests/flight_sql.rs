@@ -29,6 +29,8 @@ fn config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        audit: None,
+        tenants: Default::default(),
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
@@ -1537,7 +1539,10 @@ async fn statements_without_query_rows_run_at_get_flight_info() {
         .execute("INSERT INTO staging.raw VALUES (1), (2), (3)".into(), None)
         .await
         .unwrap();
-    assert_eq!(scalar(&mut client, "SELECT count(*) FROM staging.raw").await.unwrap(), "3");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM staging.raw").await.unwrap(),
+        "3"
+    );
     // the insert's ticket gives its count, once
     let ticket = info.endpoint[0].ticket.clone().unwrap();
     let batches: Vec<RecordBatch> = client
@@ -1566,7 +1571,10 @@ async fn statements_without_query_rows_run_at_get_flight_info() {
     .unwrap();
     insert.set_parameters(values).unwrap();
     insert.execute().await.unwrap();
-    assert_eq!(scalar(&mut client, "SELECT sum(n) FROM staging.raw").await.unwrap(), "46");
+    assert_eq!(
+        scalar(&mut client, "SELECT sum(n) FROM staging.raw").await.unwrap(),
+        "46"
+    );
 
     // a query still runs only when its ticket is read: one never read leaves the session free
     client
@@ -1744,4 +1752,85 @@ async fn tpch_over_flight_matches_the_engine() {
     for run in runs {
         run.await.unwrap();
     }
+}
+
+/// With `[audit]`, Flight SQL logins (failed ones too), statements with their text and `CloseSession` are written to
+/// the audit file, as Postgres ones are.
+#[tokio::test]
+async fn the_audit_log_has_flight_logins_statements_and_sessions() {
+    use pintail_server::config::{Audit, AuditStatements};
+    let path = std::env::temp_dir().join(format!("pintail-flight-audit-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut config = config();
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::All,
+    });
+    let (_server, address) = start(config).await;
+    assert!(client(address).await.handshake("bob", "wrong").await.is_err());
+    let mut client = logged_in(address).await;
+    client
+        .execute_update("CREATE TABLE audited AS SELECT 1 AS n".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut client, "SELECT sum(n) FROM audited").await.unwrap(), "1");
+    let action = arrow_flight::Action {
+        r#type: "CloseSession".into(),
+        body: Default::default(),
+    };
+    let _: Vec<_> = client.do_action(action).await.unwrap().try_collect().await.unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let summary: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            let what = line["sql"].as_str().or(line["outcome"].as_str()).unwrap_or("");
+            format!("{} {} {} {what}", line["event"], line["protocol"], line["user"])
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            r#""login" "flight" "bob" failed"#,
+            r#""login" "flight" "alice" ok"#,
+            r#""statement" "flight" "alice" CREATE TABLE audited AS SELECT 1 AS n"#,
+            r#""statement" "flight" "alice" SELECT sum(n) FROM audited"#,
+            r#""session closed" "flight" "alice" "#,
+        ]
+    );
+    assert_eq!(lines[1]["database"], "sales");
+    assert_eq!(lines[3]["rows"], 1);
+    assert_eq!(lines[4]["statements"], 2);
+}
+
+/// A database's `[tenants]` `max_connections` refuses a Flight SQL login past it; other databases still take one, and
+/// a session closed gives its place back.
+#[tokio::test]
+async fn a_tenants_session_quota_holds_for_flight_logins() {
+    use arrow_flight::Action;
+    let mut config = config();
+    config.tenants.insert(
+        "sales".into(),
+        pintail_server::config::Tenant {
+            max_connections: Some(1),
+            ..Default::default()
+        },
+    );
+    let (_server, address) = start(config).await;
+    let mut first = logged_in(address).await;
+    let error = client(address).await.handshake("alice", PASSWORD).await.unwrap_err();
+    assert!(error.to_string().contains("tenants.sales.max_connections"), "{error}");
+    let mut bob = client(address).await;
+    bob.set_header("database", "hr");
+    bob.handshake("bob", PASSWORD).await.unwrap();
+    assert_eq!(scalar(&mut bob, "SELECT 1").await.unwrap(), "1");
+
+    let close = Action {
+        r#type: "CloseSession".into(),
+        body: Default::default(),
+    };
+    let _: Vec<_> = first.do_action(close).await.unwrap().try_collect().await.unwrap();
+    logged_in(address).await;
 }

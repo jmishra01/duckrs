@@ -1960,6 +1960,7 @@ version = "1.0.0"
 dependencies = [
  "arrow",
  "brotli",
+ "bytes",
  "flate2",
  "hashbrown",
  "libc",
