@@ -239,6 +239,11 @@ pub struct Oidc {
     /// how far past `exp` (or before `nbf`) a token is still taken, in seconds, for clocks apart
     #[serde(default = "default_leeway")]
     pub leeway_secs: u64,
+    /// the claim that lists the databases a token's user may open, for users that are not in `[[users]]`: a JSON
+    /// array of names, or one string of names apart by spaces or commas. Without it, a token's user must be one of
+    /// `[[users]]`; a user that is keeps its `databases`, whatever its token says.
+    #[serde(default)]
+    pub databases_claim: Option<String>,
 }
 
 fn default_user_claim() -> String {
