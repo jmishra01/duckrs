@@ -90,6 +90,10 @@ pub struct Flight {
     pub listen: SocketAddr,
     #[serde(default = "default_session_idle_secs")]
     pub session_idle_secs: u64,
+    /// The largest message a client may send, in MiB: gRPC's usual 4 MiB is less than a batch Arrow C++'s Flight
+    /// client sends as one message (C++'s Flight server takes any size).
+    #[serde(default = "default_max_message_mb")]
+    pub max_message_mb: usize,
 }
 
 fn default_flight_listen() -> SocketAddr {
@@ -98,6 +102,10 @@ fn default_flight_listen() -> SocketAddr {
 
 fn default_session_idle_secs() -> u64 {
     600
+}
+
+fn default_max_message_mb() -> usize {
+    256
 }
 
 /// The `[backup]` section: every `interval_minutes`, each database file changed since its last backup is copied,
@@ -222,6 +230,9 @@ impl Config {
         }
         if self.limits.max_connections == 0 || self.limits.max_running_queries == 0 {
             return Err("limits.max_connections and limits.max_running_queries must be at least 1".into());
+        }
+        if self.flight.as_ref().is_some_and(|flight| flight.max_message_mb == 0) {
+            return Err("flight.max_message_mb must be at least 1".into());
         }
         if self.limits.threads == Some(0) {
             return Err("limits.threads must be at least 1".into());

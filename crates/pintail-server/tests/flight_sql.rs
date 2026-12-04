@@ -32,6 +32,7 @@ fn config() -> Config {
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,
+            max_message_mb: 256,
         }),
         users: vec![
             User {
@@ -1417,4 +1418,65 @@ async fn session_options_set_the_schema_and_close_session_ends_it() {
     assert_eq!(closed.status, 1);
     let error = client.execute("SELECT 1".into(), None).await.unwrap_err();
     assert!(error.to_string().contains("no such session"), "{error}");
+}
+
+/// A client that sends a batch as one message, as Arrow C++'s Flight client does, may send one past gRPC's usual 4 MiB:
+/// the server takes messages up to `[flight] max_message_mb`, and refuses a bigger one.
+#[tokio::test]
+async fn ingest_takes_a_batch_sent_as_one_large_message() {
+    use arrow_flight::FlightDescriptor;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::sql::{
+        CommandStatementIngest, ProstMessageExt, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+    };
+    use pintail::arrow::datatypes::{Field, Schema};
+    use prost::Message;
+    let mut config = config();
+    config.flight.as_mut().unwrap().max_message_mb = 32;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    let bearer = format!("Bearer {}", client.token().unwrap());
+    // one batch of `rows` BIGINTs, sent unsplit
+    let put = |rows: i64| {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..rows))]).unwrap();
+        let command = CommandStatementIngest {
+            table_definition_options: Some(TableDefinitionOptions {
+                if_not_exist: TableNotExistOption::Create as i32,
+                if_exists: TableExistsOption::Append as i32,
+            }),
+            table: "big".into(),
+            ..Default::default()
+        };
+        let stream = FlightDataEncoderBuilder::new()
+            .with_max_flight_data_size(usize::MAX)
+            .with_flight_descriptor(Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec())))
+            .build(futures::stream::iter([Ok(batch)]))
+            .map(|data| data.unwrap());
+        let mut request = tonic::Request::new(stream);
+        request.metadata_mut().insert("authorization", bearer.parse().unwrap());
+        request
+    };
+    use futures::StreamExt;
+    // 12 MB of values in one message
+    let results: Vec<arrow_flight::PutResult> = client
+        .inner_mut()
+        .do_put(put(1_500_000))
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    let (_, batches) = query(&mut client, "SELECT count(*) AS c FROM big").await.unwrap();
+    assert_eq!(column::<Int64Array>(&batches[0], 0).value(0), 1_500_000);
+
+    // 40 MB, past the 32 MiB set
+    let refused = client.inner_mut().do_put(put(5_000_000)).await;
+    let error = match refused {
+        Err(error) => error,
+        Ok(response) => response.into_inner().try_collect::<Vec<_>>().await.unwrap_err(),
+    };
+    assert!(error.message().contains("too large"), "{error}");
 }
