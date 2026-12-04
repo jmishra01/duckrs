@@ -20,6 +20,7 @@ pub mod http;
 pub mod metrics;
 mod oidc;
 mod pgtypes;
+mod quota;
 mod session;
 mod tls;
 
@@ -85,10 +86,12 @@ pub struct Server {
     tenants: HashMap<String, TenantSlots>,
 }
 
-/// A permit per session and per running query of one database, as many as its `[tenants]` quotas.
+/// A permit per session and per running query of one database, as many as its `[tenants]` quotas, and its storage
+/// quota.
 struct TenantSlots {
     connections: Option<Arc<Semaphore>>,
     queries: Option<Arc<Semaphore>>,
+    storage: Option<Arc<quota::Quota>>,
 }
 
 /// A query's turn: one of `limits.max_running_queries`, and one of its database's, if it has a quota. It lets the
@@ -160,9 +163,14 @@ impl Server {
             .tenants
             .iter()
             .map(|(name, tenant)| {
+                let storage = tenant.max_database_size.as_ref().and_then(|size| {
+                    let bytes = quota::parse_size(size)?;
+                    Some(Arc::new(quota::Quota::new(name, bytes, size)))
+                });
                 let slots = TenantSlots {
                     connections: semaphore(tenant.max_connections),
                     queries: semaphore(tenant.max_running_queries),
+                    storage,
                 };
                 (name.clone(), slots)
             })
@@ -193,13 +201,39 @@ impl Server {
     }
 
     /// Starts the server's own tasks, once, on the runtime that serves it: fetching the keys of `[oidc]
-    /// jwks_uri`.
-    fn start_background(&self) {
+    /// jwks_uri`, and measuring the databases with a `max_database_size`.
+    fn start_background(self: &Arc<Self>) {
         self.background.call_once(|| {
             if let Some(verifier) = &self.oidc {
                 tokio::spawn(oidc::Verifier::refresh(Arc::downgrade(verifier)));
             }
+            if self.quotas().next().is_some() {
+                tokio::spawn(quota::measure_forever(Arc::downgrade(self)));
+            }
         });
+    }
+
+    /// The storage quotas of the databases that have one.
+    fn quotas(&self) -> impl Iterator<Item = &Arc<quota::Quota>> {
+        self.tenants.values().filter_map(|slots| slots.storage.as_ref())
+    }
+
+    /// The storage quota of `database`, if it has one.
+    fn quota_of(&self, database: &str) -> Option<Arc<quota::Quota>> {
+        self.tenants.get(database).and_then(|slots| slots.storage.clone())
+    }
+
+    /// Database `name`, if it is open.
+    fn open_database(&self, name: &str) -> Option<Arc<Database>> {
+        lock(&self.databases).get(name).cloned()
+    }
+
+    /// The WAL file of database `name`, if it has a file.
+    fn wal_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        self.config
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{name}.db.wal")))
     }
 
     /// Writes a login, or a client refused, to the audit log if the server has one.
