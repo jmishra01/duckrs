@@ -1222,6 +1222,10 @@ fn usage(program: &str) -> String {
         };
         text += &format!("   {head:<22}{}\n", option.description);
     }
+    // PintailDB's own, after the shell's options as DuckDB prints them
+    text += &format!(
+        "\n{program} notebook [FILE] opens the notebook web app; '{program} notebook --help' lists its options.\n"
+    );
     text
 }
 
@@ -1231,6 +1235,14 @@ fn main() {
 
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
+    // `pintail notebook [FILE]`: the notebook web app; a database file named `notebook` opens as `./notebook`
+    if args.get(1).map(String::as_str) == Some("notebook") {
+        let name = std::path::Path::new(&args[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let program = format!("{} notebook", name.unwrap_or_else(|| "pintail".into()));
+        return pintail_notebook::main(std::iter::once(program).chain(args.into_iter().skip(2)));
+    }
     let program = args.first().cloned().unwrap_or_else(|| "pintail".into());
     let mut shell = Shell::new(program.clone());
     let mut read_stdin = true;

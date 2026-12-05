@@ -1,0 +1,48 @@
+// Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark.
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+import { cell, open, runIn } from './helpers';
+
+async function problems(page: Page, where: string): Promise<string[]> {
+  const result = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+  return result.violations.map(
+    (v) => `${where}: ${v.id} (${v.impact}) ${v.help}\n    ${v.nodes.slice(0, 4).map((n) => `${n.target.join(' ')} ${n.failureSummary?.split('\n')[1] ?? ''}`).join('\n    ')}`,
+  );
+}
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`no axe problems in ${scheme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await open(page);
+    const found: string[] = [];
+    found.push(...(await problems(page, 'start')));
+
+    const first = cell(page, 0);
+    await runIn(first, "SELECT range AS n, 'row ' || range AS label, range * 1.5 AS amount, NULL AS nothing FROM range(50)");
+    found.push(...(await problems(page, 'table')));
+
+    await runIn(first, 'SELECT nope');
+    found.push(...(await problems(page, 'error')));
+
+    await runIn(first, 'SELECT range % 5 AS k, range * 2 AS v FROM range(100)');
+    await first.getByRole('tab', { name: 'Chart' }).click();
+    await expect(first.locator('.chart svg, .chart canvas').first()).toBeVisible();
+    found.push(...(await problems(page, 'chart')));
+
+    await first.getByRole('tab', { name: 'Plan' }).click();
+    await first.getByRole('button', { name: 'Explain', exact: true }).click();
+    await expect(first.locator('pre.tree')).toBeVisible();
+    await first.locator('summary', { hasText: 'Export' }).click();
+    found.push(...(await problems(page, 'plan and export menu')));
+    await first.locator('summary', { hasText: 'Export' }).click();
+
+    await page.getByRole('button', { name: 'Keyboard shortcuts' }).click();
+    found.push(...(await problems(page, 'shortcuts dialog')));
+    await page.keyboard.press('Escape');
+
+    await page.getByRole('button', { name: 'New', exact: true }).click();
+    found.push(...(await problems(page, 'new notebook dialog')));
+
+    expect(found, found.join('\n')).toEqual([]);
+  });
+}

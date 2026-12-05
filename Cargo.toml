@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintail", "crates/pintail-capi","crates/pintail-cli", "crates/pintail-common", "crates/pintail-core", "crates/pintail-main", "crates/pintail-server", "crates/pintail-parser", "crates/pintail-tpch", "crates/pintail-tpcds", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintail", "crates/pintail-capi","crates/pintail-cli", "crates/pintail-common", "crates/pintail-core", "crates/pintail-main", "crates/pintail-notebook", "crates/pintail-server", "crates/pintail-parser", "crates/pintail-tpch", "crates/pintail-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
 version = "1.0.0"
@@ -22,6 +22,7 @@ pintail = { path = "crates/pintail" }
 pintail-common = { path = "crates/pintail-common" }
 pintail-core = { path = "crates/pintail-core" }
 pintail-main = { path = "crates/pintail-main" }
+pintail-notebook = { path = "crates/pintail-notebook" }
 pintail-parser = { path = "crates/pintail-parser" }
 pintail-tpch = { path = "crates/pintail-tpch" }
 pintail-tpcds = { path = "crates/pintail-tpcds" }
