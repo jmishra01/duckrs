@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: design, phase 268. Nothing here is built yet. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -180,6 +180,17 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 | 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload |
 | 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO |
 | 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes |
+
+**Done, 4a (phase 269):** `pintail-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
+(settings only so far, and `NoOpener`), `LocalFileSystem` and `VirtualFileSystem` (sub-systems by `can_handle`,
+`set_disabled` with C++'s error). Each `DatabaseInstance` owns one, and the statement's thread is given it
+(`execution::file_system::set_file_system`, next to `home_directory` and `file_search_path`); a thread that runs no
+statement, such as a Parquet worker, gets a local-only one, which is the same while every file is local. Through it
+go `read_range`, `read_file`, `plain_file_size`, `glob` and `is_pipe`; `glob_match` and `has_glob` moved to
+`pintail-common`. Pipes and devices (`/dev/stdin`) are still read as streams, outside it. Left for 4b: the
+remaining direct `std::fs` calls, the file system on worker threads (as `with_local_delay` is passed today), and
+`disabled_filesystems` given to `set_disabled` (it is checked in a few places by hand today). One message changed:
+"Cannot open file" names the path after `~` and `file:` are expanded, as C++'s does.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

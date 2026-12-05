@@ -116,6 +116,8 @@ pub struct DatabaseInstance {
     log_manager: pintail_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
+    /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
+    file_system: Arc<pintail_common::file_system::VirtualFileSystem>,
     /// `BufferManager::GetBufferPool`: the memory that `memory_limit` bounds, of all its connections and of
     /// the databases attached to it, which share it
     buffer_pool: Arc<storage::buffer_pool::BufferPool>,
@@ -379,6 +381,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
+            file_system: Arc::default(),
             // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
             buffer_pool: storage::buffer_pool::BufferPool::new(
                 pintail_core::execution::temporary::default_memory_limit(),
@@ -4062,6 +4065,7 @@ impl ClientContext {
         // `FileSystem::GetHomeDirectory` of this connection
         pintail_core::execution::file_system::set_home_directory(Some(self.setting_text("home_directory")));
         pintail_core::execution::file_system::set_file_search_path(&self.setting_text("file_search_path"));
+        pintail_core::execution::file_system::set_file_system(Some(self.db.file_system.clone()));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
