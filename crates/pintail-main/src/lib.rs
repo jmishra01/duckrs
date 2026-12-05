@@ -3405,7 +3405,7 @@ impl ClientContext {
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.parameters = Some(parameters.clone());
         binder.session = Some(self.session_values());
-        let bound = binder.bind(statement)?;
+        let bound = pintail_core::function::binder::while_preparing(|| binder.bind(statement))?;
         if bound
             .types
             .iter()
