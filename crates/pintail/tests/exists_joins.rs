@@ -127,6 +127,37 @@ fn an_or_across_a_join_filters_the_scan_per_column() {
     assert!(plan.contains("(x < 10) OR (x > 30)"), "{plan}");
 }
 
+/// The same OR as the condition of a join written with ON (a nested loop join), which the rewriter sees as a join's
+/// condition rather than a filter: each side's part of it still reaches that side's scan, and the rows are those of
+/// the condition as written.
+#[test]
+fn an_or_in_a_join_condition_filters_each_scan() {
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("CREATE TABLE a AS SELECT i % 40 AS x, 'n' || (i % 6) AS s FROM range(300) r(i)")
+        .unwrap();
+    c.query("CREATE TABLE b AS SELECT i % 30 AS y, 'm' || (i % 4) AS t FROM range(200) r(i)")
+        .unwrap();
+    let condition = "(a.s = 'n1' AND b.t = 'm2') OR (a.s = 'n3' AND b.y < 5)";
+    let plan = rows(&mut c, &format!("EXPLAIN SELECT * FROM a JOIN b ON {condition}"))
+        .concat()
+        .concat();
+    assert!(plan.contains("s IN ('n1', 'n3')"), "{plan}");
+    assert!(plan.contains("(y < 5) OR (t = 'm2')"), "{plan}");
+    let mut plain = db.connect().unwrap();
+    plain
+        .query("SET disabled_optimizers='expression_rewriter,filter_pushdown'")
+        .unwrap();
+    for query in [
+        format!("SELECT count(*), sum(x), sum(y) FROM a JOIN b ON {condition}"),
+        format!("SELECT count(*), sum(x) FROM a SEMI JOIN b ON {condition}"),
+        format!("SELECT count(*), sum(x) FROM a ANTI JOIN b ON {condition}"),
+        format!("SELECT count(*), sum(x), sum(y) FROM a LEFT JOIN b ON {condition}"),
+    ] {
+        assert_eq!(rows(&mut c, &query), rows(&mut plain, &query), "{query}");
+    }
+}
+
 /// Join order adds the equalities that follow from others (`a.k = b.k AND a.k = c.k` gives
 /// `b.k = c.k`) and keeps one of a set at each join. The rows must be those of the joins as written,
 /// also where two columns of one table are in a set, which no join makes equal.
