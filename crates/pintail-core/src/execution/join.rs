@@ -357,6 +357,193 @@ enum JoinKey {
     Row(RowKey),
 }
 
+/// Keys of a join in a list, each of [`JoinKey::Word`]s and [`JoinKey::Pair`]s as its words only (8 and 16 bytes a
+/// key, not the 32 of a [`JoinKey`]), as C++ keeps a key in the row by its type. A list starts as one of words and
+/// takes the form of the first key of another kind; a VARCHAR key is a word or a row by its length, so a list that
+/// has both holds [`JoinKey`]s.
+#[derive(Debug)]
+enum KeyList {
+    Words(Vec<u64>),
+    Pairs(Vec<(u64, u64)>),
+    Keys(Vec<JoinKey>),
+}
+
+impl Default for KeyList {
+    fn default() -> Self {
+        Self::Words(Vec::new())
+    }
+}
+
+impl KeyList {
+    fn len(&self) -> usize {
+        match self {
+            Self::Words(words) => words.len(),
+            Self::Pairs(pairs) => pairs.len(),
+            Self::Keys(keys) => keys.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Words(words) => words.reserve(additional),
+            Self::Pairs(pairs) => pairs.reserve(additional),
+            Self::Keys(keys) => keys.reserve(additional),
+        }
+    }
+
+    /// Lets go of the room of keys that did not come, when it is more than the keys.
+    fn shrink(&mut self) {
+        macro_rules! shrink {
+            ($list:expr) => {
+                if $list.len() * 2 < $list.capacity() {
+                    $list.shrink_to_fit();
+                }
+            };
+        }
+        match self {
+            Self::Words(words) => shrink!(words),
+            Self::Pairs(pairs) => shrink!(pairs),
+            Self::Keys(keys) => shrink!(keys),
+        }
+    }
+
+    fn push(&mut self, key: JoinKey) {
+        match (&mut *self, key) {
+            (Self::Words(words), JoinKey::Word(word)) => words.push(word),
+            (Self::Pairs(pairs), JoinKey::Pair(first, second)) => pairs.push((first, second)),
+            (Self::Keys(keys), key) => keys.push(key),
+            (list, key) => {
+                *list = list.take_as(&key);
+                list.push(key);
+            }
+        }
+    }
+
+    /// The keys, in the form that holds `key` too: of its kind when there are none yet, with the room they had.
+    fn take_as(&mut self, key: &JoinKey) -> Self {
+        let room = match self {
+            Self::Words(words) => words.capacity(),
+            Self::Pairs(pairs) => pairs.capacity(),
+            Self::Keys(keys) => keys.capacity(),
+        };
+        if self.is_empty() {
+            return match key {
+                JoinKey::Word(_) => Self::Words(Vec::with_capacity(room)),
+                JoinKey::Pair(..) => Self::Pairs(Vec::with_capacity(room)),
+                JoinKey::Row(_) => Self::Keys(Vec::with_capacity(room)),
+            };
+        }
+        let mut keys = Vec::with_capacity(room.max(self.len() + 1));
+        keys.extend(std::mem::take(self));
+        Self::Keys(keys)
+    }
+
+    /// Whether the key at `index` is `key`.
+    #[inline]
+    fn is_at(&self, index: usize, key: &JoinKey) -> bool {
+        match (self, key) {
+            (Self::Words(words), JoinKey::Word(word)) => words[index] == *word,
+            (Self::Pairs(pairs), JoinKey::Pair(first, second)) => pairs[index] == (*first, *second),
+            (Self::Keys(keys), key) => keys[index] == *key,
+            _ => false,
+        }
+    }
+
+    /// The keys, when all are [`JoinKey::Word`]s.
+    fn words(&self) -> Option<&[u64]> {
+        match self {
+            Self::Words(words) => Some(words),
+            _ => None,
+        }
+    }
+
+    /// Asks for the key at `index`.
+    #[inline]
+    fn prefetch(&self, index: usize) {
+        match self {
+            Self::Words(words) => super::prefetch(&words[index]),
+            Self::Pairs(pairs) => super::prefetch(&pairs[index]),
+            Self::Keys(keys) => super::prefetch(&keys[index]),
+        }
+    }
+}
+
+impl IntoIterator for KeyList {
+    type Item = JoinKey;
+    type IntoIter = KeyListIter;
+
+    fn into_iter(self) -> KeyListIter {
+        match self {
+            Self::Words(words) => KeyListIter::Words(words.into_iter()),
+            Self::Pairs(pairs) => KeyListIter::Pairs(pairs.into_iter()),
+            Self::Keys(keys) => KeyListIter::Keys(keys.into_iter()),
+        }
+    }
+}
+
+/// The keys of a [`KeyList`], as [`JoinKey`]s.
+enum KeyListIter {
+    Words(std::vec::IntoIter<u64>),
+    Pairs(std::vec::IntoIter<(u64, u64)>),
+    Keys(std::vec::IntoIter<JoinKey>),
+}
+
+impl Iterator for KeyListIter {
+    type Item = JoinKey;
+
+    #[inline]
+    fn next(&mut self) -> Option<JoinKey> {
+        match self {
+            Self::Words(words) => words.next().map(JoinKey::Word),
+            Self::Pairs(pairs) => pairs.next().map(|(first, second)| JoinKey::Pair(first, second)),
+            Self::Keys(keys) => keys.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Words(words) => words.size_hint(),
+            Self::Pairs(pairs) => pairs.size_hint(),
+            Self::Keys(keys) => keys.size_hint(),
+        }
+    }
+}
+
+/// Keys of build rows and their rows, in the order they came in.
+#[derive(Debug, Default)]
+struct KeyRows {
+    keys: KeyList,
+    rows: Vec<u32>,
+}
+
+impl KeyRows {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn push(&mut self, key: JoinKey, row: u32) {
+        self.keys.push(key);
+        self.rows.push(row);
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.keys.reserve(additional);
+        self.rows.reserve(additional);
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = (JoinKey, u32)> {
+        self.keys.into_iter().zip(self.rows)
+    }
+}
+
 /// What the keys of a join's equality conditions are made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyKind {
@@ -602,7 +789,7 @@ pub struct JoinBuild {
     count: usize,
     /// per partition, the keys of the build rows and their rows, in the order they came in;
     /// rows with a NULL key that is not null-safe are not in there
-    keys: Vec<Vec<(JoinKey, u32)>>,
+    keys: Vec<KeyRows>,
     /// per partition, keys that threads handed over after `keys`, with their rows among the thread's and where
     /// those rows start: put after `keys` when the partitions are built, on threads ([`Self::settle_keys`])
     segments: Vec<Vec<KeySegment>>,
@@ -631,7 +818,7 @@ impl JoinBuild {
                 .map(|t| Vector::new(t.clone(), STANDARD_VECTOR_SIZE))
                 .collect(),
             count: 0,
-            keys: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            keys: (0..PARTITIONS).map(|_| KeyRows::default()).collect(),
             segments: (0..PARTITIONS).map(|_| Vec::new()).collect(),
             has_null_key: false,
             partitioned: false,
@@ -713,28 +900,35 @@ impl JoinBuild {
 struct Partition {
     /// the group of each distinct key, found by its hash
     table: hashbrown::HashTable<u32>,
-    keys: Vec<JoinKey>,
+    keys: KeyList,
     hashes: Vec<u64>,
     offsets: Vec<u32>,
     rows: Vec<u32>,
 }
 
 impl Partition {
-    fn new(keys: Vec<(JoinKey, u32)>) -> Self {
+    /// The partition of the keys of the build, `keys`, and of those threads handed over after them, `segments`.
+    /// Each list goes once it is read: copying them into one first would take the room of all of them again.
+    fn new((keys, segments): PartitionKeys) -> Self {
+        let count = keys.len() + segments.iter().map(|segment| segment.keys.len()).sum::<usize>();
+        let keys = keys.into_iter().chain(segments.into_iter().flat_map(|segment| {
+            let first = segment.first;
+            segment.keys.into_iter().map(move |(key, row)| (key, row + first))
+        }));
         // twice the slots of the rows, as `JoinHashTable::PointerTableCapacity` has: a probe key that is not in
         // the table, the usual case, finds an empty slot soon, which a table filled to hashbrown's 7/8 takes long to
         let mut partition = Self {
-            table: hashbrown::HashTable::with_capacity(keys.len() * 2),
-            keys: Vec::with_capacity(keys.len()),
-            hashes: Vec::with_capacity(keys.len()),
+            table: hashbrown::HashTable::with_capacity(count * 2),
+            keys: KeyList::Words(Vec::with_capacity(count)),
+            hashes: Vec::with_capacity(count),
             ..Self::default()
         };
-        let mut group_of = Vec::with_capacity(keys.len());
+        let mut group_of = Vec::with_capacity(count);
         let mut sizes: Vec<u32> = Vec::new();
-        let mut rows_in_order = Vec::with_capacity(keys.len());
+        let mut rows_in_order = Vec::with_capacity(count);
         for (key, row) in keys {
             let hash = key_hash(&key);
-            let group = match partition.table.find(hash, |&g| partition.keys[g as usize] == key) {
+            let group = match partition.table.find(hash, |&g| partition.keys.is_at(g as usize, &key)) {
                 Some(&group) => group,
                 None => {
                     let group = partition.keys.len() as u32;
@@ -751,8 +945,8 @@ impl Partition {
             rows_in_order.push(row);
         }
         // room for every row's key was taken; most of it unused when keys repeat
-        if partition.keys.len() * 2 < partition.keys.capacity() {
-            partition.keys.shrink_to_fit();
+        if partition.hashes.len() * 2 < partition.hashes.capacity() {
+            partition.keys.shrink();
             partition.hashes.shrink_to_fit();
         }
         // the rows of each key together, in the order they came in
@@ -777,7 +971,7 @@ impl Partition {
     /// The group of `key`, whose hash is `hash`.
     fn group(&self, hash: u64, key: &JoinKey) -> Option<usize> {
         self.table
-            .find(hash, |&g| self.keys[g as usize] == *key)
+            .find(hash, |&g| self.keys.is_at(g as usize, key))
             .map(|&g| g as usize)
     }
 
@@ -865,10 +1059,9 @@ impl DenseKeys {
             if partition.keys.len() as u64 >= (1u64 << group_bits) - 1 {
                 return None;
             }
-            for key in &partition.keys {
-                let JoinKey::Word(word) = key else {
-                    return None;
-                };
+            // a list without keys is one of words
+            let words = partition.keys.words()?;
+            for word in words {
                 let value = *word as i64;
                 min = min.min(value);
                 max = max.max(value);
@@ -884,10 +1077,7 @@ impl DenseKeys {
         }
         let mut slots = vec![0u32; span as usize];
         for (index, partition) in partitions.iter().enumerate() {
-            for (group, key) in partition.keys.iter().enumerate() {
-                let JoinKey::Word(word) = key else {
-                    unreachable!("all words, checked above")
-                };
+            for (group, word) in partition.keys.words().unwrap_or_default().iter().enumerate() {
                 slots[(*word as i64).wrapping_sub(min) as usize] = ((index as u32) << group_bits) | (group as u32 + 1);
             }
         }
@@ -1005,7 +1195,7 @@ impl FinishedBuild {
                     let partition = &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
                     // every candidate is fetched and none taken, so this only reads the table
                     partition.table.find(hash, |&group| {
-                        super::prefetch(&partition.keys[group as usize]);
+                        partition.keys.prefetch(group as usize);
                         false
                     });
                 }
@@ -1043,19 +1233,22 @@ impl FinishedBuild {
 }
 
 /// The keys of a partition: those in the build, and those threads handed over after them.
-type PartitionKeys = (Vec<(JoinKey, u32)>, Vec<KeySegment>);
+type PartitionKeys = (KeyRows, Vec<KeySegment>);
 
 /// The keys of a partition that one thread handed over, by their row among its rows, which start at `first`.
 #[derive(Debug)]
 struct KeySegment {
-    keys: Vec<(JoinKey, u32)>,
+    keys: KeyRows,
     first: u32,
 }
 
 impl KeySegment {
-    fn append_to(self, keys: &mut Vec<(JoinKey, u32)>) {
+    fn append_to(self, keys: &mut KeyRows) {
         let first = self.first;
-        keys.extend(self.keys.into_iter().map(|(key, row)| (key, row + first)));
+        keys.reserve(self.keys.len());
+        for (key, row) in self.keys.into_iter() {
+            keys.push(key, row + first);
+        }
     }
 }
 
@@ -1069,7 +1262,7 @@ struct LocalBuild {
     bytes: usize,
     /// of `bytes`, what the join took from the limit already, as the chunks came in
     charged: usize,
-    keys: Vec<Vec<(JoinKey, u32)>>,
+    keys: Vec<KeyRows>,
     has_null_key: bool,
 }
 
@@ -1080,7 +1273,7 @@ impl LocalBuild {
             rows: 0,
             bytes: 0,
             charged: 0,
-            keys: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            keys: (0..PARTITIONS).map(|_| KeyRows::default()).collect(),
             has_null_key: false,
         }
     }
@@ -1090,7 +1283,7 @@ impl LocalBuild {
         let first = self.rows;
         for (row, key) in keys.into_iter().enumerate() {
             match key {
-                Some((partition, key)) => self.keys[partition].push((key, (first + row) as u32)),
+                Some((partition, key)) => self.keys[partition].push(key, (first + row) as u32),
                 None => self.has_null_key = true,
             }
         }
@@ -1107,7 +1300,7 @@ impl LocalBuild {
             Vec::new()
         };
         for (partition, keys) in self.keys.into_iter().enumerate() {
-            for (key, row) in keys {
+            for (key, row) in keys.into_iter() {
                 by_row[row as usize] = Some((partition, key));
             }
         }
@@ -1514,7 +1707,7 @@ impl PhysicalJoin {
         build.count += chunk.len();
         for (row, key) in keys.into_iter().enumerate() {
             match key {
-                Some((partition, key)) => build.keys[partition].push((key, (offset + row) as u32)),
+                Some((partition, key)) => build.keys[partition].push(key, (offset + row) as u32),
                 None => build.has_null_key = true,
             }
         }
@@ -1526,12 +1719,12 @@ impl PhysicalJoin {
         build.materialize(false);
         build.settle_keys();
         if !build.partitioned {
-            for (key, row) in std::mem::take(&mut build.keys[0]) {
-                build.keys[partition_of(&key)].push((key, row));
+            for (key, row) in std::mem::take(&mut build.keys[0]).into_iter() {
+                build.keys[partition_of(&key)].push(key, row);
             }
             build.partitioned = true;
         }
-        let keyed: usize = build.keys.iter().map(Vec::len).sum();
+        let keyed: usize = build.keys.iter().map(KeyRows::len).sum();
         let mut order: Vec<usize> = (0..PARTITIONS)
             .filter(|&p| !build.spilled[p] && !build.keys[p].is_empty())
             .collect();
@@ -1543,7 +1736,7 @@ impl PhysicalJoin {
                 break;
             }
             let keys = std::mem::take(&mut build.keys[partition]);
-            let rows: Vec<u32> = keys.iter().map(|(_, row)| *row).collect();
+            let rows = keys.rows;
             for part in rows.chunks(STANDARD_VECTOR_SIZE) {
                 spill.build.write(partition, &build.rows_of(part))?;
             }
@@ -1575,7 +1768,7 @@ impl PhysicalJoin {
         build.columns = columns;
         build.count = live.len();
         for keys in &mut build.keys {
-            for (_, row) in keys.iter_mut() {
+            for row in keys.rows.iter_mut() {
                 *row = new_row[*row as usize];
             }
         }
@@ -2009,13 +2202,7 @@ impl PhysicalJoin {
 
     /// Looks up the keys of each partition, on up to `threads` threads.
     fn partitions(keys: Vec<PartitionKeys>, threads: usize) -> Vec<Partition> {
-        let settled = |(mut keys, segments): PartitionKeys| {
-            keys.reserve(segments.iter().map(|segment| segment.keys.len()).sum());
-            for segment in segments {
-                segment.append_to(&mut keys);
-            }
-            Partition::new(keys)
-        };
+        let settled = Partition::new;
         if threads < 2 {
             return keys.into_iter().map(settled).collect();
         }
@@ -2579,5 +2766,53 @@ impl PhysicalOperator for PhysicalJoin {
             source.memory_done = true;
         }
         self.next_spilled(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_list_takes_the_form_of_its_keys() {
+        let mut words = KeyList::default();
+        words.push(JoinKey::Word(7));
+        words.push(JoinKey::Word(9));
+        assert_eq!(words.words(), Some(&[7, 9][..]));
+        assert!(words.is_at(1, &JoinKey::Word(9)));
+        assert!(!words.is_at(1, &JoinKey::Word(7)));
+
+        let mut pairs = KeyList::default();
+        pairs.push(JoinKey::Pair(1, 2));
+        assert!(matches!(pairs, KeyList::Pairs(_)));
+        assert!(pairs.is_at(0, &JoinKey::Pair(1, 2)));
+        assert!(!pairs.is_at(0, &JoinKey::Pair(2, 1)));
+
+        // a short string is a word and a long one a row: the list then holds both as keys, in order
+        let row = JoinKey::Row(RowKey::from_bytes(b"a string longer than seven bytes"));
+        words.push(row.clone());
+        assert!(words.words().is_none());
+        assert_eq!(words.len(), 3);
+        assert!(words.is_at(0, &JoinKey::Word(7)));
+        assert!(words.is_at(2, &row));
+        assert_eq!(words.into_iter().collect::<Vec<_>>(), vec![JoinKey::Word(7), JoinKey::Word(9), row]);
+    }
+
+    #[test]
+    fn partition_reads_handed_over_segments_in_place() {
+        let mut build = KeyRows::default();
+        build.push(JoinKey::Word(5), 0);
+        let mut first = KeyRows::default();
+        first.push(JoinKey::Word(5), 0);
+        first.push(JoinKey::Word(6), 1);
+        let mut second = KeyRows::default();
+        second.push(JoinKey::Word(6), 0);
+        let segments = vec![KeySegment { keys: first, first: 1 }, KeySegment { keys: second, first: 3 }];
+        let partition = Partition::new((build, segments));
+        let five = partition.group(key_hash(&JoinKey::Word(5)), &JoinKey::Word(5)).expect("5 is a key");
+        let six = partition.group(key_hash(&JoinKey::Word(6)), &JoinKey::Word(6)).expect("6 is a key");
+        assert_eq!(partition.rows(five), &[0, 1]);
+        assert_eq!(partition.rows(six), &[2, 3]);
+        assert!(partition.group(key_hash(&JoinKey::Word(8)), &JoinKey::Word(8)).is_none());
     }
 }
