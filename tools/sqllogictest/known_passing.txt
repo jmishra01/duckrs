@@ -623,6 +623,7 @@ test/optimizer/joins/wide_build_skinny_probe.test
 test/optimizer/joins/zero_column_filter_reconstruction.test
 test/optimizer/like_optimizer.test
 test/optimizer/limit_pushdown.test
+test/optimizer/materialized_cte_column_count.test
 test/optimizer/materialized_cte_sibling_column_pruning.test
 test/optimizer/misc/test_count_and_sum.test
 test/optimizer/move_constants.test
@@ -929,6 +930,7 @@ test/sql/aggregate/aggregates/bitagg_memory_limit.test
 test/sql/aggregate/aggregates/bitstring_agg_empty.test
 test/sql/aggregate/aggregates/bitstring_agg_memory_limit.test
 test/sql/aggregate/aggregates/duckdb_fuzzer_4313.test
+test/sql/aggregate/aggregates/fallible_pivot_default_export.test
 test/sql/aggregate/aggregates/first_last_alloc_reuse.test
 test/sql/aggregate/aggregates/histogram_exact.test
 test/sql/aggregate/aggregates/histogram_table_function.test
@@ -4242,6 +4244,8 @@ test/sql/sql_export/nested_result_collation.test
 test/sql/sql_export/nested_values.test
 test/sql/sql_export/null_safe_mark_roundtrip.test
 test/sql/sql_export/numbered_scan_results.test
+test/sql/sql_export/pivot_list_results.test
+test/sql/sql_export/pivot_sql_export.test
 test/sql/sql_export/plain_scope_results.test
 test/sql/sql_export/plan_reconstruction_coverage.test
 test/sql/sql_export/pruned_offset.test

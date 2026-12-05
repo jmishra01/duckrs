@@ -1,17 +1,17 @@
 // Ported from duckdb/src/planner/binder/tableref/bind_pivot.cpp @ rust-port-baseline
 //
-//! PIVOT and UNPIVOT, as queries over their source. DuckDB switches to a pivot operator over
-//! `list()` aggregates past `pivot_filter_threshold` values; that is only faster, so here every
-//! pivot is a set of filtered aggregates.
+//! PIVOT and UNPIVOT, as queries over their source. A PIVOT of up to `pivot_filter_threshold` values is a set of
+//! filtered aggregates; one of more is a pivot operator over `list()` aggregates.
 
 use super::star::{deduplicate_columns, literal_text, value_text};
-use super::{Binder, binder_error};
+use super::{Binder, BoundStatement, StatementReturnType, binder_error};
 use crate::execution::expression_executor::evaluate_scalar;
 use crate::function::BuiltinFunctions;
-use crate::planner::logical::LogicalOperator;
-use pintail_common::Result;
-use pintail_common::types::LogicalTypeId;
+use crate::planner::expression::{BoundAggregate, BoundExprKind};
+use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
+use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::Value;
+use pintail_common::{Error, ErrorKind, Result};
 use pintail_parser::ast::{
     CastType, ComparisonOp, Expr, ExprKind, FunctionExpr, Literal, OperatorType, PivotColumn, PivotRef, QueryNode,
     SelectNode, SelectStatement, TableRef, TableRefKind,
@@ -224,6 +224,207 @@ struct UnpivotEntry {
     expressions: Vec<Expr>,
 }
 
+/// What a PIVOT binds as: filtered aggregates, or the stages of a pivot operator.
+enum PivotNode {
+    Filtered(SelectNode),
+    List(ListPivot),
+}
+
+/// `PivotBindState` and the queries of the first two stages of a pivot over lists.
+struct ListPivot {
+    /// `SELECT {groups}, LIST({aggregates}), LIST({pivot keys}) FROM [stage 1] GROUP BY {groups}`
+    stage2: SelectNode,
+    /// `PivotBindState::group_names`
+    group_names: Vec<String>,
+    /// `PivotBindState::aggregate_names`: `_` and the name of each aggregate, or nothing
+    aggregate_names: Vec<String>,
+    /// each aggregate of the PIVOT, with a placeholder in place of its aggregate function
+    templates: Vec<Expr>,
+    pivot_values: Vec<PivotValue>,
+}
+
+/// `PivotValueKey`: the length of a value and the value, or `N` for NULL, which keeps the keys of several pivot values
+/// apart once they are joined.
+fn pivot_value_key(value: &Value) -> Result<String> {
+    if value.is_null() {
+        return Ok("N".to_string());
+    }
+    let text = value.try_to_string()?;
+    Ok(format!("{}:{text}", text.len()))
+}
+
+/// `ConstructPivotExpression`: `coalesce(strlen(pivot::VARCHAR)::VARCHAR || ':' || pivot::VARCHAR, 'N')`, the key
+/// of [`pivot_value_key`] computed in the query.
+fn pivot_key_expression(expr: Expr) -> Expr {
+    let text = Expr::cast(expr, CastType::Builtin("VARCHAR"));
+    let length = Expr::cast(
+        FunctionExpr::new("strlen", vec![text.clone()]).into(),
+        CastType::Builtin("VARCHAR"),
+    );
+    let prefix = FunctionExpr::operator("||", vec![length, Expr::constant(Literal::string(":"))]).into();
+    let key = FunctionExpr::operator("||", vec![prefix, text]).into();
+    Expr::operator(OperatorType::Coalesce, vec![key, Expr::constant(Literal::string("N"))])
+}
+
+/// Groups a select node by all of its group expressions so far.
+fn group_by_all_so_far(select: &mut SelectNode) {
+    select.groups.grouping_sets.clear();
+    if !select.groups.group_expressions.is_empty() {
+        select
+            .groups
+            .grouping_sets
+            .push((0..select.groups.group_expressions.len()).collect());
+    }
+}
+
+/// `PivotInitialAggregate` and `PivotListAggregate`: the first two stages of a pivot over lists.
+fn list_pivot(
+    pivot: &PivotRef,
+    source: TableRef,
+    all_columns: &[Expr],
+    handled: &HashSet<String>,
+    templates: Vec<(Expr, Expr)>,
+    pivot_values: Vec<PivotValue>,
+) -> ListPivot {
+    // Pivot stage 1: SELECT {groups}, {pivots}, {aggregates} FROM {from_clause} GROUP BY {groups}, {pivots}
+    let mut stage1 = initial_grouping(pivot, source, all_columns, handled);
+    let mut group_names = Vec::with_capacity(stage1.select_list.len());
+    let mut internal_group_names = Vec::with_capacity(stage1.select_list.len());
+    for (i, expr) in stage1.select_list.iter_mut().enumerate() {
+        group_names.push(column_name(expr));
+        if expr.alias.is_empty() {
+            expr.alias = format!("__internal_pivot_group{}", i + 1);
+        }
+        internal_group_names.push(expr.alias.clone());
+    }
+    // group by all of the pivot values
+    let mut pivot_refs = Vec::new();
+    for column in &pivot.pivots {
+        for expr in &column.pivot_expressions {
+            let mut expr = expr.clone();
+            if expr.alias.is_empty() {
+                expr.alias = format!("__internal_pivot_ref{}", pivot_refs.len() + 1);
+            }
+            pivot_refs.push(Expr::column(vec![expr.alias.clone()]));
+            stage1
+                .groups
+                .group_expressions
+                .push(Expr::constant(Literal::integer(stage1.select_list.len() as i64 + 1)));
+            stage1.select_list.push(expr);
+        }
+    }
+    group_by_all_so_far(&mut stage1);
+    // finally add the aggregates
+    let mut aggregate_names = Vec::with_capacity(templates.len());
+    let mut internal_aggregate_names = Vec::with_capacity(templates.len());
+    let mut placed = Vec::with_capacity(templates.len());
+    for (i, (original, (template, aggregate))) in pivot.aggregates.iter().zip(templates).enumerate() {
+        let internal = format!("__internal_pivot_aggregate{}", i + 1);
+        let mut name = original.alias.clone();
+        if name.is_empty() && pivot.aggregates.len() > 1 {
+            let mut unnamed = original.clone();
+            unnamed.alias.clear();
+            name = unnamed.to_string();
+        }
+        if !name.is_empty() {
+            name.insert(0, '_');
+        }
+        aggregate_names.push(name);
+        stage1.select_list.push(aggregate.with_alias(internal.clone()));
+        internal_aggregate_names.push(internal);
+        placed.push(template);
+    }
+
+    // Pivot stage 2: SELECT {groups}, LIST({pivots}), LIST({aggregates}) FROM [Q1] GROUP BY {groups}
+    let mut stage1_ref = TableRef::subquery(select_statement(stage1));
+    stage1_ref.alias = "__internal_pivot_stage1".to_string();
+    let mut stage2 = SelectNode {
+        from_table: stage1_ref,
+        ..SelectNode::default()
+    };
+    for name in &internal_group_names {
+        stage2
+            .groups
+            .group_expressions
+            .push(Expr::constant(Literal::integer(stage2.select_list.len() as i64 + 1)));
+        stage2
+            .select_list
+            .push(Expr::column(vec![name.clone()]).with_alias(name.clone()));
+    }
+    group_by_all_so_far(&mut stage2);
+    for name in &internal_aggregate_names {
+        let list: Expr = FunctionExpr::new("list", vec![Expr::column(vec![name.clone()])]).into();
+        stage2.select_list.push(list.with_alias(name.clone()));
+    }
+    // the key of the pivot values of each row: the keys of several pivot columns joined by `_`
+    let mut key: Option<Expr> = None;
+    for pivot_ref in pivot_refs {
+        let next = pivot_key_expression(pivot_ref);
+        key = Some(match key {
+            None => next,
+            Some(key) => FunctionExpr::new("concat", vec![key, Expr::constant(Literal::string("_")), next]).into(),
+        });
+    }
+    let key = key.expect("a pivot has a pivot column");
+    let list: Expr = FunctionExpr::new("list", vec![key]).into();
+    stage2.select_list.push(list.with_alias("__internal_pivot_name"));
+    ListPivot {
+        stage2,
+        group_names,
+        aggregate_names,
+        templates: placed,
+        pivot_values,
+    }
+}
+
+/// `ExtractPivotAggregates`: the aggregates of the first stage, the second aggregate down the plan of the second, as
+/// the last `count` columns of the projection on top of it read them. That leaves out the `first()` aggregates
+/// collated groups add (`__collated_group`), and gives an aggregate that several columns share once for each.
+fn first_stage_aggregates(plan: &LogicalOperator, count: usize) -> Result<Vec<BoundAggregate>> {
+    let expected = || Error::new(ErrorKind::Internal, "Pivot - expected an aggregate");
+    let mut op = plan;
+    let mut parent: Option<&LogicalOperator> = None;
+    let mut found_first = false;
+    loop {
+        if matches!(op.kind, LogicalOperatorKind::Aggregate { .. }) {
+            if found_first {
+                break;
+            }
+            found_first = true;
+        }
+        if op.children.len() != 1 {
+            return Err(expected());
+        }
+        parent = Some(op);
+        op = &op.children[0];
+    }
+    let LogicalOperatorKind::Aggregate {
+        aggregate_index,
+        aggregates,
+        ..
+    } = &op.kind
+    else {
+        unreachable!("an aggregate")
+    };
+    let Some(LogicalOperatorKind::Projection { expressions, .. }) = parent.map(|p| &p.kind) else {
+        return Err(expected());
+    };
+    let Some(columns) = expressions.len().checked_sub(count).map(|at| &expressions[at..]) else {
+        return Err(expected());
+    };
+    columns
+        .iter()
+        .map(|column| match &column.kind {
+            BoundExprKind::ColumnRef { binding, depth: 0 }
+                if binding.table_index == *aggregate_index && binding.column_index < aggregates.len() =>
+            {
+                Ok(aggregates[binding.column_index].clone())
+            }
+            _ => Err(expected()),
+        })
+        .collect()
+}
+
 fn select_statement(node: SelectNode) -> SelectStatement {
     let node: QueryNode = node.into();
     SelectStatement { node }
@@ -336,7 +537,7 @@ impl Binder<'_> {
     }
 
     /// `Binder::BindPivot`: a filtered aggregate per pivot value and aggregate.
-    fn bind_pivot_node(&self, pivot: &PivotRef, source: TableRef, all_columns: &[Expr]) -> Result<SelectNode> {
+    fn bind_pivot_node(&self, pivot: &PivotRef, source: TableRef, all_columns: &[Expr]) -> Result<PivotNode> {
         let mut handled = HashSet::new();
         let mut templates = Vec::with_capacity(pivot.aggregates.len());
         for aggregate in &pivot.aggregates {
@@ -409,6 +610,17 @@ impl Binder<'_> {
         }
         let mut pivot_values = Vec::new();
         construct_pivots(&columns, 0, &PivotValue::default(), &mut pivot_values)?;
+        // filtered aggregates are faster when there are few pivot values, lists when there are many
+        if pivot_values.len() as u64 > self.options.pivot_filter_threshold {
+            return Ok(PivotNode::List(list_pivot(
+                pivot,
+                source,
+                all_columns,
+                &handled,
+                templates,
+                pivot_values,
+            )));
+        }
 
         let mut select = initial_grouping(pivot, source, all_columns, &handled);
         let expressions: Vec<&Expr> = pivot.pivots.iter().flat_map(|p| &p.pivot_expressions).collect();
@@ -464,7 +676,7 @@ impl Binder<'_> {
                 select.select_list.push(expr);
             }
         }
-        Ok(select)
+        Ok(PivotNode::Filtered(select))
     }
 
     /// `Binder::ExtractUnpivotEntries`.
@@ -697,6 +909,97 @@ impl Binder<'_> {
         Ok(filtered)
     }
 
+    /// `BindBoundPivot` and `PivotFinalOperator`: the pivot operator over the second stage, and a projection of the
+    /// aggregates of the PIVOT over its columns.
+    fn bind_list_pivot(&mut self, table_ref: &TableRef, list: ListPivot) -> Result<LogicalOperator> {
+        let mut binder = self.child_binder();
+        let child = binder.bind_select_statement(&select_statement(list.stage2))?;
+        self.next_table_index = binder.next_table_index;
+        let aggregate_count = list.aggregate_names.len();
+        let aggregates = first_stage_aggregates(&child.plan, aggregate_count)?;
+
+        // the groups, then a column for each pivot value and aggregate
+        let group_count = list.group_names.len();
+        let mut names: Vec<String> = list.group_names.clone();
+        let mut types: Vec<LogicalType> = child.types[..group_count].to_vec();
+        let mut pivot_values = Vec::with_capacity(list.pivot_values.len() * aggregate_count);
+        for pivot_value in &list.pivot_values {
+            let keys = pivot_value
+                .values
+                .iter()
+                .map(pivot_value_key)
+                .collect::<Result<Vec<_>>>()?
+                .join("_");
+            for (aggregate, aggregate_name) in aggregates.iter().zip(&list.aggregate_names) {
+                pivot_values.push(keys.clone());
+                names.push(format!("{}{aggregate_name}", pivot_value.name));
+                types.push(aggregate.return_type.clone());
+            }
+        }
+        deduplicate_columns(&mut names);
+        let pivot_index = self.generate_table_index();
+        let plan = LogicalOperator::new(
+            LogicalOperatorKind::Pivot {
+                table_index: pivot_index,
+                group_count,
+                pivot_values,
+                aggregates,
+                types: types.clone(),
+            },
+            vec![child.plan],
+        );
+
+        // `PivotFinalOperator`: the groups, and each aggregate of the PIVOT over its column
+        let mut binder = self.child_binder();
+        binder.bind_context.add_binding(super::Binding {
+            alias: "__internal_pivot".to_string(),
+            schema: None,
+            catalog: None,
+            table_index: pivot_index,
+            names: names.clone(),
+            types,
+            row_id: None,
+            virtual_columns: Vec::new(),
+            generated: Vec::new(),
+        });
+        let mut expressions = Vec::with_capacity(names.len());
+        for name in &names[..group_count] {
+            expressions.push(binder.bind_expression(&Expr::column(vec![name.clone()]))?);
+        }
+        for (i, name) in names[group_count..].iter().enumerate() {
+            let mut expr = list.templates[i % aggregate_count].clone();
+            visit_expr_mut(&mut expr, &mut |e| {
+                if matches!(&e.kind, ExprKind::ColumnRef(n) if n[0] == PLACEHOLDER) {
+                    *e = Expr::column(vec![name.clone()]);
+                }
+            });
+            expressions.push(binder.bind_expression(&expr)?);
+        }
+        self.next_table_index = self.next_table_index.max(binder.next_table_index);
+        let final_types: Vec<LogicalType> = expressions.iter().map(|e| e.return_type.clone()).collect();
+        let projection_index = self.generate_table_index();
+        let plan = LogicalOperator::new(
+            LogicalOperatorKind::Projection {
+                table_index: projection_index,
+                expressions,
+            },
+            vec![plan],
+        );
+        let alias = if table_ref.alias.is_empty() {
+            "__unnamed_pivot".to_string()
+        } else {
+            table_ref.alias.clone()
+        };
+        let bound = BoundStatement {
+            plan,
+            names,
+            types: final_types,
+            column_aliases: Vec::new(),
+            return_type: StatementReturnType::QueryResult,
+        };
+        self.add_query_binding(alias, bound, &table_ref.column_name_alias)
+    }
+
     /// `Binder::Bind(PivotRef)`.
     pub(super) fn bind_pivot(&mut self, table_ref: &TableRef, pivot: &PivotRef) -> Result<LogicalOperator> {
         let mut source = (*pivot.source).clone();
@@ -715,7 +1018,10 @@ impl Binder<'_> {
         let node = if pivot.aggregates.is_empty() {
             self.bind_unpivot_node(&star_binder, pivot, table_ref, source, all_columns)?
         } else {
-            self.bind_pivot_node(pivot, source, &all_columns)?
+            match self.bind_pivot_node(pivot, source, &all_columns)? {
+                PivotNode::Filtered(node) => node,
+                PivotNode::List(list) => return self.bind_list_pivot(table_ref, list),
+            }
         };
         let mut binder = self.child_binder();
         let bound = binder.bind_select_statement(&select_statement(node))?;
