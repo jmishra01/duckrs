@@ -1,6 +1,7 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: draft, nothing built. One decision is open (§8, `unsafe`).
+Status, 2026-12-06: phase 1 (§7) is built, as phase 282 of the work: `crates/pintail-python`, with
+its tests in `crates/pintail-python/tests`. One decision is open (§8, `unsafe`); it blocks phase 2.
 
 ## 1. Goal
 
