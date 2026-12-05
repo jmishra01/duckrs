@@ -23,6 +23,8 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "parquet_int96.rs"]
+mod int96;
 #[path = "parquet_page_index.rs"]
 mod page_index;
 #[path = "parquet_prefetch.rs"]
@@ -1370,6 +1372,8 @@ pub struct ParquetScanState {
     job: Option<Box<ScanJob>>,
     /// with read-ahead: the batch index of the next job
     batch: usize,
+    /// the columns of the file read as INT96, which are read from their raw values
+    int96: Option<int96::Int96Columns>,
 }
 
 /// `ParquetPrefetchMetrics` and `PrefetchCostModelState` of a scan: what the row groups filtered so far say of
@@ -2300,6 +2304,12 @@ fn open_file(
     }
     validate_column_metadata(path, builder.metadata(), |root| mapping.contains(&Some(root)))?;
     let file_roots = mapping.clone();
+    state.int96 = int96::Int96Columns::new(
+        opened.input.clone(),
+        Arc::clone(builder.metadata()),
+        &file_roots,
+        |root| int96.get(root) == Some(&Special::Int96),
+    );
     // only the columns the query reads are decoded; a batch holds them in the order of the file
     let mut read_roots: Option<Vec<usize>> = None;
     let mut projection = None;
@@ -2663,6 +2673,15 @@ fn batch_chunk(
             continue;
         }
         let vector = match array.as_binary_opt::<i32>() {
+            // `ImpalaTimestampToTimestamp` and the like, from the raw values the crate does not keep
+            _ if state.int96.as_ref().is_some_and(|columns| columns.reads(index)) => {
+                let rows: Vec<u64> = match &state.batch_numbers {
+                    Some(numbers) => numbers.data::<i64>()[..count].iter().map(|&row| row as u64).collect(),
+                    None => (0..count).map(|at| (state.row + at as i64) as u64).collect(),
+                };
+                let columns = state.int96.as_mut().expect("checked above");
+                columns.vector(index, &rows, scan.int96_as, file_type)?
+            }
             Some(wkb) if file_type.id() == LogicalTypeId::Geometry => geometry_vector(wkb, file_type, count)?,
             // a column of values that are the same in Arrow comes over at once
             _ => match super::parquet_typed::typed_vector(array, file_type, count) {
@@ -5460,29 +5479,49 @@ fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Co
                 distinct: None,
                 children: Vec::new(),
             };
-            // `ParquetGeoStatistics`: the bounding boxes of the row groups; parquet does not say whether there are
-            // empty geometries, so the flags say there may be
+            // `TransformColumnStatistics` of a GEOMETRY: of each row group what its `geospatial_statistics` say, the
+            // rest unknown, merged; parquet does not say whether there are empty geometries, so the flags say there
+            // may be
             if scan.types[column].id() == LogicalTypeId::Geometry {
-                let mut geometry = pintail_common::geometry::GeometryStats::empty();
-                let mut known = !metadata.row_groups().is_empty();
+                let mut geometry: Option<pintail_common::geometry::GeometryStats> = None;
                 for group in metadata.row_groups() {
-                    match group.column(leaf).geo_statistics().and_then(|geo| geo.bounding_box()) {
-                        Some(bbox) => {
-                            let mut extent = pintail_common::geometry::Extent::empty();
-                            extent.x_min = bbox.get_xmin();
-                            extent.x_max = bbox.get_xmax();
-                            extent.y_min = bbox.get_ymin();
-                            extent.y_max = bbox.get_ymax();
-                            geometry.extent.merge(&extent);
+                    let mut group_stats = pintail_common::geometry::GeometryStats::unknown();
+                    if let Some(geo) = group.column(leaf).geo_statistics() {
+                        if let Some(bbox) = geo.bounding_box() {
+                            let extent = &mut group_stats.extent;
+                            // xmin > xmax is allowed for a geometry across the antimeridian, which isn't handled
+                            if bbox.get_xmin() <= bbox.get_xmax() {
+                                (extent.x_min, extent.x_max) = (bbox.get_xmin(), bbox.get_xmax());
+                            }
+                            if bbox.get_ymin() <= bbox.get_ymax() {
+                                (extent.y_min, extent.y_max) = (bbox.get_ymin(), bbox.get_ymax());
+                            }
+                            if let (Some(min), Some(max)) = (bbox.get_zmin(), bbox.get_zmax())
+                                && min <= max
+                            {
+                                (extent.z_min, extent.z_max) = (min, max);
+                            }
+                            if let (Some(min), Some(max)) = (bbox.get_mmin(), bbox.get_mmax())
+                                && min <= max
+                            {
+                                (extent.m_min, extent.m_max) = (min, max);
+                            }
                         }
-                        None => known = false,
+                        // types listed but none of them still means any type; C++ fails the query on a code that
+                        // isn't a geometry type, statistics here can't, so they say any type then
+                        if let Some(types) = geo.geospatial_types().filter(|types| !types.is_empty()) {
+                            group_stats.types = [0; 4];
+                            if !types.iter().all(|&code| group_stats.add_wkb_type(code)) {
+                                group_stats.types = [0xFF; 4];
+                            }
+                        }
+                    }
+                    match &mut geometry {
+                        Some(merged) => merged.merge(&group_stats),
+                        None => geometry = Some(group_stats),
                     }
                 }
-                if known {
-                    geometry.types = [0xFF; 4];
-                    geometry.flags = 0x0F;
-                    stats.geometry = Some(geometry);
-                }
+                stats.geometry = geometry;
             }
             let mut bounds_known = true;
             let mut usable = true;
@@ -6020,7 +6059,13 @@ fn statistic_text(column: &parquet::schema::types::ColumnDescriptor, bytes: &[u8
                         Unit::MILLIS => Value::timestamp(Timestamp(value.checked_mul(1000)?)),
                         Unit::MICROS => Value::timestamp(Timestamp(value)),
                         Unit::NANOS => {
-                            return Value::new(LogicalType::new(LogicalTypeId::TimestampNs), ValueData::Int64(value))
+                            // `TIMESTAMP_TZ_NS` statistics show their offset, as the TIMESTAMP_TZ_NS value does
+                            let id = if utc {
+                                LogicalTypeId::TimestampTzNs
+                            } else {
+                                LogicalTypeId::TimestampNs
+                            };
+                            return Value::new(LogicalType::new(id), ValueData::Int64(value))
                                 .ok()
                                 .and_then(shown);
                         }
