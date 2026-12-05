@@ -513,7 +513,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     filter combiner folds `x > 1 AND x < 8` into one, printed as its two comparisons (`BetweenToString`), and the
     logical EXPLAIN keeps a filter's outer parentheses for JSON (`test_between_tostring`)
   - [ ] `RECURSIVE_KEY_JOIN` (`test_row_comparison_simplification`); LATERAL with grouping sets is not decorrelated
-    (`common_aggregate_positional_consumers`); `json_serialize_plan` (`materialized_cte_column_count`)
+    (`common_aggregate_positional_consumers`)
   - [x] `CastCanThrow` of nested, DECIMAL and timestamp casts; `x * 0` and `x // 0` (`ArithmeticSimplificationRule`);
     `prefix` decided by statistics only in a one-column filter on a scan; empty statistics fold no `constant_or_null`
   - [x] count/min/max from row group statistics (`TryExecuteAggregates`), of tables and single Parquet files, with
@@ -558,7 +558,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `duckdb_extensions()`: the default extensions with their aliases, and parquet, json and core_functions as
     statically linked and loaded; an ungrouped aggregate none of whose aggregates are read computes a
     COUNT(*) of its own (`catalog_function_binding`)
-  - [ ] named table function arguments (`materialized_cte_column_count`)
+  - [x] a materialized CTE stores only the columns its readers read (`RemoveUnusedColumns` of
+    `LOGICAL_MATERIALIZED_CTE`): a projection of them goes on top of the definition and the readers are renumbered
+    (`CTERefPruner`, `ColumnBindingReplacer` of the RHS only), so `column_count` follows
+    (`materialized_cte_column_count`; column counts and results checked against the C++ reference CLI). Not with a
+    subquery plan or a recursive CTE in the plan, nor when the CTE's output is a reader's (`readers_visible_in_output`)
+  - [ ] table indexes are not unique after the CTE filter pushdown: a reader of a materialized CTE and a projection
+    in its definition can share one, which a renumbering by binding over the whole plan
+    (`unused_columns`' `WINDOW_RENUMBERING`) would apply to both
 - [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 9 failing of 185, 95.0% pass)
   - [ ] what the 9 still need (2026-12-02): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
     volatile aggregate filters computed in a projection below the ungrouped aggregate, which EXPLAIN shows from
