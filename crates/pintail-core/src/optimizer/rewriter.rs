@@ -2126,7 +2126,7 @@ const ICU_DATE_PARTS: &[&str] = &[
 
 /// `BoundAggregateExpression::CanThrow` of the aggregate itself: the aggregates C++ declares
 /// fallible (`SetFallible`), by the overload where it decides by the input type.
-pub(crate) fn aggregate_can_throw(function: &AggregateFunction, children: &[BoundExpr]) -> bool {
+pub fn aggregate_can_throw(function: &AggregateFunction, children: &[BoundExpr]) -> bool {
     use LogicalTypeId::*;
     let first = children.first().map(|c| &c.return_type);
     let id = first.map(LogicalType::id);
@@ -2148,6 +2148,8 @@ pub(crate) fn aggregate_can_throw(function: &AggregateFunction, children: &[Boun
         | "combine_aggr" => true,
         "sum" => id == Some(HugeInt) || wide,
         "avg" | "mean" => matches!(id, Some(HugeInt | Interval)) || wide,
+        // the DECIMAL average whose sum is a HUGEINT
+        "decimal_average" => wide,
         "bit_and" | "bit_or" | "bit_xor" => id == Some(Bit),
         // the `n` variants reject NULL and out-of-range `n` when they run
         "min" | "max" => children.len() == 2,
@@ -2157,8 +2159,16 @@ pub(crate) fn aggregate_can_throw(function: &AggregateFunction, children: &[Boun
             id,
             Some(Date | Timestamp | TimestampTz | TimestampTzNs | TimestampSec | TimestampMs | TimestampNs | Interval)
         ),
-        // `HasExtremeDecimalQuantile`
-        "quantile_disc" | "quantile" => id == Some(Decimal),
+        // `HasExtremeDecimalQuantile`: a quantile, or list of them, that is a DECIMAL of a scale past 18
+        "quantile_disc" | "quantile" => children.get(1).is_some_and(|quantile| {
+            let ty = &quantile.return_type;
+            let ty = if ty.id() == List {
+                ty.child_type().unwrap_or(ty)
+            } else {
+                ty
+            };
+            ty.id() == Decimal && ty.decimal_properties().is_some_and(|(_, scale)| scale > 18)
+        }),
         _ => false,
     }
 }

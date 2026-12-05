@@ -834,7 +834,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 36. Catalog failures (`sql/catalog`: 73 failing)
 - [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 35 failing, 2 erroring)
 - [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 16 failing, 0%)
-- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 36 of 101 pass)
+- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 85 of 101 pass, 2026-12-05)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
     statement verification
@@ -843,6 +843,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
     joins (inner, outer, SEMI/ANTI, ASOF, positional, lateral), MARK joins with exact NULL results,
     decorrelated joins as correlated subqueries, subqueries, lambdas, `read_parquet` scans, USING KEY
     and `recurring` in recursive CTEs
+  - [x] the pivot operator of a PIVOT past `pivot_filter_threshold` values (`LogicalPivot`, `PhysicalPivot`), and
+    its SQL (`LogicalPivot::ToSQL`): the aggregates of no rows from a materialized CTE, refused where one is
+    volatile or can fail, and the row packed (`ExportRow`) so that all of it runs (phase 274)
+  - [ ] the rest of `sql/sql_export` (16 failing, 2026-12-05): secure views, correlated subqueries, SINGLE joins,
+    collated aggregate states, `PARQUET_VARIANT`, USING KEY aggregates, COPY in a CTE, named arguments
+    (`date_part(ts := ...)`), the unary ICU `date_part` specializations, scans that take projections
   - [ ] WHEN NOT MATCHED BY SOURCE and CSV/JSON scans stay unsupported, as in C++; data-modifying CTEs
   - [ ] the text of C++ where tests match it (`AS r(column0, ...)` table aliases, its formatter,
     result-type casts); the `*_plan` tests compare C++ plans

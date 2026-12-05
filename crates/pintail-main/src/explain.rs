@@ -62,6 +62,7 @@ fn logical_name(op: &LogicalOperator) -> &'static str {
         K::DummyScan { .. } => "DUMMY_SCAN",
         K::Filter { .. } => "FILTER",
         K::Window { .. } => "WINDOW",
+        K::Pivot { .. } => "PIVOT",
         K::MatchRecognize { .. } => "MATCH_RECOGNIZE",
         K::Aggregate { .. } => "AGGREGATE",
         K::Order { .. } => "ORDER_BY",

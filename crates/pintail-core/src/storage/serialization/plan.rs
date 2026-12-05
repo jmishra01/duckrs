@@ -1038,6 +1038,7 @@ impl PlanWriter {
             }
             K::Filter { .. } => "LOGICAL_FILTER",
             K::Window { .. } => "LOGICAL_WINDOW",
+            K::Pivot { .. } => "LOGICAL_PIVOT",
             K::MatchRecognize { .. } => "LOGICAL_MATCH_RECOGNIZE",
             K::Aggregate { .. } => "LOGICAL_AGGREGATE_AND_GROUP_BY",
             K::Order { .. } => "LOGICAL_ORDER_BY",
@@ -1331,6 +1332,43 @@ impl PlanWriter {
             K::Filter { expressions } => {
                 self.exprs_property(s, 200, "expressions", expressions);
                 s.write_property_with_default(201, "projection_map", &Vec::<u64>::new());
+            }
+            K::Pivot {
+                table_index: index,
+                group_count,
+                pivot_values,
+                aggregates,
+                types,
+            } => {
+                s.write_property_with_default(200, "pivot_index", &(*index as u64));
+                // `BoundPivotInfo::Serialize`
+                s.write_property(
+                    201,
+                    "bound_pivot",
+                    &W(
+                        |s| {
+                            s.write_object_value(|s| {
+                                s.write_property_with_default(100, "group_count", &(*group_count as u64));
+                                s.write_property_with_default(101, "types", &types.clone());
+                                s.write_property_with_default(102, "pivot_values", &pivot_values.clone());
+                                s.write_property_with_default(
+                                    103,
+                                    "aggregates",
+                                    &W(
+                                        |s| {
+                                            list(s, aggregates, |s, a| {
+                                                s.begin_nullable(true);
+                                                self.aggregate(s, a);
+                                            })
+                                        },
+                                        aggregates.is_empty(),
+                                    ),
+                                );
+                            });
+                        },
+                        false,
+                    ),
+                );
             }
             K::Window {
                 table_index: index,
