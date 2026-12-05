@@ -814,7 +814,10 @@ impl AuthSource for Tokens {
             .as_ref()
             .ok_or_else(|| refused("the server takes no tokens"))?;
         let token = std::str::from_utf8(presented).map_err(|_| refused("not a JWT"))?;
-        let identity = verifier.identity(token.trim()).map_err(|reason| refused(&reason))?;
+        let identity = verifier
+            .identity_waiting(token.trim())
+            .await
+            .map_err(|reason| refused(&reason))?;
         if identity.name != name {
             return Err(refused(&format!("the token is {:?}'s", identity.name)));
         }

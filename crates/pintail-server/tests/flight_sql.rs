@@ -2093,7 +2093,8 @@ async fn jwks_server(jwks: Arc<std::sync::Mutex<String>>, served: Arc<std::sync:
 }
 
 /// With `[oidc] jwks_uri`, the server fetches the provider's keys over HTTPS when it starts serving, and again when
-/// a token names a key id it lacks, so a rotated key logs users in without a restart; the old key then logs in nobody.
+/// a token names a key id it lacks, so a rotated key logs users in without a restart, from its first token; the old
+/// key then logs in nobody.
 #[tokio::test]
 async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
     let (old, old_jwks) = Provider::new("k1");
@@ -2144,12 +2145,12 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         "fetched once, not per login"
     );
 
-    // the provider rotates its key: the first token of the new key id makes the server fetch again
+    // the provider rotates its key: the first token of the new key id makes the server fetch again, and waits for
+    // that fetch (due 10 s after the last at most) instead of failing
     let (new, new_jwks) = Provider::new("k2");
     *jwks.lock().unwrap() = new_jwks;
-    assert!(login(&new).await.unwrap_err().contains("signature"));
     let started = std::time::Instant::now();
-    assert_eq!(until_ok(&new, 15).await, "1");
+    assert_eq!(login(&new).await.unwrap(), "1");
     assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
     assert_eq!(served.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert!(

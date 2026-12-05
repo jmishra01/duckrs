@@ -472,17 +472,32 @@ async fn a_query_past_max_running_queries_waits_its_turn() {
     assert_eq!(long.await.unwrap(), Err("57014".to_string()));
     assert_eq!(simple_rows(&other, "SELECT 1").await, [[Some("1".to_string())]]);
 
-    // a query that waits less than the timeout runs once the other ends
+    // a query that waits less than the timeout runs once the other ends: on a server whose timeout no loaded
+    // machine reaches, with the running query ended by a cancel, not by its own speed
+    let mut config = test_config();
+    config.limits.max_running_queries = 1;
+    config.limits.queue_timeout_ms = 60_000;
+    let address = start_with(config).await;
     let first = connect(address).await;
+    let waiting = connect(address).await;
+    for client in [&first, &waiting] {
+        simple_rows(client, "SELECT 0").await;
+    }
+    let cancel = first.cancel_token();
     let held = tokio::spawn(async move {
         first
-            .simple_query("SELECT count(*) FROM range(1000000) t(i)")
+            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
             .await
-            .is_ok()
+            .map(|_| ())
+            .map_err(|error| sqlstate(&error))
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(simple_rows(&other, "SELECT 2").await, [[Some("2".to_string())]]);
-    assert!(held.await.unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let next = tokio::spawn(async move { simple_rows(&waiting, "SELECT 2").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!next.is_finished(), "it waits while the other runs");
+    cancel.cancel_query(NoTls).await.unwrap();
+    assert_eq!(held.await.unwrap(), Err("57014".to_string()));
+    assert_eq!(next.await.unwrap(), [[Some("2".to_string())]]);
 }
 
 #[tokio::test]
