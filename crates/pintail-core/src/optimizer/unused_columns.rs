@@ -26,6 +26,9 @@ thread_local! {
     static KEEP_PROJECTION_COLUMNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next table index of the plan, for the projections a pruned recursive CTE gets.
     static NEXT_TABLE_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The new places of the columns of the readers of pruned materialized CTEs. The plan was renumbered below each
+    /// CTE already; the caller still has to move what it keeps by binding (the statistics) to them.
+    static CTE_READER_RENUMBERING: RefCell<HashMap<ColumnBinding, ColumnBinding>> = RefCell::new(HashMap::new());
 }
 
 /// Returns where the columns that moved went.
@@ -42,14 +45,19 @@ pub fn remove_unused_columns_with(
     let nested = has_nested_plan(plan);
     WINDOW_RENUMBERING.with(|r| *r.borrow_mut() = (!nested).then(HashMap::new));
     POSITIONAL_PROJECTIONS.with(|p| p.borrow_mut().clear());
+    CTE_READER_RENUMBERING.with(|r| r.borrow_mut().clear());
     KEEP_PROJECTION_COLUMNS
         .with(|k| k.set(!trim_projections || has_recursive_cte(plan) || has_repeated_projection(plan)));
     NEXT_TABLE_INDEX.with(|next| next.set(super::common_subplan::max_table_index(plan) + 1));
     // the columns of the result are all read, by position
     visit(plan, true, &mut HashSet::new());
-    let renumbering = WINDOW_RENUMBERING.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    let mut renumbering = WINDOW_RENUMBERING.with(|r| r.borrow_mut().take()).unwrap_or_default();
     if !renumbering.is_empty() {
         renumber(plan, &renumbering);
+    }
+    // the readers of pruned CTEs were renumbered in place; their columns' statistics move as well
+    for (old, new) in CTE_READER_RENUMBERING.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+        renumbering.entry(old).or_insert(new);
     }
     renumbering
 }
@@ -125,6 +133,9 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
         let mut seen = true;
         collect_cte_reads(&mut op.children[1], cte_index, used, &mut read, &mut seen);
         let bindings = op.children[0].column_bindings();
+        if seen && read.len() < bindings.len() && prune_materialized_cte(op, cte_index, &read, used) {
+            return;
+        }
         let narrow = seen && read.len() < bindings.len() && matches!(op.children[0].kind, K::Projection { .. });
         if narrow {
             used.extend(read.iter().map(|&column| bindings[column]));
@@ -525,6 +536,121 @@ fn count_star() -> BoundAggregate {
         .aggregate("count_star")
         .expect("count_star is a builtin aggregate");
     crate::function::binder::bind_aggregate_function(function, Vec::new(), None, false).expect("count_star() binds")
+}
+
+/// `RemoveUnusedColumns` of a `LogicalMaterializedCTE` whose readers are all seen and read fewer columns than it
+/// has: a projection of the columns some reader reads goes on top of the definition (the first, if none is read), so
+/// the CTE stores only those, and `CTERefPruner`: the readers have those columns, at their new places. Not when the
+/// readers above could not be renumbered (a subquery plan, projections kept in place); then the unread columns of a
+/// definition that is a projection become NULLs in place.
+fn prune_materialized_cte(
+    op: &mut LogicalOperator,
+    cte_index: usize,
+    read: &HashSet<usize>,
+    used: &mut HashSet<ColumnBinding>,
+) -> bool {
+    if WINDOW_RENUMBERING.with(|r| r.borrow().is_none()) || KEEP_PROJECTION_COLUMNS.with(std::cell::Cell::get) {
+        return false;
+    }
+    // `readers_visible_in_output`: the operators above read the readers' columns, which are renumbered below only
+    // under the CTE
+    let mut readers = HashSet::new();
+    cte_readers(&op.children[1], cte_index, &mut readers);
+    if op.column_bindings().iter().any(|b| readers.contains(&b.table_index)) {
+        return false;
+    }
+    let mut kept: Vec<usize> = read.iter().copied().collect();
+    kept.sort_unstable();
+    if kept.is_empty() {
+        kept.push(0);
+    }
+    let bindings = op.children[0].column_bindings();
+    let types = op.children[0].types();
+    let new_types: Vec<_> = kept.iter().map(|&i| types[i].clone()).collect();
+    let fresh = std::sync::Arc::new(parking_lot::Mutex::new(
+        pintail_common::column_data::ColumnDataCollection::new(new_types.clone()),
+    ));
+    let K::MaterializedCte { data, .. } = &mut op.kind else {
+        return false;
+    };
+    *data = fresh.clone();
+    let table_index = next_table_index();
+    let expressions = kept
+        .iter()
+        .map(|&i| BoundExpr::column_ref(bindings[i], types[i].clone(), String::new()))
+        .collect();
+    let definition = op.children.remove(0);
+    let mut projection = LogicalOperator::new(
+        K::Projection {
+            table_index,
+            expressions,
+        },
+        vec![definition],
+    );
+    // the scans read the projection by position, all of it
+    POSITIONAL_PROJECTIONS.with(|p| p.borrow_mut().insert(table_index));
+    used.extend((0..kept.len()).map(|column| ColumnBinding::new(table_index, column)));
+    visit(&mut projection, false, used);
+    op.children.insert(0, projection);
+    fn rewrite_readers(
+        op: &mut LogicalOperator,
+        cte_index: usize,
+        kept: &[usize],
+        fresh: &std::sync::Arc<parking_lot::Mutex<pintail_common::column_data::ColumnDataCollection>>,
+        renumbering: &mut HashMap<ColumnBinding, ColumnBinding>,
+    ) {
+        if let K::CteRef {
+            table_index,
+            cte_index: index,
+            types,
+            names,
+            data,
+        } = &mut op.kind
+            && *index == cte_index
+        {
+            *types = kept.iter().map(|&i| types[i].clone()).collect();
+            if names.len() > kept.iter().max().copied().unwrap_or(0) {
+                *names = kept.iter().map(|&i| names[i].clone()).collect();
+            }
+            *data = fresh.clone();
+            for (new, &old) in kept.iter().enumerate() {
+                if new != old {
+                    renumbering.insert(
+                        ColumnBinding::new(*table_index, old),
+                        ColumnBinding::new(*table_index, new),
+                    );
+                }
+            }
+        }
+        for child in &mut op.children {
+            rewrite_readers(child, cte_index, kept, fresh, renumbering);
+        }
+    }
+    // `ColumnBindingReplacer` of the RHS: only there, as an operator of the definition can have the table index of a
+    // reader
+    let mut renumbering = HashMap::new();
+    rewrite_readers(&mut op.children[1], cte_index, &kept, &fresh, &mut renumbering);
+    if !renumbering.is_empty() {
+        renumber(&mut op.children[1], &renumbering);
+        CTE_READER_RENUMBERING.with(|r| r.borrow_mut().extend(renumbering));
+    }
+    true
+}
+
+/// The table indexes of the scans of the CTE `cte_index` in `op`.
+fn cte_readers(op: &LogicalOperator, cte_index: usize, readers: &mut HashSet<usize>) {
+    if let K::CteRef {
+        table_index,
+        cte_index: index,
+        ..
+    } = &op.kind
+        && *index == cte_index
+    {
+        readers.insert(*table_index);
+    }
+    for child in &op.children {
+        cte_readers(child, cte_index, readers);
+    }
 }
 
 fn next_table_index() -> usize {
