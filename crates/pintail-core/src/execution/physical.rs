@@ -22,7 +22,7 @@ use crate::execution::group_table::GroupTable;
 use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
 use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
-use crate::function::aggregates::{AggregateState, ClusteredRows, combine_states, value_keys};
+use crate::function::aggregates::{AggregateState, ClusteredRows, StateList, combine_states, value_keys};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -4256,7 +4256,7 @@ struct AggregateSinkState {
     group_values: ColumnDataCollection,
     group_count: usize,
     /// per aggregate, the states of the groups
-    states: Vec<Vec<AggregateState>>,
+    states: Vec<StateList>,
     /// per aggregate, per group, the values a DISTINCT aggregate has seen
     distinct_seen: Vec<std::collections::HashSet<(usize, Vec<u8>)>>,
     /// per aggregate with ORDER BY, its rows, which it sees once they can be put in order
@@ -4294,9 +4294,13 @@ impl AggregateSinkState {
             ordered_keys: Vec::new(),
             group_values: ColumnDataCollection::new(group_types),
             group_count,
+            // a set without groups keeps its one state as it is, which takes all of a vector at once
             states: aggregates
                 .iter()
-                .map(|a| vec![a.function.kind.initial_state(); group_count])
+                .map(|a| match group_count {
+                    0 => StateList::new(a.function.kind),
+                    _ => StateList::States(vec![a.function.kind.initial_state(); group_count]),
+                })
                 .collect(),
             distinct_seen: vec![std::collections::HashSet::new(); aggregates.len()],
             ordered: aggregates.iter().map(|_| Vec::new()).collect(),
@@ -4325,7 +4329,7 @@ struct PartData {
     values: Vec<DataChunk>,
     hashes: Vec<u64>,
     /// per aggregate, the states of the groups, in the order of the values
-    states: Vec<Vec<AggregateState>>,
+    states: Vec<StateList>,
 }
 
 /// The groups of a table of a thread whose one group column went up row by row (a table read in the order of its
@@ -4335,7 +4339,7 @@ struct OrderedRun {
     range: (i128, i128),
     values: Vec<DataChunk>,
     /// per aggregate, the states of the groups, in the order of the values
-    states: Vec<Vec<AggregateState>>,
+    states: Vec<StateList>,
 }
 
 /// A row an aggregate with ORDER BY has yet to see.
@@ -4445,7 +4449,12 @@ impl PhysicalAggregate {
                 _ => 0,
             })
             .sum();
-        self.aggregates.len() * (2 * std::mem::size_of::<AggregateState>() + 32) + apart
+        let states: usize = self
+            .aggregates
+            .iter()
+            .map(|a| 2 * StateList::new(a.function.kind).state_size() + 32)
+            .sum();
+        states + apart
     }
 
     /// Roughly what the states hold for each input row, besides the groups: rows that an
@@ -4614,12 +4623,18 @@ impl PhysicalAggregate {
             for (id, &destination) in destination_of.iter().enumerate() {
                 ids[destination].push(id);
             }
-            let mut states: Vec<Vec<Vec<AggregateState>>> = (0..destinations)
-                .map(|_| self.aggregates.iter().map(|_| Vec::new()).collect())
+            let mut states: Vec<Vec<StateList>> = (0..destinations)
+                .map(|_| Vec::with_capacity(self.aggregates.len()))
                 .collect();
-            for (i, sourced) in old.states.into_iter().enumerate() {
-                for (id, source) in sourced.into_iter().enumerate().take(table.len()) {
-                    states[destination_of[id]][i].push(source);
+            let counts: Vec<usize> = ids.iter().map(Vec::len).collect();
+            for mut sourced in old.states {
+                let _ = sourced.split_off(table.len().min(sourced.len()));
+                for (destination, list) in sourced
+                    .partition(|id| destination_of[id], &counts)
+                    .into_iter()
+                    .enumerate()
+                {
+                    states[destination].push(list);
                 }
             }
             for (destination, (ids, states)) in ids.into_iter().zip(states).enumerate() {
@@ -4641,7 +4656,7 @@ impl PhysicalAggregate {
         for (key, id) in old.group_ids {
             keys[id] = Some(key);
         }
-        let mut old_states = old.states;
+        let mut old_states: Vec<Vec<AggregateState>> = old.states.into_iter().map(StateList::into_states).collect();
         let mut first = 0;
         for chunk in old.group_values.chunks() {
             // per destination (a partition, or what stays at the end), the rows of this chunk
@@ -4694,7 +4709,7 @@ impl PhysicalAggregate {
                 let input = row.value.as_ref().map(Vector::constant);
                 aggregate
                     .function
-                    .update(input.as_ref(), 1, &[(0, row.group)], &mut state.states[i])?;
+                    .update_list(input.as_ref(), 1, &[(0, row.group)], &mut state.states[i])?;
             }
         }
         Ok(())
@@ -4844,7 +4859,8 @@ impl PhysicalAggregate {
         let Some(table) = state.table.as_mut().filter(|table| !table.is_empty()) else {
             return Ok(());
         };
-        let mut states = std::mem::replace(&mut state.states, self.aggregates.iter().map(|_| Vec::new()).collect());
+        let fresh = state.states.iter().map(|states| states.empty_like(0)).collect();
+        let mut states = std::mem::replace(&mut state.states, fresh);
         let groups = table.len();
         match table.take_ordered() {
             Some(stretches) => {
@@ -4875,7 +4891,7 @@ impl PhysicalAggregate {
 
     /// The groups of `table`, whose states per aggregate are `states`, into `parts` by the partition of their hash:
     /// a piece per partition.
-    fn partition_table(&self, table: &GroupTable, states: Vec<Vec<AggregateState>>, parts: &mut Vec<Vec<PartData>>) {
+    fn partition_table(&self, table: &GroupTable, states: Vec<StateList>, parts: &mut Vec<Vec<PartData>>) {
         let partitions = merge_partitions();
         if parts.is_empty() {
             *parts = (0..partitions).map(|_| Vec::new()).collect();
@@ -4903,7 +4919,7 @@ impl PhysicalAggregate {
                 let mut piece = PartData {
                     values: Vec::with_capacity(count.div_ceil(STANDARD_VECTOR_SIZE)),
                     hashes: Vec::with_capacity(count),
-                    states: self.aggregates.iter().map(|_| Vec::with_capacity(count)).collect(),
+                    states: Vec::with_capacity(self.aggregates.len()),
                 };
                 for batch in ids.chunks(STANDARD_VECTOR_SIZE) {
                     piece.values.push(table.gather(batch));
@@ -4912,9 +4928,10 @@ impl PhysicalAggregate {
                 piece
             })
             .collect();
-        for (i, states) in states.into_iter().enumerate() {
-            for (s, &partition) in states.into_iter().zip(&partition_of) {
-                pieces[partition as usize].states[i].push(s);
+        for states in states {
+            let lists = states.partition(|id| partition_of[id] as usize, &counts);
+            for (piece, list) in pieces.iter_mut().zip(lists) {
+                piece.states.push(list);
             }
         }
         for (parts, piece) in parts.iter_mut().zip(pieces) {
@@ -4962,7 +4979,7 @@ impl PhysicalAggregate {
             }
         }
         for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
-            states.resize(state.group_count, aggregate.function.kind.initial_state());
+            states.resize(state.group_count, aggregate.function.kind);
         }
         Ok(())
     }
@@ -5142,8 +5159,9 @@ impl PhysicalAggregate {
                 .map(|(aggregate, states)| {
                     let mut column = Vector::new(aggregate.return_type.clone(), count);
                     let input = aggregate.children.first().map(|c| &c.return_type);
-                    aggregate.function.finalize_into(
-                        &states[group..group + count],
+                    aggregate.function.finalize_list_into(
+                        states,
+                        group..group + count,
                         &aggregate.return_type,
                         input,
                         &mut column,
@@ -5564,7 +5582,7 @@ impl PhysicalAggregate {
         into: &mut AggregateSinkState,
         source: &GroupTable,
         ids: &[usize],
-        states: Vec<Vec<AggregateState>>,
+        states: Vec<StateList>,
     ) -> Result<()> {
         let values: Vec<DataChunk> = ids
             .chunks(STANDARD_VECTOR_SIZE)
@@ -5581,7 +5599,7 @@ impl PhysicalAggregate {
         into: &mut AggregateSinkState,
         values: &[DataChunk],
         hashes: &[u64],
-        states: Vec<Vec<AggregateState>>,
+        states: Vec<StateList>,
         mut new_values: Option<&mut Vec<DataChunk>>,
     ) -> Result<()> {
         if into.table.is_none() {
@@ -5621,41 +5639,10 @@ impl PhysicalAggregate {
         // the groups new here that have a state yet: groups from several tables of one thread can be the same
         let mut placed = vec![false; into.group_count - before];
         for (i, (aggregate, sourced)) in self.aggregates.iter().zip(states).enumerate() {
-            let kind = aggregate.function.kind;
             let merged = &mut into.states[i];
             merged.reserve(into.group_count - merged.len());
             placed.fill(false);
-            let mut sourced = sourced.into_iter();
-            let mut first = 0;
-            for &(count, whole) in &chunks {
-                let targets = &targets[first..first + count];
-                first += count;
-                if whole {
-                    // the states of the chunk are those of the next groups, as they are
-                    debug_assert_eq!(targets.first().copied().unwrap_or(merged.len()), merged.len());
-                    placed[merged.len() - before..][..count].fill(true);
-                    merged.extend(sourced.by_ref().take(count));
-                    continue;
-                }
-                for (&target, source) in targets.iter().zip(sourced.by_ref()) {
-                    // groups get their ids in the order they are found, so a new one is mostly the next state; one
-                    // found after a later row (its entry had another group's salt) leaves a gap for those between
-                    if target >= merged.len() {
-                        merged.resize(target, kind.initial_state());
-                        placed[target - before] = true;
-                        merged.push(source);
-                        continue;
-                    }
-                    let slot = &mut merged[target];
-                    if target >= before && !std::mem::replace(&mut placed[target - before], true) {
-                        // a group new here has no state yet
-                        *slot = source;
-                        continue;
-                    }
-                    let current = std::mem::replace(slot, kind.initial_state());
-                    *slot = combine_states(kind, current, source)?;
-                }
-            }
+            merged.absorb(sourced, &chunks, &targets, before, &mut placed, aggregate.function.kind)?;
         }
         Ok(())
     }
@@ -5790,11 +5777,10 @@ impl PhysicalAggregate {
             for ((aggregate, states), next_states) in self.aggregates.iter().zip(&mut run.states).zip(&mut next.states)
             {
                 let kind = aggregate.function.kind;
-                let (Some(state), Some(slot)) = (states.pop(), next_states.first_mut()) else {
+                let (Some(state), false) = (states.pop(), next_states.is_empty()) else {
                     return Err(Error::new(ErrorKind::Internal, "a run of groups without a state"));
                 };
-                let first = std::mem::replace(slot, kind.initial_state());
-                *slot = combine_states(kind, state, first)?;
+                next_states.combine_at(0, state, kind)?;
             }
             if let Some(chunk) = run.values.last_mut() {
                 let count = chunk.len() - 1;
@@ -5839,7 +5825,7 @@ impl PhysicalAggregate {
         let mut parts: Vec<AggregateSinkState> = (0..partitions)
             .map(|_| {
                 let mut part = AggregateSinkState::new(types.clone(), &self.aggregates);
-                part.states.iter_mut().for_each(Vec::clear);
+                part.states.iter_mut().for_each(StateList::clear);
                 part
             })
             .collect();
@@ -5879,8 +5865,8 @@ impl PhysicalAggregate {
             part.group_count += 1;
         }
         for (i, sourced) in states.into_iter().enumerate() {
-            for (id, source) in sourced.into_iter().enumerate() {
-                parts[partition_of[id]].states[i].push(source);
+            for (part, list) in parts.iter_mut().zip(sourced.partition(|id| partition_of[id], &counts)) {
+                part.states[i] = list;
             }
         }
         Ok(parts)
@@ -5965,9 +5951,9 @@ impl PhysicalAggregate {
         }
         for (i, (aggregate, sourced)) in self.aggregates.iter().zip(states).enumerate() {
             let kind = aggregate.function.kind;
-            let merged = &mut state.states[i];
+            let merged = state.states[i].states_mut();
             merged.resize(state.group_count, kind.initial_state());
-            for (group, source) in sourced.into_iter().enumerate() {
+            for (group, source) in sourced.into_states().into_iter().enumerate() {
                 let slot = &mut merged[targets[group]];
                 if targets[group] >= groups_before && !group_values.types().is_empty() {
                     // a group that is new here has no state yet, and no other group of `local` is it
@@ -5999,9 +5985,11 @@ impl PhysicalAggregate {
                 if input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none() {
                     // an aggregate without groups takes the whole vector into its one state, where it can
                     if ungrouped
-                        && aggregate
-                            .function
-                            .update_all(input.input.as_ref(), chunk.len(), &mut state.states[i][0])?
+                        && aggregate.function.update_all(
+                            input.input.as_ref(),
+                            chunk.len(),
+                            &mut state.states[i].states_mut()[0],
+                        )?
                     {
                         continue;
                     }
@@ -6011,7 +5999,7 @@ impl PhysicalAggregate {
                         .as_ref()
                         .filter(|_| !ungrouped);
                     if let Some(clustered) = clustered
-                        && aggregate.function.update_clustered(
+                        && aggregate.function.update_clustered_list(
                             input.input.as_ref(),
                             chunk.len(),
                             clustered,
@@ -6023,7 +6011,7 @@ impl PhysicalAggregate {
                     let rows = all_rows.get_or_insert_with(|| ids.iter().copied().enumerate().collect());
                     aggregate
                         .function
-                        .update(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
+                        .update_list(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
                     continue;
                 }
                 let mut rows: Vec<(usize, usize)> = match &input.filtered {
@@ -6051,7 +6039,7 @@ impl PhysicalAggregate {
                 }
                 aggregate
                     .function
-                    .update(input.input.as_ref(), chunk.len(), &rows, &mut state.states[i])?;
+                    .update_list(input.input.as_ref(), chunk.len(), &rows, &mut state.states[i])?;
             }
         }
         Ok(())

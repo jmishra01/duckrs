@@ -417,6 +417,248 @@ pub enum AggregateState {
     User(Option<super::udf::UserAggregateState>),
 }
 
+/// The states of one aggregate in the groups of a hash aggregate, in the order of the groups: the counts of `count`
+/// and `count(*)` as numbers, as C++ keeps them (an `int64_t` per group in its rows), so that a group's count takes
+/// 8 bytes rather than an [`AggregateState`]'s 32; the states of the others as they are. What has no way of its own
+/// to work on counts takes them as states ([`Self::states_mut`]), and the list stays that way.
+#[derive(Debug, Clone)]
+pub enum StateList {
+    Counts(Vec<i64>),
+    States(Vec<AggregateState>),
+}
+
+impl StateList {
+    /// An empty list for the states of `kind`.
+    pub fn new(kind: AggregateKind) -> Self {
+        Self::with_capacity(kind, 0)
+    }
+
+    pub fn with_capacity(kind: AggregateKind, capacity: usize) -> Self {
+        match kind {
+            AggregateKind::CountStar | AggregateKind::Count => Self::Counts(Vec::with_capacity(capacity)),
+            _ => Self::States(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// An empty list of the same kind, with room for `capacity` states.
+    pub fn empty_like(&self, capacity: usize) -> Self {
+        match self {
+            Self::Counts(_) => Self::Counts(Vec::with_capacity(capacity)),
+            Self::States(_) => Self::States(Vec::with_capacity(capacity)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Counts(counts) => counts.len(),
+            Self::States(states) => states.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// What a state of it takes.
+    pub fn state_size(&self) -> usize {
+        match self {
+            Self::Counts(_) => std::mem::size_of::<i64>(),
+            Self::States(_) => std::mem::size_of::<AggregateState>(),
+        }
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Counts(counts) => counts.reserve(additional),
+            Self::States(states) => states.reserve(additional),
+        }
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        match self {
+            Self::Counts(counts) => counts.reserve_exact(additional),
+            Self::States(states) => states.reserve_exact(additional),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match self {
+            Self::Counts(counts) => counts.clear(),
+            Self::States(states) => states.clear(),
+        }
+    }
+
+    /// The states from `at` on, which leave this list.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        match self {
+            Self::Counts(counts) => Self::Counts(counts.split_off(at)),
+            Self::States(states) => Self::States(states.split_off(at)),
+        }
+    }
+
+    /// `len` states, those past the ones it has the initial state of `kind`.
+    pub fn resize(&mut self, len: usize, kind: AggregateKind) {
+        match self {
+            Self::Counts(counts) => counts.resize(len, 0),
+            Self::States(states) => states.resize(len, kind.initial_state()),
+        }
+    }
+
+    pub fn push(&mut self, state: AggregateState) {
+        match (&mut *self, state) {
+            (Self::Counts(counts), AggregateState::Count(n)) => counts.push(n),
+            (_, state) => self.states_mut().push(state),
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<AggregateState> {
+        match self {
+            Self::Counts(counts) => counts.pop().map(AggregateState::Count),
+            Self::States(states) => states.pop(),
+        }
+    }
+
+    /// `state` combined into state `index`.
+    pub fn combine_at(&mut self, index: usize, state: AggregateState, kind: AggregateKind) -> Result<()> {
+        if let (Self::Counts(counts), AggregateState::Count(n)) = (&mut *self, &state) {
+            counts[index] = counts[index]
+                .checked_add(*n)
+                .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"))?;
+            return Ok(());
+        }
+        let slot = &mut self.states_mut()[index];
+        let current = std::mem::replace(slot, kind.initial_state());
+        *slot = combine_states(kind, current, state)?;
+        Ok(())
+    }
+
+    /// The states, by value.
+    pub fn into_states(self) -> Vec<AggregateState> {
+        match self {
+            Self::Counts(counts) => counts.into_iter().map(AggregateState::Count).collect(),
+            Self::States(states) => states,
+        }
+    }
+
+    /// The states as [`AggregateState`]s, for what works on those: counts become states, and stay so.
+    pub fn states_mut(&mut self) -> &mut Vec<AggregateState> {
+        if let Self::Counts(counts) = self {
+            *self = Self::States(std::mem::take(counts).into_iter().map(AggregateState::Count).collect());
+        }
+        match self {
+            Self::States(states) => states,
+            Self::Counts(_) => unreachable!("made states above"),
+        }
+    }
+
+    /// States `range` as [`AggregateState`]s, without changing the list.
+    pub fn states_of(&self, range: std::ops::Range<usize>) -> std::borrow::Cow<'_, [AggregateState]> {
+        match self {
+            Self::Counts(counts) => counts[range].iter().map(|&n| AggregateState::Count(n)).collect(),
+            Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
+        }
+    }
+
+    /// The states into `counts.len()` lists, state `i` into list `to(i)`, where `counts` says how many each gets.
+    pub fn partition(self, to: impl Fn(usize) -> usize, counts: &[usize]) -> Vec<StateList> {
+        match self {
+            Self::Counts(source) => {
+                let mut lists: Vec<Vec<i64>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+                for (i, n) in source.into_iter().enumerate() {
+                    lists[to(i)].push(n);
+                }
+                lists.into_iter().map(Self::Counts).collect()
+            }
+            Self::States(source) => {
+                let mut lists: Vec<Vec<AggregateState>> =
+                    counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+                for (i, state) in source.into_iter().enumerate() {
+                    lists[to(i)].push(state);
+                }
+                lists.into_iter().map(Self::States).collect()
+            }
+        }
+    }
+
+    /// `CombineStates` of the states of groups that went into a table: `sourced`, in the order of their groups,
+    /// whose ids in the table are `targets`, a chunk of `chunks` at a time; a chunk whose groups were all new and next
+    /// in order (`true`) gives its states as they are. Groups from `before` on are new to this list: the first state
+    /// of one is its state (`placed` says, per such group, whether it has one), and a gap before a group's id takes
+    /// initial states.
+    pub fn absorb(
+        &mut self,
+        sourced: StateList,
+        chunks: &[(usize, bool)],
+        targets: &[usize],
+        before: usize,
+        placed: &mut [bool],
+        kind: AggregateKind,
+    ) -> Result<()> {
+        let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine");
+        if let (Self::Counts(merged), Self::Counts(sourced)) = (&mut *self, &sourced) {
+            let mut sourced = sourced.iter().copied();
+            let mut first = 0;
+            for &(count, whole) in chunks {
+                let targets = &targets[first..first + count];
+                first += count;
+                if whole {
+                    placed[merged.len() - before..][..count].fill(true);
+                    merged.extend(sourced.by_ref().take(count));
+                    continue;
+                }
+                for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+                    if target >= merged.len() {
+                        merged.resize(target, 0);
+                        placed[target - before] = true;
+                        merged.push(source);
+                        continue;
+                    }
+                    let slot = &mut merged[target];
+                    if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                        *slot = source;
+                        continue;
+                    }
+                    *slot = slot.checked_add(source).ok_or_else(overflow)?;
+                }
+            }
+            return Ok(());
+        }
+        let merged = self.states_mut();
+        let mut sourced = sourced.into_states().into_iter();
+        let mut first = 0;
+        for &(count, whole) in chunks {
+            let targets = &targets[first..first + count];
+            first += count;
+            if whole {
+                // the states of the chunk are those of the next groups, as they are
+                debug_assert_eq!(targets.first().copied().unwrap_or(merged.len()), merged.len());
+                placed[merged.len() - before..][..count].fill(true);
+                merged.extend(sourced.by_ref().take(count));
+                continue;
+            }
+            for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+                // groups get their ids in the order they are found, so a new one is mostly the next state; one
+                // found after a later row (its entry had another group's salt) leaves a gap for those between
+                if target >= merged.len() {
+                    merged.resize(target, kind.initial_state());
+                    placed[target - before] = true;
+                    merged.push(source);
+                    continue;
+                }
+                let slot = &mut merged[target];
+                if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                    // a group new here has no state yet
+                    *slot = source;
+                    continue;
+                }
+                let current = std::mem::replace(slot, kind.initial_state());
+                *slot = combine_states(kind, current, source)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl AggregateKind {
     /// Whether threads gain from seeing the rows in parts: the result can't depend on their order,
     /// as `first` and `list` do, and the work is done on the way in. The aggregates that keep their
@@ -2455,6 +2697,87 @@ pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
 }
 
 impl AggregateFunction {
+    /// [`Self::update`] of a [`StateList`]: counts are counted as numbers.
+    pub fn update_list(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut StateList,
+    ) -> Result<()> {
+        let StateList::Counts(counts) = states else {
+            return self.update(input, count, rows, states.states_mut());
+        };
+        match (self.kind, input) {
+            (AggregateKind::CountStar, _) => {
+                for &(_, group) in rows {
+                    counts[group] += 1;
+                }
+            }
+            (AggregateKind::Count, Some(input)) => {
+                let u = input.to_unified(count);
+                if u.validity.all_valid() {
+                    for &(_, group) in rows {
+                        counts[group] += 1;
+                    }
+                } else {
+                    for &(row, group) in rows {
+                        if u.is_valid(row) {
+                            counts[group] += 1;
+                        }
+                    }
+                }
+            }
+            _ => return self.update(input, count, rows, states.states_mut()),
+        }
+        Ok(())
+    }
+
+    /// [`Self::update_clustered`] of a [`StateList`].
+    pub fn update_clustered_list(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut StateList,
+    ) -> Result<bool> {
+        let StateList::Counts(counts) = states else {
+            return self.update_clustered(input, count, clustered, states.states_mut());
+        };
+        if self.kind != AggregateKind::CountStar
+            || input.is_some()
+            || counts.len() != clustered.groups()
+            || clustered.rows_total() != count
+        {
+            return Ok(false);
+        }
+        for (n, &rows) in counts.iter_mut().zip(&clustered.counts) {
+            *n += i64::from(rows);
+        }
+        Ok(true)
+    }
+
+    /// [`Self::finalize_into`] of states `range` of a [`StateList`]: counts that are the result go into the column as
+    /// they are.
+    pub fn finalize_list_into(
+        &self,
+        states: &StateList,
+        range: std::ops::Range<usize>,
+        return_type: &LogicalType,
+        input: Option<&LogicalType>,
+        column: &mut Vector,
+    ) -> Result<()> {
+        if let StateList::Counts(counts) = states
+            && self.export.is_none()
+            && self.user.is_none()
+            && return_type.physical_type() == PhysicalType::Int64
+        {
+            column.data_mut::<i64>()[..range.len()].copy_from_slice(&counts[range]);
+            return Ok(());
+        }
+        self.finalize_into(&states.states_of(range), return_type, input, column)
+    }
+
     /// `update`: adds `rows` (row of `input`, group) to the states of their groups. Rows are
     /// given explicitly because a FILTER or DISTINCT may skip some.
     pub fn update(
@@ -3015,6 +3338,92 @@ impl AggregateFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts in a [`StateList`] combine as their states do: the groups new to the list take the counts they come
+    /// with, a group seen again adds its count, and a gap before a group's id gets counts of 0.
+    #[test]
+    fn counts_absorb_as_states_combine() {
+        let chunks = [(3, false)];
+        // the groups 0 and 2 are new, 1 is too but comes after 2, 0 again
+        let targets = [0, 2, 0];
+        let sourced = || {
+            vec![
+                AggregateState::Count(4),
+                AggregateState::Count(5),
+                AggregateState::Count(6),
+            ]
+        };
+        let mut counts = StateList::new(AggregateKind::CountStar);
+        let mut placed = vec![false; 3];
+        let mut source = StateList::new(AggregateKind::CountStar);
+        sourced().into_iter().for_each(|state| source.push(state));
+        counts
+            .absorb(source, &chunks, &targets, 0, &mut placed, AggregateKind::CountStar)
+            .unwrap();
+        let mut states = StateList::States(Vec::new());
+        let mut placed = vec![false; 3];
+        states
+            .absorb(
+                StateList::States(sourced()),
+                &chunks,
+                &targets,
+                0,
+                &mut placed,
+                AggregateKind::CountStar,
+            )
+            .unwrap();
+        assert!(matches!(counts, StateList::Counts(_)));
+        let got: Vec<i64> = counts
+            .into_states()
+            .into_iter()
+            .map(|s| match s {
+                AggregateState::Count(n) => n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected: Vec<i64> = states
+            .into_states()
+            .into_iter()
+            .map(|s| match s {
+                AggregateState::Count(n) => n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(got, vec![10, 0, 5]);
+    }
+
+    /// Counts go to their partitions in order, and a count that would overflow fails as a state's combine does.
+    #[test]
+    fn counts_partition_and_overflow() {
+        let mut counts = StateList::new(AggregateKind::Count);
+        counts.resize(5, AggregateKind::Count);
+        if let StateList::Counts(values) = &mut counts {
+            values.copy_from_slice(&[1, 2, 3, 4, 5]);
+        }
+        let lists = counts.partition(|i| i % 2, &[3, 2]);
+        let values: Vec<Vec<AggregateState>> = lists.into_iter().map(StateList::into_states).collect();
+        assert!(matches!(
+            values[0][..],
+            [
+                AggregateState::Count(1),
+                AggregateState::Count(3),
+                AggregateState::Count(5)
+            ]
+        ));
+        assert!(matches!(
+            values[1][..],
+            [AggregateState::Count(2), AggregateState::Count(4)]
+        ));
+        let mut full = StateList::Counts(vec![i64::MAX]);
+        assert!(
+            full.combine_at(0, AggregateState::Count(1), AggregateKind::Count)
+                .is_err()
+        );
+        // what has no way of its own for counts takes them as states
+        full.states_mut();
+        assert!(matches!(full, StateList::States(_)));
+    }
 
     /// `min`/`max` of strings give their states the same key and value whether the rows are compared by their bytes
     /// or by the keys of all of them.
