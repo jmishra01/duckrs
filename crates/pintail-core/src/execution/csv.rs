@@ -2991,6 +2991,17 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_sniffing_takes_only_utc_by_name() {
+        let parsing = Parsing::default();
+        let timestamp = LogicalType::new(LogicalTypeId::Timestamp);
+        assert!(can_cast("2021-05-25 04:55:03.382494", &timestamp, &parsing));
+        assert!(can_cast("2021-05-25 04:55:03.382494 UTC", &timestamp, &parsing));
+        assert!(!can_cast("2021-05-25 04:55:03.382494 EST", &timestamp, &parsing));
+        assert!(!can_cast("2021-05-25 04:55:03 America/New_York", &timestamp, &parsing));
+        assert!(!can_cast("2021-05-25 04:55:03+01", &timestamp, &parsing));
+    }
+
+    #[test]
     fn no_header_generates_names() {
         let sniffed = sniff(b"1,2\n3,4\n", "x.csv", &CsvReadOptions::default(), None).unwrap();
         assert!(!sniffed.header);
