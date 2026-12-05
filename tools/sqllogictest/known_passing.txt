@@ -3147,6 +3147,7 @@ test/sql/insert/test_insert_invalid.test
 test/sql/insert/test_insert_query.test
 test/sql/insert/test_insert_type.test
 test/sql/insert/unaligned_interleaved_appends.test
+test/sql/join/asof/test_asof_arbitrary_condition_optimizer_disabled.test
 test/sql/join/asof/test_asof_empty_right.test
 test/sql/join/asof/test_asof_join.test
 test/sql/join/asof/test_asof_join_collation_loop_join.test
@@ -3156,7 +3157,9 @@ test/sql/join/asof/test_asof_join_inequalities.test
 test/sql/join/asof/test_asof_join_integers.test
 test/sql/join/asof/test_asof_join_key_types.test
 test/sql/join/asof/test_asof_join_list_partition_key.test
+test/sql/join/asof/test_asof_join_not_distinct_predicate.test
 test/sql/join/asof/test_asof_join_nulls.test
+test/sql/join/asof/test_asof_join_predicates.test
 test/sql/join/asof/test_asof_join_prefix.test
 test/sql/join/asof/test_asof_join_pushdown.test
 test/sql/join/asof/test_asof_join_setops.test

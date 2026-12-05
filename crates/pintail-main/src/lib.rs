@@ -2410,6 +2410,16 @@ impl ClientContext {
             .unwrap_or_default()
     }
 
+    /// `PlanAsOfJoin`'s choice for each ASOF join of `plan`, before its bindings are resolved.
+    fn asof_plans(
+        &self,
+        plan: &pintail_core::planner::logical::LogicalOperator,
+    ) -> Vec<pintail_core::execution::asof_loop_join::AsOfPlan> {
+        let threshold = self.setting_text("asof_loop_join_threshold").parse().unwrap_or(64);
+        let force = self.setting_text("debug_asof_iejoin").eq_ignore_ascii_case("true");
+        pintail_core::execution::asof_loop_join::choose(plan, threshold, force)
+    }
+
     /// What `current_setting` and `getvariable` read.
     fn session_values(&self) -> Arc<SessionValues> {
         let (db, session) = (self.home.clone(), self.settings.clone());
@@ -5658,7 +5668,9 @@ impl ClientContext {
         let estimate = estimate_plan(&plan);
         let logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintail_core::execution::join_filter::note_probe_estimates(&plan);
+        let asof_plans = self.asof_plans(&plan);
         resolve_column_bindings(&mut plan)?;
+        pintail_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintail_core::execution::check_plan(&plan)?;
         let physical_plan = create_plan(plan);
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
@@ -6634,7 +6646,9 @@ impl ClientContext {
             (plan.clone(), estimate)
         });
         pintail_core::execution::join_filter::note_probe_estimates(&plan);
+        let asof_plans = self.asof_plans(&plan);
         resolve_column_bindings(&mut plan)?;
+        pintail_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintail_core::execution::check_plan(&plan)?;
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());
