@@ -30,6 +30,8 @@ key = "/etc/pintail/server.key"
 # statement_timeout_ms = 0        # how long one statement may run (57014); 0 is no limit
 # memory_limit = "4GB"            # per database: what its queries hold before they spill; default most of the RAM
 # threads = 8                     # per database: the threads one query runs on; default all cores
+# max_failed_logins = 20          # failed logins from one address (both protocols) before its logins are refused...
+# failed_login_window_secs = 60   # ...until the oldest is this old; max_failed_logins = 0 refuses none
 
 # Health checks and metrics over HTTP: GET /healthz (the process answers), /readyz (it takes clients) and
 # /metrics (Prometheus). They need no login: keep the address one only the operators' network reaches.

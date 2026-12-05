@@ -294,6 +294,11 @@ pub struct Limits {
     pub memory_limit: Option<String>,
     /// The threads one query of a database runs on (`threads`); by default all the machine has.
     pub threads: Option<usize>,
+    /// Failed logins from one client address, over both protocols, within `failed_login_window_secs`, past which
+    /// its logins are refused until the oldest leaves the window; 0 is no limit.
+    pub max_failed_logins: u32,
+    /// The window of `max_failed_logins`, in seconds.
+    pub failed_login_window_secs: u64,
 }
 
 impl Default for Limits {
@@ -305,6 +310,8 @@ impl Default for Limits {
             statement_timeout_ms: 0,
             memory_limit: None,
             threads: None,
+            max_failed_logins: 20,
+            failed_login_window_secs: 60,
         }
     }
 }

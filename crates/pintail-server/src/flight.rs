@@ -377,7 +377,23 @@ impl Flight {
     /// audited.
     fn login<T>(&self, request: &Request<T>) -> Result<crate::config::User, Status> {
         let metadata = request.metadata();
+        let ip = request.remote_addr().map(|address| address.ip());
+        if ip.is_some_and(|ip| self.server.locked_out(ip)) {
+            let client = client_address(request);
+            self.server.metrics.refused(Refusal::FailedLogins);
+            tracing::warn!(target: "pintail_server::login", client = %client, "client refused: too many failed logins");
+            let user = basic_user(metadata);
+            let reason = Some("too many failed logins");
+            self.server
+                .audit_login("flight", &client, user.as_deref(), None, None, Login::Refused, reason);
+            return Err(Status::resource_exhausted(
+                "too many failed logins from this address: try again later",
+            ));
+        }
         self.check_login(metadata).inspect_err(|error| {
+            if let Some(ip) = ip {
+                self.server.login_failed(ip);
+            }
             let client = client_address(request);
             tracing::warn!(target: "pintail_server::login", client = %client, reason = %error.message(), "login failed");
             let user = basic_user(metadata);
@@ -411,6 +427,9 @@ impl Flight {
             tracing::warn!(
                 target: "pintail_server::login", client = %client, user = %name, database = %database, "login failed"
             );
+            if let Some(address) = request.remote_addr() {
+                self.server.login_failed(address.ip());
+            }
             let reason = "the user may not open the database";
             self.server.audit_login(
                 "flight",

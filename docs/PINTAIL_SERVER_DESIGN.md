@@ -264,6 +264,14 @@ Until then: cap result size with a setting, and return an error past it.
   token's expiry ends it). A file that doesn't load, has no users, or has a user without a password while the server
   started without `[oidc]`, is refused and logged, and the server keeps its users; the log line of a reload names
   the users added, removed and changed. The rest of the file is not taken: it needs a restart.
+- **Failed logins (phase 259, `src/lockout.rs`):** a client address with `[limits] max_failed_logins` (20) failed
+  logins within `failed_login_window_secs` (60), over both protocols together, has its logins refused until the
+  oldest of them leaves the window: Postgres FATAL `28000` at its startup message, before any password is checked;
+  Flight `RESOURCE_EXHAUSTED` (not `UNAVAILABLE`, which gRPC clients retry at once). A wrong password, an unknown
+  user, a token refused and a database the user may not open each count; a login that succeeds does not clear
+  them. Refusals are logged, audited (`refused`, "too many failed logins") and counted in
+  `pintail_connections_refused_total{reason="failed_logins"}`. The count is per IP address, so clients behind one NAT or
+  proxy share it; 0 turns it off. The server keeps the failures of at most 100,000 addresses.
 - **TLS:** `rustls`, required by default; plain TCP only with an explicit flag for local use.
 - **Tenancy:** one database file per tenant, picked by the `database` field of the Postgres
   startup message, under one data directory. A user is allowed only the databases the config lists.
@@ -307,7 +315,7 @@ Until then: cap result size with a setting, and return an error past it.
   The server-wide `max_connections` and `max_running_queries` hold as well, so a tenant's quota is a share of them,
   and a database at its quota leaves the rest to the others. A session past its database's `max_connections` is
   refused when it connects (Postgres `53300`, naming the database; Flight `RESOURCE_EXHAUSTED`), counted in
-  `pintail_refused_clients_total` and the audit log. A query waits first for its database's turn, then for the
+  `pintail_connections_refused_total` and the audit log. A query waits first for its database's turn, then for the
   server's, so one waiting on its quota holds none of the server's turns; past `queue_timeout_ms` it fails with
   `53000`, naming the quota. The timeout, memory and threads become the database's settings when it opens, locked
   as `[limits]`'s are. A Postgres session takes its database's place at its startup message, before its password is
@@ -396,7 +404,7 @@ Each one goes on its own branch and is useful without the server:
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
 | 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
-| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240 and over Postgres in 241, keys from `jwks_uri` in 243, storage quota in 244, databases from a token claim in 247, Postgres token sessions end with their token in 248, a Flight JWT session per database in 252, users reloaded on SIGHUP in 255, why sessions ended and user reloads in the audit log in 256) |
+| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240 and over Postgres in 241, keys from `jwks_uri` in 243, storage quota in 244, databases from a token claim in 247, Postgres token sessions end with their token in 248, a Flight JWT session per database in 252, users reloaded on SIGHUP in 255, why sessions ended and user reloads in the audit log in 256, failed logins limited per address in 259) |
 | 4 | Object storage (separate design, see §9) |
 
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets
