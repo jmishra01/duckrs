@@ -35,12 +35,37 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     }
     let rest = chunks.remainder();
     if !rest.is_empty() {
-        let mut block = [0u8; 8];
-        block[..rest.len()].copy_from_slice(rest);
-        h ^= u64::from_le_bytes(block);
+        let block = if bytes.len() >= 8 {
+            // the last 8 bytes in one load, shifted past those hashed already, rather than a copy of any length
+            let last: [u8; 8] = bytes[bytes.len() - 8..].try_into().expect("8 bytes");
+            u64::from_le_bytes(last) >> ((8 - rest.len()) * 8)
+        } else {
+            let mut block = [0u8; 8];
+            block[..rest.len()].copy_from_slice(rest);
+            u64::from_le_bytes(block)
+        };
+        h ^= block;
         h = h.wrapping_mul(MULTIPLIER);
     }
     murmur64(h)
+}
+
+/// The hash of an inlined string (`Hash<string_t>`), [`hash_bytes`] of its bytes, from its words with no copy of
+/// its length; `None` for a longer string, whose bytes [`hash_bytes`] hashes.
+#[inline]
+pub fn hash_inlined(string: &crate::types::StringT) -> Option<u64> {
+    let (first, rest) = string.inlined_words()?;
+    let len = string.len() as u64;
+    let mut h: u64 = 0xe17a_1465 ^ len.wrapping_mul(0xc6a4_a793_5bd1_e995);
+    if len != 0 {
+        h ^= first;
+        h = h.wrapping_mul(MULTIPLIER);
+    }
+    if len > 8 {
+        h ^= u64::from(rest);
+        h = h.wrapping_mul(MULTIPLIER);
+    }
+    Some(murmur64(h))
 }
 
 /// Mixes the hash of another column into a row hash (`CombineHashScalar`).
@@ -329,7 +354,7 @@ fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
                 }
                 for i in start..end {
                     out.push(if u.is_valid(i) {
-                        hash_bytes(u.str_at(i))
+                        hash_inlined(&strings[u.sel.get(i)]).unwrap_or_else(|| hash_bytes(u.str_at(i)))
                     } else {
                         NULL_HASH
                     });
@@ -351,6 +376,38 @@ mod tests {
     use super::*;
     use crate::types::Date;
     use crate::value::Value;
+
+    /// `HashBytes` as written, its last bytes copied into a zeroed word.
+    fn hash_bytes_copied(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xe17a_1465 ^ (bytes.len() as u64).wrapping_mul(0xc6a4_a793_5bd1_e995);
+        for chunk in bytes.chunks(8) {
+            let mut block = [0u8; 8];
+            block[..chunk.len()].copy_from_slice(chunk);
+            h ^= u64::from_le_bytes(block);
+            h = h.wrapping_mul(MULTIPLIER);
+        }
+        murmur64(h)
+    }
+
+    /// The last bytes of a string read in one load, and an inlined string hashed from its words, hash as the bytes
+    /// copied do, whatever the length; a longer string has no hash of its words.
+    #[test]
+    fn strings_hash_as_their_bytes() {
+        let source: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        for len in 0..=40 {
+            for start in [0, 3] {
+                let bytes = &source[start..(start + len).min(source.len())];
+                let expected = hash_bytes_copied(bytes);
+                assert_eq!(hash_bytes(bytes), expected, "{} bytes", bytes.len());
+                // SAFETY: `bytes` outlives the string
+                let string = unsafe { crate::types::StringT::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+                match bytes.len() <= crate::types::StringT::INLINE_LENGTH {
+                    true => assert_eq!(hash_inlined(&string), Some(expected), "{} bytes inlined", bytes.len()),
+                    false => assert_eq!(hash_inlined(&string), None),
+                }
+            }
+        }
+    }
 
     /// Expected values come from `SELECT hash(x)` in DuckDB.
     #[test]

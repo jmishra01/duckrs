@@ -113,6 +113,23 @@ impl StringT {
         self.prefix
     }
 
+    /// Of an inlined string, its bytes 0..8 and 8..12 read as little-endian words, zero past its length (the
+    /// padding [`Self::inlined`] zeroes); `None` for a longer string.
+    #[inline]
+    pub fn inlined_words(&self) -> Option<(u64, u32)> {
+        if !self.is_inlined() {
+            return None;
+        }
+        // SAFETY: an inlined string's tail is the `bytes` variant, which `inlined` wrote whole
+        let tail = unsafe { self.tail.bytes };
+        let [t0, t1, t2, t3, t4, t5, t6, t7] = tail;
+        let [p0, p1, p2, p3] = self.prefix;
+        Some((
+            u64::from_le_bytes([p0, p1, p2, p3, t0, t1, t2, t3]),
+            u32::from_le_bytes([t4, t5, t6, t7]),
+        ))
+    }
+
     /// The string's bytes.
     ///
     /// # Safety
