@@ -1,11 +1,35 @@
 // Ported from duckdb/src/common/file_system.cpp and duckdb/src/common/local_file_system.cpp
 // @ rust-port-baseline
 //
-//! The local file system: globbing and whole-file reads. Compressed files, pipes and remote file
-//! systems are not here yet, and a compressed file fails instead of reading as garbage.
+//! Globbing and whole-file and ranged reads, through the file system of the statement's database
+//! ([`file_system`], a `VirtualFileSystem` of `pintail-common`), with what C++'s `FileSystem` adds around a file
+//! system: `~` and `file:` paths, `file_search_path`, compressed files. Remote file systems are not here yet
+//! (docs/OBJECT_STORAGE_DESIGN.md), and a file compressed in a way nothing here reads fails instead of reading as
+//! garbage.
 
+use pintail_common::file_system::{FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
+pub use pintail_common::file_system::{glob_match, has_glob};
 use pintail_common::{Error, ErrorKind, Result};
-use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+thread_local! {
+    /// The file system of the database whose statement this thread runs.
+    static FILE_SYSTEM: std::cell::RefCell<Option<Arc<VirtualFileSystem>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the file system of this thread, for the statement that starts: that of its database.
+pub fn set_file_system(file_system: Option<Arc<VirtualFileSystem>>) {
+    FILE_SYSTEM.with(|current| *current.borrow_mut() = file_system);
+}
+
+/// `FileSystem::GetFileSystem`: the file system of the statement this thread runs, or, on a thread that runs
+/// none, one of the local files only.
+pub fn file_system() -> Arc<VirtualFileSystem> {
+    static LOCAL: OnceLock<Arc<VirtualFileSystem>> = OnceLock::new();
+    FILE_SYSTEM
+        .with(|current| current.borrow().clone())
+        .unwrap_or_else(|| LOCAL.get_or_init(|| Arc::new(VirtualFileSystem::new())).clone())
+}
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message)
@@ -39,62 +63,6 @@ pub fn apply_local_delay(delay: std::time::Duration) {
     }
 }
 
-/// `FileSystem::HasGlob`.
-pub fn has_glob(text: &str) -> bool {
-    text.contains(['*', '?', '['])
-}
-
-/// `Glob` of `file_system.cpp`: `*`, `?` and `[...]`, within one path segment.
-/// `Glob`: whether `name` matches `pattern` of `*`, `?` and `[...]`.
-pub fn glob_match(name: &[u8], pattern: &[u8]) -> bool {
-    let Some((&first, rest)) = pattern.split_first() else {
-        return name.is_empty();
-    };
-    match first {
-        b'*' => (0..=name.len()).any(|skip| glob_match(&name[skip..], rest)),
-        b'?' => !name.is_empty() && glob_match(&name[1..], rest),
-        b'[' => {
-            let Some(end) = rest.iter().skip(1).position(|&c| c == b']').map(|p| p + 1) else {
-                return name.first() == Some(&b'[') && glob_match(&name[1..], rest);
-            };
-            let Some((&c, tail)) = name.split_first() else {
-                return false;
-            };
-            let (negated, set) = match rest[..end].split_first() {
-                Some((b'!', set)) => (true, set),
-                _ => (false, &rest[..end]),
-            };
-            let mut found = false;
-            let mut i = 0;
-            while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == b'-' {
-                    found |= (set[i]..=set[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    found |= set[i] == c;
-                    i += 1;
-                }
-            }
-            found != negated && glob_match(tail, &rest[end + 1..])
-        }
-        c => name.first() == Some(&c) && glob_match(&name[1..], rest),
-    }
-}
-
-fn entries(directory: &str) -> Vec<(String, bool)> {
-    let path = if directory.is_empty() { "." } else { directory };
-    let Ok(listing) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
-    listing
-        .flatten()
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            (name, entry.path().is_dir())
-        })
-        .collect()
-}
-
 fn join(directory: &str, name: &str) -> String {
     match directory {
         "" => name.to_string(),
@@ -103,57 +71,14 @@ fn join(directory: &str, name: &str) -> String {
     }
 }
 
-fn walk(directory: &str, segments: &[&str], result: &mut Vec<String>) {
-    let Some((&segment, rest)) = segments.split_first() else {
-        return;
-    };
-    if segment == "**" {
-        walk(directory, rest, result);
-        for (name, is_directory) in entries(directory) {
-            if is_directory {
-                walk(&join(directory, &name), segments, result);
-            }
-        }
-        return;
-    }
-    if !has_glob(segment) {
-        let path = join(directory, segment);
-        if rest.is_empty() {
-            if Path::new(&path).is_file() {
-                result.push(path);
-            }
-        } else {
-            walk(&path, rest, result);
-        }
-        return;
-    }
-    for (name, is_directory) in entries(directory) {
-        if !glob_match(name.as_bytes(), segment.as_bytes()) {
-            continue;
-        }
-        if rest.is_empty() {
-            if !is_directory {
-                result.push(join(directory, &name));
-            }
-        } else if is_directory {
-            walk(&join(directory, &name), rest, result);
-        }
-    }
+fn is_file(path: &str) -> bool {
+    file_system().file_exists(path, &NoOpener).unwrap_or(false)
 }
 
 /// `FileSystem::Glob`: the files that `pattern` names, sorted.
 /// `LocalFileSystem::IsPipe`.
 pub fn is_pipe(path: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+    file_system().is_pipe(path, &NoOpener).unwrap_or(false)
 }
 
 pub fn glob(pattern: &str) -> Vec<String> {
@@ -163,35 +88,34 @@ pub fn glob(pattern: &str) -> Vec<String> {
     let search_path = if absolute { Vec::new() } else { file_search_path() };
     if !has_glob(pattern) {
         // `LocalFileSystem::Glob`: a file that exists, or a pipe (`IsPipe`, e.g. `/dev/stdin`)
-        if Path::new(pattern).is_file() || is_pipe(pattern) {
+        if is_file(pattern) || is_pipe(pattern) {
             return vec![pattern.to_string()];
         }
         // `FetchFileWithoutGlob`: a relative path in each directory of `file_search_path`
         return search_path
             .iter()
             .map(|directory| join(directory, pattern))
-            .filter(|path| Path::new(path).is_file() || is_pipe(path))
+            .filter(|path| is_file(path) || is_pipe(path))
             .collect();
     }
-    let (root, relative) = match pattern.strip_prefix('/') {
-        Some(relative) => ("/", relative),
-        None => ("", pattern),
-    };
-    // `Path`: a backslash separates as a slash does, and empty segments are dropped
-    let segments: Vec<&str> = relative.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let file_system = file_system();
     let mut result = Vec::new();
     // a relative pattern starts in the directories of `file_search_path`, if it names any
     if search_path.is_empty() {
-        walk(root, &segments, &mut result);
+        result = file_system.glob(pattern, &NoOpener).unwrap_or_default();
     } else {
         for directory in &search_path {
-            walk(directory, &segments, &mut result);
+            result.extend(
+                file_system
+                    .glob(&join(directory, pattern), &NoOpener)
+                    .unwrap_or_default(),
+            );
         }
+        result.sort();
+        result.dedup();
     }
-    result.sort();
-    result.dedup();
     // a file whose name has glob characters in it (#4699)
-    if result.is_empty() && Path::new(pattern).is_file() {
+    if result.is_empty() && is_file(pattern) {
         result.push(pattern.to_string());
     }
     result
@@ -287,8 +211,11 @@ pub fn plain_file_size(path: &str, compression: Compression) -> Option<u64> {
     if check_compression(path, compression).is_err() || compression.for_path(path) != Compression::Uncompressed {
         return None;
     }
-    let metadata = std::fs::metadata(expand_path(path)).ok()?;
-    metadata.is_file().then_some(metadata.len())
+    let path = expand_path(path);
+    if !is_file(&path) {
+        return None;
+    }
+    file_system().open(&path, OpenFlags::READ, &NoOpener).ok()?.size().ok()
 }
 
 /// Bytes `start..start + len` of the file at `path`, or as many of them as it has.
@@ -300,16 +227,13 @@ pub fn read_range(path: &str, start: u64, len: usize) -> Result<Vec<u8>> {
 
 /// [`read_range`], after what `data` holds: with room for them reserved by the caller, no other buffer is needed.
 pub fn read_range_into(path: &str, start: u64, len: usize, data: &mut Vec<u8>) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file =
-        std::fs::File::open(expand_path(path)).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| io_error(format!("Cannot read file \"{path}\": {e}")))?;
+    let file = file_system().open(&expand_path(path), OpenFlags::READ, &NoOpener)?;
+    let available = usize::try_from(file.size()?.saturating_sub(start)).unwrap_or(usize::MAX);
     let before = data.len();
-    file.take(len as u64)
-        .read_to_end(data)
-        .map_err(|e| io_error(format!("Cannot read file \"{path}\": {e}")))?;
-    crate::execution::profiler::track_read(data.len() - before);
+    data.resize(before + len.min(available), 0);
+    let read = file.read_at(&mut data[before..], start)?;
+    data.truncate(before + read);
+    crate::execution::profiler::track_read(read);
     Ok(())
 }
 
@@ -343,7 +267,17 @@ const ZSTD_IN_BUFFER_SIZE: usize = (1 << 17) + 3;
 pub fn read_file(path: &str, compression: Compression) -> Result<Vec<u8>> {
     check_compression(path, compression)?;
     let expanded = expand_path(path);
-    let data = std::fs::read(&expanded).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?;
+    let data = if is_file(&expanded) {
+        let file = file_system().open(&expanded, OpenFlags::READ, &NoOpener)?;
+        let mut data = vec![0; usize::try_from(file.size()?).unwrap_or(usize::MAX)];
+        let read = file.read_at(&mut data, 0)?;
+        data.truncate(read);
+        data
+    } else {
+        // a pipe or a device (`/dev/stdin`) has no size, and is read to its end as a stream; what is not there
+        // fails as it did
+        std::fs::read(&expanded).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?
+    };
     let compression = compression.for_path(path);
     crate::logging::log_file_system(path, "OPEN", None);
     // `CompressedFile::ReadData`: a compressed file is read in the input buffers of its codec (`InBufferSize`),
@@ -384,20 +318,6 @@ pub fn read_file(path: &str, compression: Compression) -> Result<Vec<u8>> {
         Compression::Zstd => zstd::stream::decode_all(data.as_slice())
             .map_err(|e| io_error(format!("Failed to decompress ZSTD file \"{path}\": {e}"))),
         _ => Ok(data),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::glob_match;
-
-    #[test]
-    fn patterns() {
-        assert!(glob_match(b"a.csv", b"*.csv"));
-        assert!(glob_match(b"a1.csv", b"a?.csv"));
-        assert!(glob_match(b"a1.csv", b"a[0-9].csv"));
-        assert!(!glob_match(b"ab.csv", b"a[!a-z].csv"));
-        assert!(!glob_match(b"a.tsv", b"*.csv"));
     }
 }
 
