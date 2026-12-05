@@ -309,6 +309,17 @@ pub(super) fn constant_parameter(
 thread_local! {
     /// How many TRY expressions are being bound around the current one.
     static TRY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether a PREPARE is being bound, which does not run, so no expression state is initialized.
+    static PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Binds `f` as the statement of a PREPARE: the errors that C++ raises when an expression's state is
+/// initialized come when it is executed instead.
+pub fn while_preparing<T>(f: impl FnOnce() -> T) -> T {
+    let before = PREPARING.with(|preparing| preparing.replace(true));
+    let result = f();
+    PREPARING.with(|preparing| preparing.set(before));
+    result
 }
 
 /// Binds `f` inside of a TRY: the errors that C++ raises when the expression's state is
@@ -360,9 +371,10 @@ fn check_scalar_constant_parameters(name: &str, children: &[BoundExpr]) -> Resul
         }
         option_text = value.try_to_string().ok();
     }
-    // a constant pattern compiles at bind time
+    // a constant pattern compiles before the function runs (`RegexInitLocalState`), here when it binds
     if let Some(pattern) = children.get(1)
         && TRY_DEPTH.with(|depth| depth.get() == 0)
+        && !PREPARING.with(std::cell::Cell::get)
         && pattern.is_foldable()
         && pattern.return_type.id() != LogicalTypeId::Unknown
         && let Ok(value) = evaluate_scalar(pattern)

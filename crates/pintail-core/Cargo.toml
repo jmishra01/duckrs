@@ -27,6 +27,7 @@ ring.workspace = true
 parquet.workspace = true
 bytes.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 memchr.workspace = true
 hashbrown.workspace = true
 unicode-normalization.workspace = true

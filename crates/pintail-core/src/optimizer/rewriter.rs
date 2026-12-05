@@ -111,6 +111,7 @@ fn apply_rules(expr: &mut BoundExpr, in_filter: bool, preimage: bool) -> bool {
         || arithmetic_simplification(expr)
         || constant_order_normalization(expr)
         || regex_optimization(expr)
+        || regexp_replace_extract(expr)
         || like_optimizations(expr)
         || instr_prefix(expr)
         || string_prefix(expr)
@@ -2675,6 +2676,87 @@ fn regex_optimization(expr: &mut BoundExpr) -> bool {
     };
     *expr = matcher;
     true
+}
+
+/// `RegexpReplaceExtractRule`: `regexp_replace(s, P, '\N')` is `regexp_extract(s, P, N, 'k')` when the anchors of `P`
+/// (`^` first and `$` last, as RE2 parses it) make any match all of the input. The options of the call come first in
+/// the options of the extract.
+fn regexp_replace_extract(expr: &mut BoundExpr) -> bool {
+    let BoundExprKind::Function { function, children, .. } = &expr.kind else {
+        return false;
+    };
+    if function.name != "regexp_replace" || !(3..=4).contains(&children.len()) {
+        return false;
+    }
+    let string = |e: &BoundExpr| match &e.kind {
+        BoundExprKind::Constant(value) if !value.is_null() && value.logical_type().id() == LogicalTypeId::Varchar => {
+            value.try_to_string().ok()
+        }
+        _ => None,
+    };
+    let (Some(pattern), Some(replacement)) = (string(&children[1]), string(&children[2])) else {
+        return false;
+    };
+    // only a bare back-reference is what regexp_extract gives
+    let group = match replacement.as_bytes() {
+        [b'\\', digit @ b'0'..=b'9'] => u32::from(digit - b'0'),
+        _ => return false,
+    };
+    let options = match children.get(3) {
+        Some(options) => match string(options) {
+            Some(options) => options,
+            None => return false,
+        },
+        None => String::new(),
+    };
+    // a global replace is no extract, and in literal mode `^` and `$` are characters
+    let mut case_insensitive = false;
+    for option in options.chars() {
+        match option {
+            'g' | 'l' => return false,
+            'i' => case_insensitive = true,
+            'c' => case_insensitive = false,
+            'm' | 'n' | 'p' | 's' | ' ' | '\t' | '\n' => {}
+            _ => return false,
+        }
+    }
+    let Ok(hir) = regex_syntax::ParserBuilder::new()
+        .octal(true)
+        .case_insensitive(case_insensitive)
+        .build()
+        .parse(&pattern)
+    else {
+        return false;
+    };
+    use regex_syntax::hir::{HirKind, Look};
+    // `RegexpHasWholeTextAnchors`
+    let anchored = match hir.kind() {
+        HirKind::Concat(parts) if parts.len() >= 2 => {
+            matches!(parts[0].kind(), HirKind::Look(Look::Start))
+                && matches!(parts[parts.len() - 1].kind(), HirKind::Look(Look::End))
+        }
+        _ => false,
+    };
+    // an invalid back-reference is for regexp_replace to report
+    if !anchored || group as usize > hir.properties().explicit_captures_len() {
+        return false;
+    }
+    let Some(set) = crate::function::BuiltinFunctions::get().scalar("regexp_extract") else {
+        return false;
+    };
+    let arguments = vec![
+        children[0].clone(),
+        BoundExpr::constant(Value::varchar(pattern)),
+        BoundExpr::constant(Value::integer(group as i32)),
+        BoundExpr::constant(Value::varchar(options + "k")),
+    ];
+    match crate::function::binder::bind_scalar_function(set, arguments, false, &try_evaluate_scalar) {
+        Ok(extract) => {
+            *expr = extract;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// `instr(s, 'ab') = 1` is `prefix(s, 'ab')`, for a needle that is not NULL.
