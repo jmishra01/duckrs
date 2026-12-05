@@ -2795,7 +2795,10 @@ mod tests {
         assert_eq!(words.len(), 3);
         assert!(words.is_at(0, &JoinKey::Word(7)));
         assert!(words.is_at(2, &row));
-        assert_eq!(words.into_iter().collect::<Vec<_>>(), vec![JoinKey::Word(7), JoinKey::Word(9), row]);
+        assert_eq!(
+            words.into_iter().collect::<Vec<_>>(),
+            vec![JoinKey::Word(7), JoinKey::Word(9), row]
+        );
     }
 
     #[test]
@@ -2807,12 +2810,23 @@ mod tests {
         first.push(JoinKey::Word(6), 1);
         let mut second = KeyRows::default();
         second.push(JoinKey::Word(6), 0);
-        let segments = vec![KeySegment { keys: first, first: 1 }, KeySegment { keys: second, first: 3 }];
+        let segments = vec![
+            KeySegment { keys: first, first: 1 },
+            KeySegment { keys: second, first: 3 },
+        ];
         let partition = Partition::new((build, segments));
-        let five = partition.group(key_hash(&JoinKey::Word(5)), &JoinKey::Word(5)).expect("5 is a key");
-        let six = partition.group(key_hash(&JoinKey::Word(6)), &JoinKey::Word(6)).expect("6 is a key");
+        let five = partition
+            .group(key_hash(&JoinKey::Word(5)), &JoinKey::Word(5))
+            .expect("5 is a key");
+        let six = partition
+            .group(key_hash(&JoinKey::Word(6)), &JoinKey::Word(6))
+            .expect("6 is a key");
         assert_eq!(partition.rows(five), &[0, 1]);
         assert_eq!(partition.rows(six), &[2, 3]);
-        assert!(partition.group(key_hash(&JoinKey::Word(8)), &JoinKey::Word(8)).is_none());
+        assert!(
+            partition
+                .group(key_hash(&JoinKey::Word(8)), &JoinKey::Word(8))
+                .is_none()
+        );
     }
 }
