@@ -1510,7 +1510,8 @@ impl Exporter<'_> {
             Op::MatchRecognize { .. } => {
                 return Err("MATCH_RECOGNIZE has no SQL export".into());
             }
-            Op::CsvScan { .. } | Op::JsonScan { .. } => {
+            Op::CsvScan { scan, table_index } => self.csv_scan(scan, *table_index)?,
+            Op::JsonScan { .. } => {
                 return Err("The file scan has no SQL export".into());
             }
             // `ExportMaterializedCTE`: the definition is a WITH entry that runs once
@@ -1728,7 +1729,7 @@ impl Exporter<'_> {
         use crate::execution::parquet::Int96As;
         if scan.file_row_number
             || scan.filename
-            || !scan.hive.is_empty()
+            || (scan.bound && !scan.hive.is_empty())
             || scan.schema.is_some()
             || scan.union_by_name
             || !scan.hive_overrides.is_empty()
@@ -1770,7 +1771,27 @@ impl Exporter<'_> {
                 expr: Expr::constant(Literal::boolean(false)),
             });
         }
-        let count = scan.types.len();
+        // the partitions of the files that are left, of the types they had when all the files were there
+        if !scan.hive.is_empty() {
+            let mut types = FunctionExpr::new("struct_pack", Vec::new());
+            types.args = scan
+                .hive
+                .iter()
+                .map(|(name, ty)| FunctionArgument {
+                    name: name.clone(),
+                    expr: Expr::constant(Literal::string(ty.to_string())),
+                })
+                .collect();
+            function.args.push(FunctionArgument {
+                name: "hive_partitioning".into(),
+                expr: Expr::constant(Literal::boolean(true)),
+            });
+            function.args.push(FunctionArgument {
+                name: "hive_types".into(),
+                expr: types.into(),
+            });
+        }
+        let count = scan.types.len() + scan.hive.len();
         let alias = self.alias();
         let mut from: TableRef = TableRefKind::TableFunction {
             function: Box::new(function.into()),
@@ -1814,6 +1835,57 @@ impl Exporter<'_> {
         }
         let mut select = Select::new(from, columns);
         for filter in &scan.filters {
+            select.filters.push(self.expr(&scope, filter)?);
+        }
+        Ok(Body::Select(select))
+    }
+
+    /// The table function called again with the arguments the binder evaluated (`ReconstructSQLSource`), for the
+    /// columns the scan outputs. A scan no call made (COPY FROM, `bind_info`) is not one EXPLAIN (SQL) can render.
+    fn csv_scan(&mut self, scan: &crate::execution::csv::CsvScanData, table_index: usize) -> Res<Body> {
+        let Some(call) = &scan.call else {
+            return Err(format!(
+                "EXPLAIN (SQL) cannot render table function \"{}\".",
+                scan.function_name
+            ));
+        };
+        let mut function = FunctionExpr::new(&scan.function_name, Vec::new());
+        for (name, value) in call {
+            function.args.push(FunctionArgument {
+                name: name.clone(),
+                expr: constant_expression(value)?,
+            });
+        }
+        // the columns of the files, the file name and the directories, which the call returns in order
+        let count = scan.types.len() + usize::from(scan.filename) + scan.hive.len();
+        let alias = self.alias();
+        let mut from: TableRef = TableRefKind::TableFunction {
+            function: Box::new(function.into()),
+            with_ordinality: false,
+        }
+        .into();
+        from.alias = alias.clone();
+        from.column_name_alias = (0..count).map(field_name).collect();
+        let mut all: Vec<Column> = (0..count)
+            .map(|i| Column::plain(Expr::column(vec![alias.clone(), field_name(i)])))
+            .collect();
+        // the virtual columns are there by name only
+        for column in &scan.virtual_columns {
+            all.push(Column::plain(Expr::column(vec![
+                alias.clone(),
+                column.name().to_string(),
+            ])));
+        }
+        let columns = scan.projected_columns().into_iter().map(|c| all[c].clone()).collect();
+        let mut select = Select::new(from, columns);
+        // the filters that left files out, which the call that reads all of them needs
+        let mut scope = Scope::default();
+        for ((position, column), ty) in all.into_iter().enumerate().zip(scan.output_types()) {
+            scope
+                .columns
+                .insert(ColumnBinding::new(table_index, position), (column, ty));
+        }
+        for filter in &scan.pruned_filters {
             select.filters.push(self.expr(&scope, filter)?);
         }
         Ok(Body::Select(select))

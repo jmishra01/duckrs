@@ -4215,6 +4215,7 @@ test/sql/sql_export/empty_enum.test
 test/sql/sql_export/execution_once.test
 test/sql/sql_export/explain_sql.test
 test/sql/sql_export/explain_sql_formatting.test
+test/sql/sql_export/explain_sql_roundtrip.test
 test/sql/sql_export/explain_sql_scopes.test
 test/sql/sql_export/function_result_types.test
 test/sql/sql_export/geometry_values.test
@@ -4254,6 +4255,7 @@ test/sql/sql_export/scope_reuse.test
 test/sql/sql_export/scope_reuse_plan.test
 test/sql/sql_export/single_child_union.test
 test/sql/sql_export/slices_and_limits.test
+test/sql/sql_export/source_invocation_results.test
 test/sql/sql_export/source_names.test
 test/sql/sql_export/source_results.test
 test/sql/sql_export/sql_export_aggregate_order_by_null.test

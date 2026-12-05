@@ -717,6 +717,9 @@ pub(crate) trait FileList {
     fn known_value(&self, at: usize, path: &str) -> Option<Value>;
     /// Keeps the files `keep` says, as filters `file_filters` left them of `total`.
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize);
+    /// Keeps the filters that left files out and are gone from the plan (`file_filter_expressions`), for a
+    /// scan whose SQL export reads all the files again.
+    fn keep_pruned_filters(&mut self, _filters: Vec<BoundExpr>) {}
 }
 
 impl FileList for crate::execution::parquet::ParquetScanData {
@@ -762,6 +765,9 @@ impl FileList for crate::execution::csv::CsvScanData {
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
+    fn keep_pruned_filters(&mut self, filters: Vec<BoundExpr>) {
+        self.pruned_filters.extend(filters);
+    }
 }
 
 impl FileList for crate::execution::json_scan::JsonScanData {
@@ -797,6 +803,7 @@ fn prune_files(scan: &mut impl FileList, bindings: &[ColumnBinding], conjuncts: 
     }
     let mut keep = vec![true; paths.len()];
     let mut file_filters = String::new();
+    let mut pruned = Vec::new();
     conjuncts.retain(|conjunct| {
         let mut columns = Vec::new();
         let mut outer = false;
@@ -842,7 +849,11 @@ fn prune_files(scan: &mut impl FileList, bindings: &[ColumnBinding], conjuncts: 
         if applied {
             file_filters.push_str(&crate::planner::expression::filter_text(conjunct));
         }
+        if !preserved {
+            pruned.push(conjunct.clone());
+        }
         preserved
     });
     scan.keep_files(&keep, &file_filters, paths.len());
+    scan.keep_pruned_filters(pruned);
 }
