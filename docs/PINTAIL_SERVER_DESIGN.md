@@ -258,6 +258,17 @@ Until then: cap result size with a setting, and return an error past it.
   token logs in no user the configuration lacks. A Flight session of a JWT is the token's and its `database`
   header's (phase 252): the same token sent with another database opens a session of that one, if the user may
   open it.
+- **`OAUTHBEARER` (phase 265):** with `[oidc] postgres_auth = "oauthbearer"` (the default is `"password"`), a
+  Postgres user without a password logs in with SASL `OAUTHBEARER` (RFC 7628), as PostgreSQL 18's `oauth` method,
+  in place of its token as a cleartext password: `psql "host=... user=carol oauth_issuer=<issuer>
+  oauth_client_id=<client>"`. A client without a token sends an empty one first, and is told the issuer's discovery
+  document (`<issuer>/.well-known/openid-configuration`) and the `scope` to ask for (`[oidc] scope`, `openid` by
+  default); libpq 18 then runs the provider's device flow (it shows a URL and a code to enter there), gets a token,
+  and connects again with it. That first round is logged at debug level and is no failed login, nor audited; the
+  token is then checked as one sent as a password is (signature, issuer, audience, expiry, the user and its
+  databases, `databases_claim`), and the session ends with it in the same way. pgwire runs the SASL exchange
+  (`pgwire::api::auth::sasl::oauth`); the server gives it the check, `BearerTokens`. The setting is for all token
+  users: a client that can't do `OAUTHBEARER` (most drivers other than libpq 18 can't) needs `"password"`.
 - **Reloading users (phase 255):** on SIGHUP the server reads its configuration file again and takes its
   `[[users]]` (`Server::reload_users`), so users, passwords and the databases each may open change without a
   restart. Logins from then on check the new list. A session whose user is gone, or may no longer open its
@@ -409,7 +420,7 @@ Each one goes on its own branch and is useful without the server:
 | 0 | Engine items 1 and 2 from §10 |
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
 | 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
-| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240 and over Postgres in 241, keys from `jwks_uri` in 243, storage quota in 244, databases from a token claim in 247, Postgres token sessions end with their token in 248, a Flight JWT session per database in 252, users reloaded on SIGHUP in 255, why sessions ended and user reloads in the audit log in 256, failed logins limited per address in 259, the audit file reopened on SIGHUP in 260, checked against Keycloak in 261) |
+| 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240 and over Postgres in 241, keys from `jwks_uri` in 243, storage quota in 244, databases from a token claim in 247, Postgres token sessions end with their token in 248, a Flight JWT session per database in 252, users reloaded on SIGHUP in 255, why sessions ended and user reloads in the audit log in 256, failed logins limited per address in 259, the audit file reopened on SIGHUP in 260, checked against Keycloak in 261, Postgres `OAUTHBEARER` logins in 265) |
 | 4 | Object storage (separate design, see §9) |
 
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets
@@ -457,7 +468,7 @@ tests in `tests/postgres_clients.rs` and `tests/flight_sql.rs` (and the unit tes
 
 | Criterion | Result |
 |---|---|
-| Token logins over both protocols, keys fetched and rotated, sessions end with their token | Passes against a provider of the tests' own (ES256 tokens they sign, its JWKS served over HTTPS by the test; phases 240, 241, 243, 247, 248, 252), and against Keycloak 25.0.5 (phase 261, `tools/oidc_acceptance/run.sh`, Docker, over HTTPS): RS256 tokens of a password grant log in over psql 18 and Flight SQL, a listed user and one by `databases_claim`; another user's token and a changed signature are refused; the first token of a key Keycloak made after the server's fetch logs in; a psql session ends when its 15 s token expires; the audit log has it all. It found that a new key's tokens failed until the next fetch, fixed in 261. Not part of `cargo test`: it needs Docker and the Keycloak image. |
+| Token logins over both protocols, keys fetched and rotated, sessions end with their token | Passes against a provider of the tests' own (ES256 tokens they sign, its JWKS served over HTTPS by the test; phases 240, 241, 243, 247, 248, 252), and against Keycloak 25.0.5 (phase 261, `tools/oidc_acceptance/run.sh`, Docker, over HTTPS): RS256 tokens of a password grant log in over psql 18 and Flight SQL, a listed user and one by `databases_claim`; another user's token and a changed signature are refused; the first token of a key Keycloak made after the server's fetch logs in; a psql session ends when its 15 s token expires; the audit log has it all. With `postgres_auth = "oauthbearer"` (phase 265), psql 18 logs in with only `oauth_issuer` and `oauth_client_id`: libpq runs Keycloak's device flow, whose code the script enters and approves in Keycloak's pages with curl, and the discovery round counts as no failed login. It found that a new key's tokens failed until the next fetch, fixed in 261. Not part of `cargo test`: it needs Docker and the Keycloak image. |
 | Users changed without a restart, access taken away ends sessions | Passes (phase 255): reload with `Server::reload_users` and SIGHUP to the binary; sessions end at their next statement or call. |
 | Audit log | Passes (phases 236, 256, 260): logins, statements with their SQL, session ends with why, user reloads; rotated by copying or by renaming and SIGHUP; the file is 0600. |
 | Per-database quotas | Pass (phases 238, 244): sessions, running queries, statement time, threads and storage are held. `memory_limit` is set per database, but the engine does not yet keep to it (§7, §10 item 6). |

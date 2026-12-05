@@ -1947,6 +1947,8 @@ async fn jwts_of_the_identity_provider_log_users_in() {
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: None,
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -2112,6 +2114,8 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: None,
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -2220,6 +2224,8 @@ async fn a_token_lists_the_databases_of_a_flight_user_the_configuration_lacks() 
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: Some("groups".into()),
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     config.check().unwrap();
     let (_server, address) = start(config).await;

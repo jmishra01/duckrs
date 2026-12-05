@@ -8,6 +8,8 @@
 #   - a token of another user, and a token with a changed signature, are refused;
 #   - a token of a key the provider made after the server fetched its keys logs in (the server fetches them again);
 #   - a Postgres session ends at its first statement after its token expires;
+#   - with postgres_auth = "oauthbearer", psql 18 logs in with oauth_issuer and oauth_client_id: libpq runs
+#     Keycloak's device flow, whose code this script enters and approves in Keycloak's own pages, with curl;
 #   - the audit log has the logins.
 #
 #   tools/oidc_acceptance/run.sh [keycloak image, default quay.io/keycloak/keycloak:25.0.5]
@@ -35,8 +37,10 @@ docker run -d --pull never --name $container -p 127.0.0.1:$kc_port:8443 -v $tls:
 	-e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin $image start-dev \
 	--https-certificate-file=/tls/server.crt --https-certificate-key-file=/tls/server.key > /dev/null
 server=
+oauth_server=
 cleanup() {
-	[[ -n $server ]] && { kill $server 2>/dev/null; wait $server 2>/dev/null || true; }
+	[[ -n $server ]] && { kill $server 2>/dev/null || true; wait $server 2>/dev/null || true; }
+	[[ -n $oauth_server ]] && { kill $oauth_server 2>/dev/null || true; wait $oauth_server 2>/dev/null || true; }
 	docker rm -f $container > /dev/null 2>&1 || true
 	rm -rf $work
 }
@@ -51,7 +55,7 @@ kc() { docker exec $container /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://localhost:8080 --realm master --user admin --password admin 2>/dev/null
 kc create realms -s realm=pintail -s enabled=true -s accessTokenLifespan=120 2>/dev/null
 kc create clients -r pintail -s clientId=pintail -s publicClient=true -s directAccessGrantsEnabled=true \
-	-s standardFlowEnabled=false 2>/dev/null
+	-s standardFlowEnabled=false -s 'attributes."oauth2.device.authorization.grant.enabled"=true' 2>/dev/null
 client_id=$(kc get clients -r pintail -q clientId=pintail --fields id --format csv --noquotes)
 kc create clients/$client_id/protocol-mappers/models -r pintail -s name=audience -s protocol=openid-connect \
 	-s protocolMapper=oidc-audience-mapper -s 'config."included.custom.audience"=pintail' \
@@ -147,6 +151,69 @@ kc create components -r pintail -s name=rotated -s providerId=rsa-generated -s p
 rotated=$(token carol)
 check "the new token is signed with another key" test "$(kid $carol)" != "$(kid $rotated)"
 check "postgres: a token of the new key logs in" psql_as carol $rotated sales "SELECT 1"
+
+# OAUTHBEARER: a second server takes token logins as PostgreSQL 18's oauth method does, and psql gets its token
+# with the device flow; the user's part of it (open the page, log in) is done here with curl
+oauth_port=15435
+sed -e "s/127.0.0.1:$pg_port/127.0.0.1:$oauth_port/" -e "s/127.0.0.1:$flight_port/127.0.0.1:$((flight_port + 2))/" \
+	-e "s|$work/data|$work/data2|" -e "s|$work/audit.jsonl|$work/audit2.jsonl|" $work/server.toml > $work/oauth.toml
+sed -i '' -e 's/^databases_claim = .*/&\
+postgres_auth = "oauthbearer"\
+scope = "openid"/' $work/oauth.toml
+mkdir -p $work/data2
+$target/debug/pintail-server serve -c $work/oauth.toml 2> $work/oauth.log &
+oauth_server=$!
+for _ in {1..100}; do nc -z 127.0.0.1 $oauth_port 2>/dev/null && break; sleep 0.1; done
+for _ in {1..50}; do grep -q "JWKS fetched" $work/oauth.log && break; sleep 0.1; done
+approve() { # the user's part of the device flow: the code psql shows, entered and logged in to as carol
+	local code= jar=$work/cookies page action
+	for _ in {1..100}; do
+		code=$(grep -o 'enter the code: [A-Z0-9-]*' $work/psql-oauth.err 2>/dev/null | head -1 | sed 's/.*: //') || true
+		[[ -n $code ]] && break
+		sleep 0.1
+	done
+	[[ -n $code ]] || { echo "psql showed no code"; return 1; }
+	form_action() { print -r -- $1 | grep -o 'action="[^"]*"' | head -1 | sed -e 's/^action="//' -e 's/"$//' -e 's/&amp;/\&/g' -e "s|^/|https://localhost:$kc_port/|"; }
+	browse() { curl -sL --cacert $tls/ca.crt -c $jar -b $jar -w '\n%{http_code} %{url_effective}' "$@"; }
+	page=$(browse "$issuer/device?user_code=$code")
+	print -r -- "device page: ${page##*$'\n'}"
+	if ! print -r -- $page | grep -q 'name="username"'; then # the code is asked for on a page of its own first
+		action=$(form_action $page)
+		print -r -- "code form: $action"
+		page=$(browse --data-urlencode "device_user_code=$code" "$action")
+		print -r -- "after the code: ${page##*$'\n'}"
+	fi
+	action=$(form_action $page)
+	print -r -- "login form: $action"
+	page=$(browse -d username=carol -d password=pw-carol "$action")
+	print -r -- "after login: ${page##*$'\n'}"
+	if print -r -- $page | grep -q 'name="accept"'; then # a consent page
+		action=$(form_action $page)
+		page=$(browse -d accept=Yes "$action")
+		print -r -- "after consent: ${page##*$'\n'}"
+	fi
+	print -r -- $page | grep -o '<title>[^<]*</title>\|kc-page-title[^<]*<' | head -3
+}
+oauthbearer() {
+	PGOAUTHDEBUG=UNSAFE PGOAUTHCAFILE=$tls/ca.crt psql \
+		"host=localhost port=$oauth_port user=carol dbname=sales sslmode=verify-full sslrootcert=$tls/ca.crt oauth_issuer=$issuer oauth_client_id=pintail" \
+		-X -At -c "SELECT 'oauth ' || current_database()" > $work/psql-oauth.out 2> $work/psql-oauth.err &
+	local psql=$!
+	# psql polls the provider until the code expires (10 min): a minute is plenty
+	{ sleep 60; kill $psql 2>/dev/null; } &
+	local watchdog=$!
+	approve > $work/approve.log 2>&1 || true
+	wait $psql
+	local exit_code=$?
+	kill $watchdog 2>/dev/null || true
+	((exit_code == 0)) || { cat $work/approve.log; grep -v "^\[libcurl\]" $work/psql-oauth.err | tail -15; return 1; }
+	grep -q '^oauth sales$' $work/psql-oauth.out || { cat $work/psql-oauth.out; grep -v "^\[libcurl\]" $work/psql-oauth.err | tail -15; return 1; }
+}
+check "postgres: psql 18 logs in with OAUTHBEARER and the device flow" oauthbearer
+check "oauthbearer: the discovery round is no failed login" zsh -c "
+	jq -e -s '[.[] | select(.event == \"login\" and .outcome == \"failed\")] | length == 0' $work/audit2.jsonl &&
+	jq -e -s '[.[] | select(.event == \"login\" and .outcome == \"ok\" and .user == \"carol\")] | length == 1' $work/audit2.jsonl"
+kill $oauth_server 2>/dev/null || true; wait $oauth_server 2>/dev/null || true; oauth_server=
 
 # a session ends with its token: tokens of 15 s from now on
 kc update realms/pintail -s accessTokenLifespan=15 2>/dev/null
