@@ -2,15 +2,19 @@
 //! A DB-API 2.0 connection over the public `pintail` API. The package's Python layer (`python/pintail`) defines
 //! the exceptions and `connect`'s documentation, and re-exports what is here.
 
+mod arrow_io;
 mod convert;
 mod error;
 mod params;
 mod pytypes;
 
+use arrow_io::ScanState;
+use pintail::arrow::datatypes::SchemaRef;
 use pintail::arrow::record_batch::RecordBatch;
 use pintail::{Database, ErrorKind, LogicalType, QueryResult, Value};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
+use pyo3_arrow::{PyRecordBatchReader, PyTable};
 use pytypes::PyTypes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,7 +70,23 @@ impl ResultSet {
         }
         Ok(rows)
     }
+
+    /// The rows not fetched yet, as record batches of their schema; fetching then has nothing left.
+    fn take_remaining(&mut self) -> (SchemaRef, Vec<RecordBatch>) {
+        let schema = self.batches[0].schema();
+        let mut remaining = Vec::new();
+        for (i, batch) in self.batches.iter().enumerate().skip(self.batch) {
+            let start = if i == self.batch { self.row } else { 0 };
+            remaining.push(batch.slice(start, batch.num_rows() - start));
+        }
+        self.batch = self.batches.len();
+        self.row = 0;
+        (schema, remaining)
+    }
 }
+
+/// Rows per record batch of `fetch_record_batch` and the Arrow stream, by default (as in DuckDB).
+const ARROW_BATCH_ROWS: usize = 1_000_000;
 
 /// A connection to a PintailDB database, which is also its own DB-API cursor: `execute` runs a statement on it, and
 /// `fetchone` / `fetchmany` / `fetchall` give the rows of the last one.
@@ -77,9 +97,11 @@ pub struct PyConnection {
     connection: Mutex<Option<pintail::Connection>>,
     result: Mutex<Option<ResultSet>>,
     arraysize: AtomicUsize,
+    /// what the connection's replacement scan reads Python objects from
+    scans: Arc<ScanState>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -118,17 +140,53 @@ impl Parameters {
 }
 
 impl PyConnection {
-    fn new(database: Arc<Database>, connection: pintail::Connection) -> Self {
+    fn new(database: Arc<Database>, mut connection: pintail::Connection) -> Self {
+        let scans = Arc::new(ScanState::default());
+        let scan = scans.clone();
+        connection.add_replacement_scan(move |name| scan.scan(name));
         Self {
             database,
             connection: Mutex::new(Some(connection)),
             result: Mutex::new(None),
             arraysize: AtomicUsize::new(1),
+            scans,
         }
     }
 
-    /// Runs `sql` with `parameters` without holding the GIL, and keeps its result for fetching.
+    /// Runs `sql` (see [`Self::run_in`]) with the variables of the Python code that called into the connection in
+    /// reach of the replacement scan.
     fn run(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
+        // a call from Rust code pushes no frame: frame 0 is the caller's
+        let frame = py
+            .import("sys")
+            .and_then(|sys| sys.call_method1("_getframe", (0,)))
+            .ok()
+            .map(Bound::unbind);
+        *lock(&self.scans.frame) = frame;
+        let outcome = self.run_in(py, sql, parameters);
+        let frame = lock(&self.scans.frame).take();
+        drop(frame);
+        outcome
+    }
+
+    /// The rows the last statement left to fetch, as Arrow record batches of `rows` rows.
+    fn take_arrow(&self, py: Python<'_>, rows: usize) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
+        if lock(&self.connection).is_none() {
+            return Err(error::programming(py, "Connection already closed"));
+        }
+        let mut result = lock(&self.result);
+        let result = result
+            .as_mut()
+            .ok_or_else(|| error::programming(py, "No open result set: run a statement with execute() first"))?;
+        let (schema, batches) = result.take_remaining();
+        let batches = py
+            .detach(|| arrow_io::rechunk(&schema, batches, rows))
+            .map_err(|e| error::raise(py, "InvalidInputException", e.to_string()))?;
+        Ok((schema, batches))
+    }
+
+    /// Runs `sql` with `parameters` without holding the GIL, and keeps its result for fetching.
+    fn run_in(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
         let outcome = py.detach(|| -> Result<pintail::Result<ResultSet>, &'static str> {
             let mut guard = lock(&self.connection);
             let connection = guard.as_mut().ok_or("Connection already closed")?;
@@ -304,7 +362,73 @@ impl PyConnection {
     fn close(&self, py: Python<'_>) {
         let connection = lock(&self.connection).take();
         *lock(&self.result) = None;
+        lock(&self.scans.registered).clear();
         py.detach(|| drop(connection));
+    }
+
+    /// The rows not fetched yet as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.
+    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    fn fetch_record_batch<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
+        let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
+        PyRecordBatchReader::new(arrow_io::reader(schema, batches)).into_pyarrow(py)
+    }
+
+    /// The rows not fetched yet as a `pyarrow.Table`.
+    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    fn arrow<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
+        let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
+        PyTable::try_new(batches, schema)?.into_pyarrow(py)
+    }
+
+    /// The same as `arrow`.
+    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    fn fetch_arrow_table<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.arrow(py, rows_per_batch)
+    }
+
+    /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow).
+    fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.arrow(py, ARROW_BATCH_ROWS)?.call_method0("to_pandas")
+    }
+
+    /// The same as `df`.
+    fn fetchdf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.df(py)
+    }
+
+    /// The rows not fetched yet as a `polars.DataFrame`, read from the Arrow stream (no pyarrow needed).
+    fn pl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let polars = py.import("polars")?;
+        let (schema, batches) = self.take_arrow(py, ARROW_BATCH_ROWS)?;
+        let stream = Bound::new(py, PyRecordBatchReader::new(arrow_io::reader(schema, batches)))?;
+        polars.getattr("DataFrame")?.call1((stream,))
+    }
+
+    /// The Arrow PyCapsule stream interface: any library that reads Arrow streams (pyarrow, Polars, ...) reads the
+    /// rows not fetched yet from the connection itself, as in `polars.DataFrame(con.execute(...))`.
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyCapsule>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (schema, batches) = self.take_arrow(py, ARROW_BATCH_ROWS)?;
+        let stream = Bound::new(py, PyRecordBatchReader::new(arrow_io::reader(schema, batches)))?;
+        stream.call_method1("__arrow_c_stream__", (requested_schema,))
+    }
+
+    /// Makes `name` stand for `python_object` (a pandas, Polars or pyarrow object, or anything with an Arrow
+    /// PyCapsule method) in this connection's queries, where no table or view has that name. Returns the
+    /// connection.
+    fn register<'py>(slf: &Bound<'py, Self>, name: &str, python_object: Bound<'py, PyAny>) -> Bound<'py, Self> {
+        lock(&slf.get().scans.registered).insert(name.to_lowercase(), python_object.unbind());
+        slf.clone()
+    }
+
+    /// Undoes `register`. Returns the connection.
+    fn unregister<'py>(slf: &Bound<'py, Self>, name: &str) -> Bound<'py, Self> {
+        lock(&slf.get().scans.registered).remove(&name.to_lowercase());
+        slf.clone()
     }
 
     fn __enter__(slf: Bound<'_, Self>) -> Bound<'_, Self> {

@@ -1,7 +1,8 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phase 1 (§7) is built, as phase 282 of the work: `crates/pintail-python`, with
-its tests in `crates/pintail-python/tests`. One decision is open (§8, `unsafe`); it blocks phase 2.
+Status, 2026-12-06: phases 1 and 2 (§7) are built, as phases 282 and 283 of the work:
+`crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
+(`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which.
 
 ## 1. Goal
 
@@ -137,7 +138,9 @@ Before releasing the GIL the binding takes the connection's `interrupt_handle()`
 (`PyErr_CheckSignals` polled from the waiting thread, or a `signal` handler set by the Python layer)
 calls it, and the query stops with an `InterruptException`.
 
-**Results out.** `execute` returns a result object without fetching. Then:
+**Results out.** `execute` returns a result object without fetching. Then (as built in phase 283,
+the result is gathered by `execute` and these export its rows not fetched yet; streaming while the
+query runs, through `execute_arrow_stream`, is still to do):
 - `arrow()` / `fetch_record_batch()` / `__arrow_c_stream__` use `Connection::execute_arrow_stream` /
   `query_arrow_stream`, which give one `RecordBatch` per chunk while the query runs. The batches are
   exported through the Arrow C stream interface (`FFI_ArrowArrayStream`) without copying.
@@ -145,11 +148,15 @@ calls it, and the query stops with an `InterruptException`.
 - `fetchone` / `fetchall` convert from Arrow arrays in Rust, a column at a time, to Python objects.
   No per-row `Value` (`CLAUDE.md` §2): this path is cold, but it is the one people benchmark.
 
-**Dataframes in.** `Database::add_replacement_scan` gets a callback. For an unknown table name it
-looks up the name in the calling frame's locals, then globals (the Python layer captures them
-before the query starts; the scan itself never takes the GIL from a worker thread). An object with
-`__arrow_c_stream__` (pyarrow, Polars ≥ 1.0, pandas through pyarrow) is read as Arrow and turned
-into chunks with `arrow_chunks`. `con.register` does the same for a fixed name.
+**Dataframes in.** Each connection gets a replacement scan (`Connection::add_replacement_scan`). Before
+a statement runs, the connection keeps the Python frame that called it (`sys._getframe(0)`; a call
+into Rust pushes no frame). For a table name the catalog doesn't have, the scan looks first at the
+names `con.register` gave (in any case), then at the frame's locals, then its globals. The binder
+runs on the thread that released the GIL, so the scan takes the GIL back to look. It reads anything
+with `__arrow_c_stream__` or `__arrow_c_array__` (pyarrow tables, batches and readers, Polars and
+pandas ≥ 2.2 frames), an older pandas frame through `pyarrow.Table.from_pandas`, and a Polars
+LazyFrame after `collect()`, and turns its batches into chunks with `arrow_chunks`. Other objects
+of that name are ignored, so the query fails as it would without them.
 
 Today `Replacement::Rows` takes the rows as chunks at bind time, so a large dataframe is copied
 once into Pintail's format before the scan. A later phase adds an `arrow_scan` table function that
@@ -181,7 +188,7 @@ Each phase is its own branch, with the next free phase number.
 
 ## 8. Open decisions
 
-1. **`unsafe` (blocks phase 2).** `CLAUDE.md` §3 allows new `unsafe` only in `pintail-common`,
+1. **`unsafe`. Decided 2026-12-06: a, `pyo3-arrow` 0.21 (arrow 60, pyo3 0.30).** `CLAUDE.md` §3 allows new `unsafe` only in `pintail-common`,
    storage and `pintail-capi`. PyO3 code itself needs almost none, but exporting an Arrow C stream
    inside a PyCapsule and importing one from Python does. Options:
    - a. Use the `pyo3-arrow` crate, which wraps that `unsafe`; the binding stays safe Rust.
