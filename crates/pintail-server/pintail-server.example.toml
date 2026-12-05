@@ -98,6 +98,9 @@ listen = "127.0.0.1:31337"
 
 # One entry per user. Make one with:
 #   echo 'the password' | pintail-server hash-password alice --database sales
+# SIGHUP (`kill -HUP`, `docker kill -s HUP`) reads this file again and takes its [[users]] without a restart: a
+# session whose user is gone, or may no longer open its database, ends at its next statement. Other sections need a
+# restart.
 [[users]]
 name = "alice"
 salt = "<from hash-password>"

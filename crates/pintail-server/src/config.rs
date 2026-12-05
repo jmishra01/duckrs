@@ -311,7 +311,7 @@ impl Default for Limits {
 
 /// A user, with the SCRAM-SHA-256 salted password `pintail-server hash-password` prints. The server never sees the
 /// password itself.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
