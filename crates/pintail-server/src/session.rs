@@ -35,6 +35,9 @@ pub struct Session {
     parser: OnceLock<Arc<Parser>>,
     /// the session's place among `limits.max_connections`, given back when the client goes
     connection_permit: Mutex<Vec<OwnedSemaphorePermit>>,
+    /// for a session a token logged in, when the token stops being taken (seconds since the Unix epoch); 0 for one
+    /// a password logged in
+    token_expires: Arc<AtomicU64>,
 }
 
 /// Whose a session is, for its log lines.
@@ -167,7 +170,14 @@ impl Session {
             open: tokio::sync::Mutex::default(),
             parser: OnceLock::new(),
             connection_permit: Mutex::default(),
+            token_expires: Arc::default(),
         }
+    }
+
+    /// Where the login of a token stores when it stops being taken (seconds since the Unix epoch): the session ends
+    /// at its first statement after then.
+    pub(crate) fn token_expiry(&self) -> Arc<AtomicU64> {
+        self.token_expires.clone()
     }
 
     /// Keeps `permit` while the session lasts: its place among the server's sessions, and its database's.
@@ -178,6 +188,14 @@ impl Session {
     /// The session's connection, made on its first statement: the startup handler checked the user may open the
     /// database it asked for.
     async fn open<C: ClientInfo>(&self, client: &C) -> PgWireResult<Arc<Open>> {
+        let expires = self.token_expires.load(Ordering::Relaxed);
+        if expires != 0 && crate::oidc::now_secs() > expires {
+            // FATAL: the client is told why, and the connection closes
+            return Err(encode::server_error(
+                "28000",
+                "the token this session logged in with has expired: log in again with a new one",
+            ));
+        }
         let mut open = self.open.lock().await;
         if let Some(open) = &*open {
             return Ok(open.clone());
