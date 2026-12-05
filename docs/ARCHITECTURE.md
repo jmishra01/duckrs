@@ -275,10 +275,12 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
 - **Merging thread states of an aggregate**: the parts a thread's state is split into carry their
   keys in order and no hash table, and the table of each partition is sized once. Each group is
   still moved three times (thread, part, partition), which is most of TPC-H Q18.
-- **An OR across a join**: for a filter on both sides of an inner join that is an OR, each side gets
-  the OR of the conjuncts of each alternative that read only that side, if every alternative has
-  one (`(p AND l) OR (p' AND l')` gives `p OR p'` and `l OR l'`). The filter itself stays on the
-  join. TPC-H Q19 reads 4,754 parts of 2,000,000 that way at SF10.
+- **An OR across a join**: `JoinDependentFilterRule` in the expression rewriter gives a filter
+  that is an OR over several tables, ANDed to it, the OR of each table's conjuncts, if every
+  alternative has some (`(p AND l) OR (p' AND l')` gives `p OR p'` and `l OR l'`). The rewriter
+  revisits a filter's new conjuncts as roots, as C++ does, so `PredicateFactoringRule` then splits
+  `p OR p'` per column, and the pushdown moves those into the scan. TPC-H Q19 reads 7,085 parts
+  of 200,000 that way at SF1.
 - **Scan filters** move a conjunct from a `FILTER` directly on a scan into it, if it reads one
   column of that scan, is not volatile and cannot fail. It runs last, so the other passes see plain
   filters.

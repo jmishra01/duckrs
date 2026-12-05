@@ -30,6 +30,9 @@ pub const COMPRESSION_DICT_FSST: u8 = 15;
 
 /// `BITPACKING_ALGORITHM_GROUP_SIZE`.
 const ALGORITHM_GROUP_SIZE: usize = 32;
+/// A selection of fewer rows than one in this many of a range reads each row's packed value where it
+/// is, rather than unpacking the whole range.
+const SPARSE_KEEP_RATIO: usize = 8;
 /// `BITPACKING_METADATA_GROUP_SIZE`.
 const METADATA_GROUP_SIZE: usize = 2048;
 
@@ -1953,12 +1956,44 @@ impl DictFsstSegment {
         entries: &mut StringRows,
         selection: &mut Vec<u32>,
     ) -> Result<()> {
-        self.unpack_indices(rows.clone())?;
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.stamp.fill(0);
-            self.epoch = 1;
+        if let (Some(keep), Some((packed, width))) = (keep, &self.packed_indices)
+            && keep.len() * SPARSE_KEEP_RATIO < rows.len()
+        {
+            // few rows of many: each one's index read where it is, rather than unpacking them all
+            let (packed, width) = (packed.clone(), *width);
+            if rows.end > self.count {
+                return Err(corrupt("a row past the rows of a column"));
+            }
+            let data = &self.block[packed];
+            bytes(data, 0, packed_size(rows.end, width), "a DICT_FSST segment")?;
+            let mask = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
+            let mut indices = std::mem::take(&mut self.indices);
+            indices.clear();
+            for &i in keep {
+                if i as usize >= rows.len() {
+                    self.indices = indices;
+                    return Err(corrupt("a row past the rows of a column"));
+                }
+                indices.push(load_bits(data, (rows.start + i as usize) * width, mask) as u32);
+            }
+            if indices.iter().any(|&index| index as usize >= self.ends.len()) {
+                self.indices = indices;
+                return Err(corrupted(
+                    "Corrupted DICT_FSST segment: dictionary index is out of range",
+                ));
+            }
+            self.next_epoch();
+            selection.reserve(indices.len());
+            let result = indices.iter().try_for_each(|&index| {
+                let position = self.position_of(index as usize, entries)?;
+                selection.push(position);
+                Ok(())
+            });
+            self.indices = indices;
+            return result;
         }
+        self.unpack_indices(rows.clone())?;
+        self.next_epoch();
         let indices = std::mem::take(&mut self.indices);
         let result = match keep {
             Some(keep) => {
@@ -1983,6 +2018,15 @@ impl DictFsstSegment {
         };
         self.indices = indices;
         result
+    }
+
+    /// A new range: the entries decoded for the last one are not in `entries` any more.
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
     }
 
     /// Where entry `index` is in `entries`, decoded there the first time in this range.
