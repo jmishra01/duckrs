@@ -9,7 +9,9 @@
 //! The keys are a JWKS document: a file (`jwks_path`), or the provider's `jwks_uri`, fetched over HTTPS by a task of
 //! the server's ([`Verifier::refresh`]) when it starts serving and every `jwks_refresh_secs`, so a login never waits
 //! on the provider. A token whose key id the keys don't have makes the server read the file again, or fetch the
-//! keys again, at most once every [`RELOAD_EVERY`], so a provider's new key is taken without a restart. Until the
+//! keys again, at most once every [`RELOAD_EVERY`], so a provider's new key is taken without a restart; a login with
+//! such a token waits for that fetch, at most [`KEY_WAIT`] ([`Verifier::identity_waiting`]), so the first tokens of a
+//! new key log in too (Keycloak signs with a new key as soon as it is made). Until the
 //! first fetch, and while the provider can't be reached, the keys last fetched are used: none at first, so token
 //! logins fail until then.
 
@@ -33,6 +35,10 @@ const MAX_JWKS_BYTES: usize = 1 << 20;
 /// How often a token with an unknown key id may make the server read the JWKS file, or fetch the keys, again.
 const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
+/// How long a login with a token of a key id the fetched keys lack waits for the keys to be fetched again: a fetch is
+/// due at most [`RELOAD_EVERY`] after the last, and takes a moment.
+const KEY_WAIT: Duration = Duration::from_secs(15);
+
 pub(crate) struct Verifier {
     config: Oidc,
     keys: Mutex<Keys>,
@@ -40,6 +46,8 @@ pub(crate) struct Verifier {
     fetching: Option<Arc<ClientConfig>>,
     /// wakes [`Verifier::refresh`] for a key id the keys lack
     wake: tokio::sync::Notify,
+    /// wakes the logins waiting for keys ([`Verifier::identity_waiting`]) when [`Verifier::refresh`] fetched them
+    fetched: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for Verifier {
@@ -304,6 +312,7 @@ impl Verifier {
             }),
             fetching,
             wake: tokio::sync::Notify::new(),
+            fetched: tokio::sync::Notify::new(),
         })
     }
 
@@ -331,6 +340,8 @@ impl Verifier {
                     let mut held = lock(&this.keys);
                     held.keys = keys;
                     held.read = Instant::now();
+                    drop(held);
+                    this.fetched.notify_waiters();
                 }
                 // the keys fetched last are kept
                 Err(error) => tracing::warn!(target: "pintail_server::login", %error, "JWKS not fetched"),
@@ -349,6 +360,41 @@ impl Verifier {
     /// The user a token logs in, or why it doesn't: a bad signature, another issuer or audience, an expired token.
     pub(crate) fn user(&self, token: &str) -> Result<String, String> {
         self.identity(token).map(|identity| identity.name)
+    }
+
+    /// As [`Verifier::identity`], but a token of a key id the keys of `jwks_uri` lack waits, at most [`KEY_WAIT`], for
+    /// the keys to be fetched again (which its first check asked for), and is checked again each time they are.
+    pub(crate) async fn identity_waiting(&self, token: &str) -> Result<Identity, String> {
+        let deadline = tokio::time::Instant::now() + KEY_WAIT;
+        loop {
+            // waiting starts before the check, so a fetch that ends between the two still wakes it
+            let fetched = self.fetched.notified();
+            tokio::pin!(fetched);
+            fetched.as_mut().enable();
+            let result = self.identity(token);
+            if result.is_ok() || self.fetching.is_none() || !self.lacks_key_of(token) {
+                return result;
+            }
+            if tokio::time::timeout_at(deadline, fetched).await.is_err() {
+                return result;
+            }
+        }
+    }
+
+    /// Whether `token` names a key id the keys lack.
+    fn lacks_key_of(&self, token: &str) -> bool {
+        let header = token
+            .split('.')
+            .next()
+            .and_then(|part| URL_SAFE_NO_PAD.decode(part).ok())
+            .and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
+        match header.and_then(|header| header.kid) {
+            Some(kid) => !lock(&self.keys)
+                .keys
+                .iter()
+                .any(|key| key.id.as_deref() == Some(kid.as_str())),
+            None => false,
+        }
     }
 
     /// The user a token logs in, and the databases its `databases_claim` lists, or why it doesn't log in.
