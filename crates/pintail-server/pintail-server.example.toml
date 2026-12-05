@@ -64,7 +64,8 @@ listen = "127.0.0.1:31337"
 
 # The audit log: a file of JSON lines, one per login (failed ones and refused clients too), session closed and
 # statement, with the statement's SQL text but never its parameter values. Apart from the log on stderr, which has
-# no SQL text. The file is created readable by its owner only, and appended to; rotate it by copying and truncating.
+# no SQL text. The file is created readable by its owner only, and appended to; rotate it by copying and truncating,
+# or by renaming it and sending SIGHUP, which opens a new file at the path.
 # statements: "all" (the default), "changes" (all but SELECT, SHOW, EXPLAIN and other reads) or "none".
 # Leave the section out to keep none.
 # [audit]

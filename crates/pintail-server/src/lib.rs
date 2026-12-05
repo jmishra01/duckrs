@@ -272,6 +272,15 @@ impl Server {
         Ok(reload)
     }
 
+    /// Opens the audit file at its path again, if the server has one: after it was renamed to rotate it, lines go to a
+    /// new file there. Says whether there was an audit log to reopen; on an error lines still go to the old file.
+    pub fn reopen_audit(&self) -> Result<bool, String> {
+        match &self.audit {
+            Some(audit) => audit.reopen().map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     /// Whether logins from `address` are refused for now: it failed `limits.max_failed_logins` in the window.
     pub(crate) fn locked_out(&self, address: std::net::IpAddr) -> bool {
         self.lockout

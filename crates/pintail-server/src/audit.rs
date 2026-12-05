@@ -3,7 +3,8 @@
 //! can hold personal data, so the file is created readable by its owner only; parameter values are never written.
 //!
 //! A line is written with one `write` to a file opened to append, so lines of concurrent sessions never mix, and
-//! the file can be rotated by copying and truncating it. A line that can't be written is logged as an error, and
+//! the file can be rotated by copying and truncating it, or by renaming it and sending the server SIGHUP, which opens
+//! the file at its path again ([`AuditLog::reopen`]). A line that can't be written is logged as an error, and
 //! the statement it was for has already run.
 
 use crate::config::{Audit, AuditStatements};
@@ -17,6 +18,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) struct AuditLog {
+    path: std::path::PathBuf,
     file: Mutex<File>,
     statements: AuditStatements,
 }
@@ -89,17 +91,19 @@ impl Login {
 impl AuditLog {
     /// Opens (or creates, readable by its owner only) the audit file of `config` to append to.
     pub(crate) fn open(config: &Audit) -> Result<Self, String> {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options
-            .open(&config.path)
-            .map_err(|error| format!("audit.path {}: {error}", config.path.display()))?;
         Ok(AuditLog {
-            file: Mutex::new(file),
+            file: Mutex::new(open_file(&config.path)?),
+            path: config.path.clone(),
             statements: config.statements,
         })
+    }
+
+    /// Opens the file at the log's path again, creating it if it was renamed away: lines from now on go to it. On an
+    /// error the log keeps writing to the file it had.
+    pub(crate) fn reopen(&self) -> Result<(), String> {
+        let file = open_file(&self.path)?;
+        *lock(&self.file) = file;
+        Ok(())
     }
 
     /// A login, or a client refused before it; `reason` says why it failed.
@@ -187,6 +191,17 @@ impl AuditLog {
             tracing::error!(target: "pintail_server::audit", %error, "audit line not written");
         }
     }
+}
+
+/// The audit file at `path`, opened to append, created readable by its owner only.
+fn open_file(path: &std::path::Path) -> Result<File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .map_err(|error| format!("audit.path {}: {error}", path.display()))
 }
 
 /// Whether a statement of `command` (its first word, as [`crate::session::command`] gives it) only reads, so that

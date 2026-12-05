@@ -194,8 +194,8 @@ fn init_logging(log: &config::Log) {
     }
 }
 
-/// On each SIGHUP, reads the configuration file again and takes its `[[users]]`; a file that doesn't load keeps the
-/// users the server has.
+/// On each SIGHUP, opens the audit file again (for rotation by renaming it), then reads the configuration file again
+/// and takes its `[[users]]`; a file that doesn't load keeps the users the server has.
 #[cfg(unix)]
 async fn reload_on_hangup(server: std::sync::Arc<Server>, path: PathBuf) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -207,6 +207,11 @@ async fn reload_on_hangup(server: std::sync::Arc<Server>, path: PathBuf) {
         }
     };
     while hangup.recv().await.is_some() {
+        match server.reopen_audit() {
+            Ok(true) => tracing::info!("audit file reopened"),
+            Ok(false) => {}
+            Err(error) => tracing::error!("audit file not reopened, its lines go to the old one: {error}"),
+        }
         match Config::load(&path).and_then(|config| server.reload_users(&config)) {
             Ok(report) => tracing::info!("reloaded [[users]] from {}: {report}", path.display()),
             Err(error) => tracing::error!("[[users]] not reloaded, the server keeps its users: {error}"),
