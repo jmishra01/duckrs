@@ -5170,10 +5170,38 @@ impl PhysicalAggregate {
             output.push(row_chunk(&[], 0, 1)?);
             return Ok(());
         }
-        let mut offset = 0;
+        // the values come a chunk per part of a merge (one per thread and partition), most of them small: they go
+        // together into chunks of a vector each, as C++ scans the rows of its table, so that what reads the output
+        // works on whole vectors
+        let mut start = 0;
+        let mut pending: Option<DataChunk> = None;
         for chunk in values {
-            output.push(row_chunk(chunk.columns(), offset, chunk.len())?);
-            offset += chunk.len();
+            let count = chunk.len();
+            if pending.is_none() && count >= STANDARD_VECTOR_SIZE {
+                output.push(row_chunk(chunk.columns(), start, count)?);
+                start += count;
+                continue;
+            }
+            let mut from = 0;
+            while from < count {
+                let buffer =
+                    pending.get_or_insert_with(|| DataChunk::with_capacity(&chunk.types(), STANDARD_VECTOR_SIZE));
+                let at = buffer.len();
+                let take = (STANDARD_VECTOR_SIZE - at).min(count - from);
+                for (column, source) in buffer.columns_mut().iter_mut().zip(chunk.columns()) {
+                    column.copy_range_from(source, from, take, at, StringCopy::Reference);
+                }
+                buffer.set_len(at + take);
+                from += take;
+                if at + take == STANDARD_VECTOR_SIZE {
+                    let full = pending.take().expect("filled above");
+                    output.push(row_chunk(full.columns(), start, STANDARD_VECTOR_SIZE)?);
+                    start += STANDARD_VECTOR_SIZE;
+                }
+            }
+        }
+        if let Some(rest) = pending {
+            output.push(row_chunk(rest.columns(), start, rest.len())?);
         }
         Ok(())
     }

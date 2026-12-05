@@ -216,9 +216,20 @@ impl Vector {
             PhysicalType::Interval => copy!(Interval),
             PhysicalType::Varchar => match strings {
                 StringCopy::Deep => {
-                    for i in 0..count {
-                        if u.is_valid(sel.get(i)) {
-                            self.set_str(target_offset + i, u.str_at(sel.get(i)));
+                    // the buffer, its lock and the strings taken once for all rows (validity was set above)
+                    let buffer = self.string_buffer();
+                    if u.validity.all_valid() {
+                        let values = buffer.add_all((0..count).map(|i| u.str_at(sel.get(i))));
+                        // SAFETY: the strings are inlined or point into `buffer`, this vector's own string buffer.
+                        let out = unsafe { self.string_data_mut() };
+                        out[target_offset..end].copy_from_slice(&values);
+                    } else {
+                        let rows: Vec<usize> = (0..count).filter(|&i| u.is_valid(sel.get(i))).collect();
+                        let values = buffer.add_all(rows.iter().map(|&i| u.str_at(sel.get(i))));
+                        // SAFETY: the strings are inlined or point into `buffer`, this vector's own string buffer.
+                        let out = unsafe { self.string_data_mut() };
+                        for (&i, value) in rows.iter().zip(values) {
+                            out[target_offset + i] = value;
                         }
                     }
                 }

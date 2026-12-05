@@ -280,6 +280,42 @@ mod copy_props {
         }
     }
 
+    /// A deep copy over rows that already hold strings or NULLs: the rows copied are the source's, NULLs where it has
+    /// them and its strings (short and long) where it has values, and the rows around them stay as they were.
+    #[test]
+    fn deep_copy_over_rows_with_values_and_nulls() {
+        let long = |i: usize| format!("a string long enough not to be inlined {i}");
+        let first: Vec<Option<String>> = (0..10)
+            .map(|i| (i % 3 != 0).then(|| if i % 2 == 0 { long(i) } else { format!("s{i}") }))
+            .collect();
+        let second: Vec<Option<String>> = (0..6)
+            .map(|i| (i % 3 == 0).then(|| if i % 2 == 0 { format!("t{i}") } else { long(100 + i) }))
+            .collect();
+        let mut target = Vector::new(LogicalType::VARCHAR, 1);
+        target.copy_from(&strings(&first), &SelectionVector::Identity, 10, 0, StringCopy::Deep);
+        let source = strings(&second);
+        target.copy_from(
+            &source,
+            &SelectionVector::from_vec(vec![5, 0, 3, 2, 1]),
+            5,
+            3,
+            StringCopy::Deep,
+        );
+        drop(source);
+        let mut want = first.clone();
+        for (i, &row) in [5, 0, 3, 2, 1].iter().enumerate() {
+            want[3 + i] = second[row].clone();
+        }
+        let got: Vec<Option<String>> = (0..10)
+            .map(|row| {
+                target
+                    .is_valid(row)
+                    .then(|| target.get_value(row).try_to_string().unwrap())
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn copies_lists_by_appending_children() {
         let ty = LogicalType::list(LogicalType::INTEGER);
