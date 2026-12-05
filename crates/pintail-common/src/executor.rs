@@ -545,6 +545,31 @@ pub fn select<A: NativeType>(
             sel[n] = i as u32;
             n += usize::from(pred(a));
         }
+    } else if let Some((dictionary, child)) = input.dictionary()
+        && child.vector_type() == VectorType::Flat
+        && let Some(indices) = dictionary.indices()
+        && indices.len() >= count
+        && count > 0
+    {
+        // a test of a string column read with its dictionary, whose entries have its results: whether each entry
+        // passes, once, which the rows look up
+        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        let (a, validity) = (child.data::<A>(), child.validity());
+        if entries <= count {
+            let passes: Vec<u8> = (0..entries)
+                .map(|entry| u8::from(validity.is_valid(entry) && pred(a[entry])))
+                .collect();
+            for (i, &index) in indices[..count].iter().enumerate() {
+                sel[n] = i as u32;
+                n += usize::from(passes[index as usize]);
+            }
+        } else {
+            for (i, &index) in indices[..count].iter().enumerate() {
+                let index = index as usize;
+                sel[n] = i as u32;
+                n += usize::from(validity.is_valid(index) && pred(a[index]));
+            }
+        }
     } else {
         let u = input.to_unified(count);
         let a = u.data::<A>();

@@ -1103,7 +1103,8 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             Ok(match op {
                 BoundOperator::Not => {
                     let mut result = Vector::new(expr.return_type.clone(), count.max(1));
-                    executor::unary::<bool, bool>(&child, &mut result, count, |b| !b);
+                    // of a test of a string column read with its dictionary, once per entry
+                    executor::unary_pure::<bool, bool>(&child, &mut result, count, |b| !b);
                     result
                 }
                 BoundOperator::IsNull => null_check(&child, count, true),

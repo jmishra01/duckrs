@@ -105,6 +105,11 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
                 .collect(),
             _ => Vec::new(),
         };
+        // the conjuncts of a filter on a scan with no IN in them
+        let plain: Vec<bool> = match &op.kind {
+            K::Filter { expressions } if scan.is_some() => expressions.iter().map(|e| !has_in(e)).collect(),
+            _ => Vec::new(),
+        };
         let child_bindings = child.column_bindings();
         let mut rewriter = Rewriter {
             root: child,
@@ -119,6 +124,37 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
         }
         hidden = rewriter.joined.then_some(child_bindings);
         op.children[0] = rewriter.root;
+        // the filters of the scan with no IN went into it before the MARK joins in C++ (`PushdownGet`): a MARK join
+        // keeps each row once, so they go below the joins, onto the scan, and its rows are filtered before the joins
+        if rewriter.joined
+            && let K::Filter { expressions } = &mut op.kind
+            && plain.iter().any(|&plain| plain)
+        {
+            let mut below = Vec::new();
+            for (expr, &plain) in std::mem::take(expressions).into_iter().zip(&plain) {
+                if plain {
+                    below.push(expr);
+                } else {
+                    expressions.push(expr);
+                }
+            }
+            kept_in_scan = kept_in_scan
+                .into_iter()
+                .zip(&plain)
+                .filter_map(|(kept, &plain)| (!plain).then_some(kept))
+                .collect();
+            let mut node = &mut op.children[0];
+            while !matches!(node.kind, K::Get { .. }) && !node.children.is_empty() {
+                node = &mut node.children[0];
+            }
+            if matches!(node.kind, K::Get { .. }) {
+                let scan = std::mem::replace(node, LogicalOperator::new(K::CrossProduct, Vec::new()));
+                *node = LogicalOperator::new(K::Filter { expressions: below }, vec![scan]);
+            } else {
+                kept_in_scan.extend(below.iter().map(|_| false));
+                expressions.extend(below);
+            }
+        }
     }
     lower_remaining(op, &kept_in_scan);
     let own_binds = matches!(op.kind, K::Projection { .. } | K::Aggregate { .. });

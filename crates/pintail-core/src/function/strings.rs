@@ -251,24 +251,54 @@ fn right(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 /// A test of two strings on their bytes, row by row; a NULL on either side gives NULL. False, with
-/// nothing done, if an argument is not a vector of strings.
+/// nothing done, if an argument is not a vector of strings. Of a string column read with its dictionary and a
+/// constant (a pattern), the test runs once per entry of the dictionary, and the result is a dictionary vector of
+/// those, with the input's rows.
 pub(super) fn string_predicate(args: &DataChunk, result: &mut Vector, f: impl Fn(&[u8], &[u8]) -> bool) -> bool {
     use pintail_common::types::PhysicalType;
+    use pintail_common::vector::VectorType;
     let is_strings = |v: &Vector| v.physical_type() == PhysicalType::Varchar;
     if args.column_count() != 2 || !is_strings(args.column(0)) || !is_strings(args.column(1)) {
         return false;
     }
     let count = args.len();
-    let (left, right) = (args.column(0).to_unified(count), args.column(1).to_unified(count));
-    result.prepare_flat(count.max(1));
-    for row in 0..count {
-        if left.is_valid(row) && right.is_valid(row) {
-            result.data_mut::<bool>()[row] = f(left.str_at(row), right.str_at(row));
-        } else {
-            result.set_null(row, true);
+    let (left, right) = (args.column(0), args.column(1));
+    if count > 0
+        && right.vector_type() == VectorType::Constant
+        && let Some((dictionary, child)) = left.dictionary()
+        && child.vector_type() == VectorType::Flat
+        && let Some(indices) = dictionary.indices()
+        && indices.len() >= count
+    {
+        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        if entries <= count {
+            let mut values = Vector::new(result.logical_type().clone(), entries);
+            predicate_rows(child, right, entries, &mut values, &f);
+            values.slice(dictionary, count);
+            *result = values;
+            return true;
         }
     }
+    predicate_rows(left, right, count, result, &f);
     true
+}
+
+/// [`string_predicate`] of the first `count` rows of two vectors of strings, into `result` as a flat vector.
+fn predicate_rows(left: &Vector, right: &Vector, count: usize, result: &mut Vector, f: impl Fn(&[u8], &[u8]) -> bool) {
+    let (left, right) = (left.to_unified(count), right.to_unified(count));
+    result.prepare_flat(count.max(1));
+    let mut nulls = Vec::new();
+    let out = &mut result.data_mut::<bool>()[..count];
+    for (row, out) in out.iter_mut().enumerate() {
+        if left.is_valid(row) && right.is_valid(row) {
+            *out = f(left.str_at(row), right.str_at(row));
+        } else {
+            nulls.push(row);
+        }
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
 }
 
 fn starts_with(args: &DataChunk, result: &mut Vector) -> Result<()> {
