@@ -37,6 +37,13 @@ target/release/pintail my.db "CREATE TABLE t AS SELECT range AS i FROM range(10)
 target/release/pintail          # an in-memory database, interactively
 ```
 
+`pintail notebook` opens a notebook in the browser instead: SQL in cells, results as tables, charts and plans,
+saved to `.pnb` files ([docs/NOTEBOOK.md](docs/NOTEBOOK.md)):
+
+```bash
+target/release/pintail notebook my.db
+```
+
 From Rust, add the `pintail` crate (by path or git for now) and:
 
 ```rust
@@ -146,6 +153,7 @@ duckrs/  (the checkout)
 ├── crates/pintail-main/     # Database, Connection and ClientContext, settings, EXPLAIN (DuckDB's src/main)
 ├── crates/pintail-parser/   # tokenizer, PEG grammar engine (+ vendored grammar), AST, transformer
 ├── crates/pintail-cli/      # the pintail shell binary
+├── crates/pintail-notebook/ # `pintail notebook`: the notebook web app (server + Svelte page)
 ├── crates/pintail-capi/     # DuckDB's C API (duckdb.h) as libpintail_capi
 ├── crates/pintail-tpch/     # TPC-H dbgen, queries and answers
 ├── crates/pintail-tpcds/    # TPC-DS dsdgen, queries and answers
@@ -159,8 +167,9 @@ test it, from the bottom of the stack up:
 [`pintail-parser`](crates/pintail-parser/README.md),
 [`pintail-core`](crates/pintail-core/README.md),
 [`pintail-main`](crates/pintail-main/README.md),
-[`pintail`](crates/pintail/README.md) and
-[`pintail-cli`](crates/pintail-cli/README.md).
+[`pintail`](crates/pintail/README.md),
+[`pintail-cli`](crates/pintail-cli/README.md) and
+[`pintail-notebook`](crates/pintail-notebook/README.md).
 
 The runner expects the DuckDB checkout at `../duckdb` (override with `--duckdb-root`). The port
 follows DuckDB commit `d4eea3f208d` (`DUCKDB_BASELINE` in `.github/workflows/ci.yml`; moves are

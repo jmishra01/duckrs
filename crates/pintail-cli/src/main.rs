@@ -1222,6 +1222,10 @@ fn usage(program: &str) -> String {
         };
         text += &format!("   {head:<22}{}\n", option.description);
     }
+    // PintailDB's own, after the shell's options as DuckDB prints them
+    text += &format!(
+        "\n{program} notebook [FILE] opens the notebook web app; '{program} notebook --help' lists its options.\n"
+    );
     text
 }
 

@@ -42,6 +42,19 @@
 
   // the result's tabs, and what the Chart and Plan tabs hold; they stay as they are over a run again
   let tab = $state<'table' | 'chart' | 'plan'>('table');
+  // ties each tab to its panel
+  const uid = Math.random().toString(36).slice(2, 10);
+  const tabOrder = ['table', 'chart', 'plan'] as const;
+  /** Arrow keys, Home and End move between the tabs, as the ARIA tabs pattern has it. */
+  function tabKeys(e: KeyboardEvent) {
+    const at = tabOrder.indexOf(tab);
+    const next =
+      e.key === 'ArrowRight' ? (at + 1) % 3 : e.key === 'ArrowLeft' ? (at + 2) % 3 : e.key === 'Home' ? 0 : e.key === 'End' ? 2 : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    tab = tabOrder[next];
+    document.getElementById(`tab-${uid}-${tab}`)?.focus();
+  }
   let chartSpec = $state<ChartSpec | null>(null);
   type PlanState = { kind: 'none' } | { kind: 'loading'; analyze: boolean } | { kind: 'text'; text: string; analyze: boolean; sql: string } | { kind: 'error'; message: string };
   let plan = $state<PlanState>({ kind: 'none' });
@@ -260,21 +273,31 @@
         <div class="tabs">
           <div role="tablist" aria-label="Result">
             {#each [['table', 'Table'], ['chart', 'Chart'], ['plan', 'Plan']] as [id, label] (id)}
-              <button type="button" role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id as typeof tab)}>{label}</button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-{uid}-{id}"
+                aria-selected={tab === id}
+                aria-controls="panel-{uid}"
+                tabindex={tab === id ? 0 : -1}
+                class:on={tab === id}
+                onclick={() => (tab = id as typeof tab)}
+                onkeydown={tabKeys}>{label}</button>
             {/each}
           </div>
           <span class="sp"></span>
           {#if exportNote}<span class="exported" class:bad={!exportNote.ok}>{exportNote.text}</span>{/if}
           <details class="export" bind:this={exportMenu}>
             <summary>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}</summary>
-            <div class="menu" role="menu">
+            <div class="menu">
               {#each [['csv', 'CSV'], ['parquet', 'Parquet'], ['json', 'JSON lines']] as [format, label] (format)}
-                <button type="button" role="menuitem" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
+                <button type="button" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
               {/each}
               <p>The whole result, run again with COPY.</p>
             </div>
           </details>
         </div>
+        <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if tab === 'table'}
           <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} />
         {:else if tab === 'chart'}
@@ -297,12 +320,15 @@
               </span>
             </div>
             {#if plan.kind === 'text'}
-              <pre class="tree">{plan.text}</pre>
+              <!-- a long plan scrolls: it takes focus so the keyboard can scroll it -->
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+              <pre class="tree" tabindex="0" aria-label="Query plan">{plan.text}</pre>
             {:else if plan.kind === 'error'}
               <pre class="err">{plan.message}</pre>
             {/if}
           </div>
         {/if}
+        </div>
       {:else if cell.kind === 'error'}
         <pre class="err"><b>{cell.error.kind} Error</b>: {cell.error.message}</pre>
       {:else if cell.kind === 'failed'}
@@ -344,6 +370,7 @@
   .btn { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .hint { color: var(--mute); font-size: 12.5px; }
+  .tree:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .tree { margin: 0; font: 12px/1.35 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 520px; }
   .err { margin: 0; background: var(--errbg); color: var(--err); border-radius: 8px; padding: 10px 12px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

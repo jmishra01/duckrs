@@ -214,7 +214,11 @@ impl Exports {
         let path = self.dir.join(format!("{ticket}.{}", format.extension()));
         let quoted = path.display().to_string().replace('\'', "''");
         let sql = format!("COPY ({statement}) TO '{quoted}' ({})", format.options());
-        run_to_end(kernel, &sql)?;
+        if let Err(failure) = run_to_end(kernel, &sql) {
+            // a COPY that failed or was stopped may have written part of the file
+            let _ = std::fs::remove_file(&path);
+            return Err(failure);
+        }
         let bytes = std::fs::metadata(&path)
             .map_err(|e| Failure::Sql(Error::new(ErrorKind::Io, format!("the export wrote no file: {e}"))))?
             .len();

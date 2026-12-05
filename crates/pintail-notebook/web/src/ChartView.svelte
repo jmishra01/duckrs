@@ -8,6 +8,7 @@
   import 'facetviz/series/area';
   import 'facetviz/series/scatter';
   import 'facetviz/series/pie';
+  import { theme } from './theme.svelte';
   import { axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec } from './chart';
 
   interface Props {
@@ -27,15 +28,8 @@
 
   let host = $state<HTMLDivElement>();
   let chart: FacetViz | undefined;
-  let dark = $state(false);
-
   onMount(() => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    dark = media.matches;
-    const changed = () => (dark = media.matches);
-    media.addEventListener('change', changed);
     return () => {
-      media.removeEventListener('change', changed);
       chart?.destroy();
       chart = undefined;
     };
@@ -51,7 +45,7 @@
     const x = current.x;
     const options: ChartOptions = {
       chart: { type: p.type, height: 360, animation: false },
-      theme: dark ? 'dark' : 'light',
+      theme: theme.dark ? 'dark' : 'light',
       xAxis:
         p.axis === 'text'
           ? { type: 'category', categories: p.categories, title: { text: x } }
@@ -68,7 +62,19 @@
   });
 
   function set(change: Partial<ChartSpec>) {
-    if (current) onspec({ ...current, ...change });
+    if (!current) return;
+    const next = { ...current, ...change };
+    if (change.x) {
+      // a column across isn't also plotted up, nor split by
+      next.y = next.y.filter((y) => y !== change.x);
+      if (!next.y.length && next.aggregate !== 'count') {
+        const other = columns.find((c) => c.numeric && c.name !== change.x);
+        if (other) next.y = [other.name];
+        else next.aggregate = 'count';
+      }
+      if (next.by === change.x) next.by = null;
+    }
+    onspec(next);
   }
   function toggleY(name: string) {
     if (!current) return;
@@ -92,7 +98,7 @@
     </label>
     <div class="ys" role="group" aria-label="Y columns">
       <span>Y</span>
-      {#each columns.filter((c) => c.numeric) as c (c.name)}
+      {#each columns.filter((c) => c.numeric && c.name !== current.x) as c (c.name)}
         <button type="button" class="chip" class:on={current.y.includes(c.name)} aria-pressed={current.y.includes(c.name)} onclick={() => toggleY(c.name)}>{c.name}</button>
       {:else}
         <span class="none">no number columns</span>

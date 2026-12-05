@@ -9,8 +9,10 @@
     done: boolean;
     loading: boolean;
     onmore: () => void;
+    /** what the table is, for screen readers */
+    label?: string;
   }
-  let { table, done, loading, onmore }: Props = $props();
+  let { table, done, loading, onmore, label = 'Result' }: Props = $props();
 
   const ROW = 28;
   const HEAD = 44;
@@ -85,10 +87,12 @@
   const fmt = new Intl.NumberFormat();
 </script>
 
-<div class="grid" style:height="{height}px" onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)} role="grid" aria-rowcount={rowCount} tabindex="0">
+<!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End) -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="grid" style:height="{height}px" onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)} role="table" aria-label={label} aria-rowcount={rowCount + 1} aria-colcount={columns.length + 1} tabindex="0">
   <div class="inner" style:width="{totalWidth}px" style:height="{HEAD + bodyHeight}px">
-    <div class="head" style:height="{HEAD}px" role="row">
-      <div class="num" style:width="{numberWidth}px"></div>
+    <div class="head" style:height="{HEAD}px" role="row" aria-rowindex="1">
+      <div class="num" style:width="{numberWidth}px" role="columnheader"><span class="sr">Row</span></div>
       {#each columns as c, ci}
         <div class="th" class:right={c.numeric} style:width="{widths[ci]}px" role="columnheader" title="{c.name} {c.type}">
           <span class="name">{c.name}</span><span class="type">{c.type}</span>
@@ -97,11 +101,11 @@
     </div>
     <div class="rows" style:transform="translateY({offset}px)">
       {#each visible as r (r)}
-        <div class="row" role="row" style:height="{ROW}px">
-          <div class="num" style:width="{numberWidth}px">{fmt.format(r + 1)}</div>
+        <div class="row" role="row" aria-rowindex={r + 2} style:height="{ROW}px">
+          <div class="num" style:width="{numberWidth}px" role="rowheader">{fmt.format(r + 1)}</div>
           {#each columns as c, ci}
             {@const value = text(ci, r)}
-            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="gridcell" title={value ?? 'NULL'}>
+            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" title={value ?? 'NULL'}>
               {value ?? 'NULL'}
             </div>
           {/each}
@@ -129,4 +133,5 @@
   .td.null { color: var(--mute); font-style: italic; }
   .num { line-height: 28px; color: var(--mute); text-align: right; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); position: sticky; left: 0; background: var(--bg); z-index: 1; }
   .head .num { background: var(--panel); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

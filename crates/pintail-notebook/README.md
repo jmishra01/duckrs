@@ -1,6 +1,7 @@
 # pintail-notebook
 
-PintailDB Notebook: write SQL in cells in the browser and see each result under its cell.
+PintailDB Notebook: write SQL in cells in the browser and see each result under its cell. The user's guide is
+[docs/NOTEBOOK.md](../../docs/NOTEBOOK.md); this file is about how it works and how to build and test it.
 
 ```bash
 pintail notebook tpch-sf1.pintail              # a database; notebooks from the current folder
@@ -108,6 +109,40 @@ cd crates/pintail-notebook/web && npm run dev
 
 Open `http://localhost:5173/?token=…` with the token the server printed. Set `PINTAIL_NOTEBOOK_PORT` for Vite when the
 server is on another port.
+
+## Tests
+
+- `cargo test -p pintail-notebook`: the server through its HTTP API (`tests/`). That covers paging a result of
+  millions of rows to its end, Stop during a run, a page, an export or a plan, closing an endless result, the token
+  and `Host` checks, notebook files and conflicts, the schema, plans and exports.
+- `npm run e2e` in `web/`: the page in Chromium (Playwright), against the real server binary
+  (`target/debug/pintail-notebook`, or `PINTAIL_NOTEBOOK_BIN`) on an in-memory database and a temporary notebook
+  folder. Build the page and the binary first:
+
+  ```bash
+  cd crates/pintail-notebook/web
+  npm run build && cargo build -p pintail-notebook && npm run e2e
+  npx playwright install chromium   # once, for the browser
+  ```
+
+  The tests run a query and an error, scroll a million rows to the last, stop a query, save and reopen a notebook,
+  find a column and chart, plan and export it, complete names from the catalog, edit Markdown, move through the
+  result tabs by keyboard and switch the theme. `e2e/a11y.spec.ts` runs axe (WCAG 2.1 A and AA) on each view in
+  light and dark.
+
+CI runs both (the `test` and `notebook-e2e` jobs). The e2e job builds FacetViz from its repository at a pinned
+commit (`FACETVIZ_REF`), as `web/package.json` takes it from a checkout next to this repository's folder.
+
+## Accessibility and themes
+
+The colours are `light-dark()` pairs in `web/src/app.css`; the header's theme button sets `color-scheme` on the
+page (system, light or dark, kept in localStorage), and the charts follow it. The CSS build target keeps
+`light-dark()` as it is (`cssTarget` in `vite.config.ts`): Vite's older-browser rewrite would follow only the
+system's setting.
+
+The result is a `role="table"` with `aria-rowcount` and each drawn row's `aria-rowindex`, so a screen reader
+knows where it is among millions of rows; it takes focus to scroll by keyboard. The result tabs follow the ARIA
+tabs pattern (arrow keys, Home, End). The schema list is a list of buttons, the Export menu a disclosure.
 
 ## How a cell runs
 

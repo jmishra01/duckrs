@@ -31,6 +31,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
+  notebook-e2e:
+    # The notebook web app in a browser (Playwright, Chromium): the server binary with the built app in it.
+    runs-on: ubuntu-latest
+    env:
+      # FacetViz (the Chart tab) comes from its repository until a version with what the notebook uses is on npm;
+      # web/package.json takes it from a checkout next to this one's folder (file:../../../../../facetviz)
+      FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build FacetViz next to the checkout
+        run: |
+          git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
+          cd "$GITHUB_WORKSPACE/../../facetviz"
+          git checkout --quiet "$FACETVIZ_REF"
+          npm ci --ignore-scripts
+          npm run build
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the web app and check its types
+        working-directory: crates/pintail-notebook/web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+      - run: cargo build -p pintail-notebook
+      - name: Install Chromium
+        working-directory: crates/pintail-notebook/web
+        run: npx playwright install --with-deps chromium
+      - name: End-to-end tests
+        working-directory: crates/pintail-notebook/web
+        run: npm run e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: notebook-e2e-report
+          path: |
+            crates/pintail-notebook/web/playwright-report
+            crates/pintail-notebook/web/test-results
+
   miri:
     # Checks the unsafe code in pintail-common (string_t, vector buffers) for undefined behavior.
     runs-on: ubuntu-latest

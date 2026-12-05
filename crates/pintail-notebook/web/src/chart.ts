@@ -183,16 +183,22 @@ export function plot(table: Table, spec: ChartSpec): Plotted | { error: string }
     }
   }
 
-  if (axis === 'text' || type === 'pie') {
-    // the categories in the order they first come, the same for every series
-    const order: string[] = [];
+  // bars stand on categories: numbers and dates across become categories, in their order
+  const asCategories = axis === 'text' || type === 'pie' || type === 'column' || type === 'bar';
+  if (asCategories) {
+    // the categories in the order they first come (numbers and dates sorted), the same for every series
+    const keys: Array<number | string> = [];
     const known = new Set<string>();
     for (const o of outs)
       for (const [x] of o.points) {
         const k = String(x);
-        if (!known.has(k)) known.add(k), order.push(k);
+        if (!known.has(k)) known.add(k), keys.push(x);
       }
-    const categories = order.slice(0, MAX_CATEGORIES);
+    if (axis !== 'text') keys.sort((a, b) => (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b))));
+    const label = (x: number | string) => (axis === 'time' && typeof x === 'number' ? new Date(x).toISOString().replace('T00:00:00.000Z', '').replace('.000Z', '').replace('T', ' ') : String(x));
+    const order = keys.map(String);
+    const shown = order.slice(0, MAX_CATEGORIES);
+    const categories = keys.slice(0, MAX_CATEGORIES).map(label);
     if (order.length > MAX_CATEGORIES) notes.push(`the first ${MAX_CATEGORIES} of ${order.length.toLocaleString()} values of ${spec.x}`);
     return {
       type,
@@ -200,7 +206,7 @@ export function plot(table: Table, spec: ChartSpec): Plotted | { error: string }
       categories,
       series: outs.map((o) => {
         const at = new Map(o.points.map(([x, y]) => [String(x), y]));
-        return { name: o.name, data: categories.map((c) => at.get(c) ?? null) };
+        return { name: o.name, data: shown.map((c) => at.get(c) ?? null) };
       }),
       notes,
     };

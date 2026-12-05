@@ -19,6 +19,7 @@
   import { cleanPath, newCell, store, toFile } from './notebook';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
+  import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
   type Refs = { run?: () => Promise<boolean>; focus: (at?: 'start' | 'end') => void; insert?: (text: string) => void };
@@ -317,6 +318,10 @@
     if (dialog && dialog.kind !== 'keys') tick().then(() => document.getElementById('notebook-name')?.focus());
   });
 
+  const themes: ThemeChoice[] = ['system', 'light', 'dark'];
+  const themeIcon = { system: '◐', light: '☀', dark: '☾' };
+  const nextTheme = $derived(themes[(themes.indexOf(theme.choice) + 1) % themes.length]);
+
   const nextCount = () => ++counter;
   const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
   const saveLabel = $derived(
@@ -348,6 +353,12 @@
       <button class="btn" type="button" onclick={() => runCells(0)} disabled={!loaded || runningCells > 0} title="Ctrl/⌘+Shift+Enter">Run all</button>
     {/if}
     <button class="btn" type="button" onclick={() => save()} disabled={!loaded}>{path ? 'Save' : 'Save as…'}</button>
+    <button
+      class="icon"
+      type="button"
+      onclick={() => chooseTheme(nextTheme)}
+      aria-label="Theme: {theme.choice}. Switch to {nextTheme}"
+      title="Theme: {theme.choice} (click for {nextTheme})">{themeIcon[theme.choice]}</button>
     <button class="icon" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts">?</button>
     {#if conn.kind === 'ready'}
       <span class="conn ok" title={conn.info.database}>{fileName(conn.info.database)}{conn.info.read_only ? ' · read-only' : ''}</span>

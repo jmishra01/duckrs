@@ -45,13 +45,13 @@
 {#if total > 0}
   <input type="search" placeholder="Find a table or column" aria-label="Find a table or column" bind:value={filter} id="schema-filter" />
 {/if}
-<ul class="tree" role="tree" aria-label="Tables and columns">
+<ul class="tree" aria-label="Tables and columns">
   {#each shown as { table, columns, found } (key(table))}
     {@const id = key(table)}
     {@const expanded = found || !!open[id]}
-    <li role="treeitem" aria-expanded={expanded} aria-selected="false">
+    <li>
       <div class="row">
-        <button class="chev" type="button" onclick={() => (open[id] = !open[id])} aria-label="{expanded ? 'Hide' : 'Show'} the columns of {table.name}" disabled={found}>
+        <button class="chev" type="button" onclick={() => (open[id] = !open[id])} aria-label="Columns of {table.name}" aria-expanded={expanded} aria-controls="columns-{id}" disabled={found}>
           {expanded ? '▾' : '▸'}
         </button>
         <button class="name" type="button" onclick={() => oninsert(qualified(table))} title="Insert {qualified(table)}">
@@ -59,12 +59,12 @@
           {table.name}
           {#if table.database !== main || table.schema !== 'main'}<span class="where">{table.database === main ? table.schema : `${table.database}.${table.schema}`}</span>{/if}
         </button>
-        <button class="query" type="button" onclick={() => onquery(`SELECT *\nFROM ${qualified(table)}\nLIMIT 100;`)} title="Add a cell that selects from {table.name}">Query</button>
+        <button class="query" type="button" onclick={() => onquery(`SELECT *\nFROM ${qualified(table)}\nLIMIT 100;`)} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
       </div>
       {#if expanded}
-        <ul role="group">
+        <ul id="columns-{id}" aria-label="Columns of {table.name}">
           {#each columns as c (c.name)}
-            <li role="treeitem" aria-selected="false">
+            <li>
               <button class="col" type="button" onclick={() => oninsert(ident(c.name))} title="Insert {c.name}">
                 <span>{c.name}</span><span class="type">{c.type.toLowerCase()}</span>
               </button>

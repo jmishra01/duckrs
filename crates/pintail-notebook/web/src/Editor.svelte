@@ -9,9 +9,8 @@
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
   import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
-  import { sql, PostgreSQL } from '@codemirror/lang-sql';
-  import { markdown } from '@codemirror/lang-markdown';
-  import { closeCompletion, completeFromList, ifNotIn, type CompletionContext } from '@codemirror/autocomplete';
+  import { sql, schemaCompletionSource, PostgreSQL } from '@codemirror/lang-sql';
+  import { closeCompletion, completeFromList, ifNotIn, startCompletion, type CompletionContext, type CompletionSource } from '@codemirror/autocomplete';
   import { catalog } from './catalog.svelte';
   import { completionNamespace, looseCompletions } from './completion';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -46,21 +45,38 @@
   let host: HTMLDivElement;
   let view: EditorView | undefined;
 
-  // the SQL language with the catalog's tables, columns and functions to complete; set again when the catalog changes
-  const sqlSupport = new Compartment();
-  function sqlExtension() {
-    const { namespace, defaultSchema } = completionNamespace(catalog.schema.tables);
-    const loose = completeFromList(looseCompletions(catalog.schema.tables, catalog.schema.functions));
-    return [
-      sql({ dialect: PostgreSQL, upperCaseKeywords: true, schema: namespace, defaultSchema }),
-      PostgreSQL.language.data.of({
-        // not after a `.`: there lang-sql completes the columns of that table only
-        autocomplete: ifNotIn(['QuotedIdentifier', 'String', 'LineComment', 'BlockComment'], (context: CompletionContext) =>
-          context.matchBefore(/\.[\w$]*$/) ? null : loose(context),
-        ),
-      }),
-    ];
+  // the SQL language, completing the catalog's tables, columns and functions. The sources read the catalog when they
+  // run, so a catalog read again after a run needs no new configuration (which would close an open completion list).
+  let built: { schema: typeof catalog.schema; schemaSource: CompletionSource; loose: CompletionSource } | null = null;
+  function catalogSources() {
+    const schema = catalog.schema;
+    if (built?.schema !== schema) {
+      const { namespace, defaultSchema } = completionNamespace(schema.tables);
+      built = {
+        schema,
+        schemaSource: schemaCompletionSource({ dialect: PostgreSQL, schema: namespace, defaultSchema }),
+        loose: completeFromList(looseCompletions(schema.tables, schema.functions)),
+      };
+    }
+    return built;
   }
+  // Markdown highlighting (with the HTML, CSS and JavaScript it embeds) is loaded when a Markdown cell is first
+  // edited, not with the page
+  const markdownSupport = new Compartment();
+
+  // when you typed last, to ask again for completions that were made from the catalog before it changed
+  let lastTyped = 0;
+
+  const sqlExtension = [
+    sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+    PostgreSQL.language.data.of({ autocomplete: (context: CompletionContext) => catalogSources().schemaSource(context) }),
+    PostgreSQL.language.data.of({
+      // not after a `.`: there the schema source completes the columns of that table only
+      autocomplete: ifNotIn(['QuotedIdentifier', 'String', 'LineComment', 'BlockComment'], (context: CompletionContext) =>
+        context.matchBefore(/\.[\w$]*$/) ? null : catalogSources().loose(context),
+      ),
+    }),
+  ];
 
   const setMark = StateEffect.define<{ from: number; to: number } | null>();
   const markField = StateField.define<DecorationSet>({
@@ -114,13 +130,14 @@
             ]),
           ),
           basicSetup,
-          language === 'sql' ? sqlSupport.of(sqlExtension()) : markdown(),
+          language === 'sql' ? sqlExtension : markdownSupport.of([]),
           syntaxHighlighting(colours),
           theme,
           markField,
           EditorView.lineWrapping,
           EditorView.updateListener.of((u) => {
             if (u.docChanged) onchange(u.state.doc.toString());
+            if (u.transactions.some((tr) => tr.isUserEvent('input.type'))) lastTyped = Date.now();
           }),
           // a list of completions left open in a cell the cursor has left would cover the next one
           EditorView.domEventHandlers({ blur: (_, v) => void closeCompletion(v) }),
@@ -133,13 +150,18 @@
       }),
     });
     if (autofocus) focus();
+    if (language === 'markdown')
+      import('@codemirror/lang-markdown').then(({ markdown }) => view?.dispatch({ effects: markdownSupport.reconfigure(markdown()) }));
     return () => view?.destroy();
   });
 
+  // completions shown while a word is typed are kept for the rest of the word: when the catalog changes meanwhile
+  // (a run made a table), ask again, so the new names show without starting the word over
   $effect(() => {
-    // read here, so the effect runs again when the catalog changes
     void catalog.schema;
-    if (view && language === 'sql') view.dispatch({ effects: sqlSupport.reconfigure(sqlExtension()) });
+    if (!view || language !== 'sql' || !view.hasFocus || Date.now() - lastTyped > 3000) return;
+    const { head } = view.state.selection.main;
+    if (/[\w$]/.test(view.state.sliceDoc(head - 1, head))) startCompletion(view);
   });
 
   $effect(() => {

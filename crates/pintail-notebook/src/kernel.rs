@@ -37,7 +37,13 @@ struct Cursor {
     id: u64,
     schema: SchemaRef,
     items: Receiver<Item>,
+    /// an item read ahead to see whether the rows had ended, to give out first
+    pending: Option<Item>,
 }
+
+/// How long a full page waits to see whether its rows were the last: a result that ends exactly at a page's end is
+/// then done at once, not after one more request for no rows.
+const END_WAIT: Duration = Duration::from_millis(10);
 
 /// Some rows of a result.
 pub struct Page {
@@ -122,7 +128,12 @@ impl Kernel {
             Ok(Item::End(Ok(()))) => Arc::new(Schema::empty()),
             Ok(Item::Batch(_)) | Err(_) => return Err(Failure::Stopped),
         };
-        let cursor = Cursor { id, schema, items };
+        let cursor = Cursor {
+            id,
+            schema,
+            items,
+            pending: None,
+        };
         lock(&self.started).insert(id, started);
         self.read(cursor, rows)
     }
@@ -157,13 +168,17 @@ impl Kernel {
     }
 
     /// Reads up to `rows` rows from `cursor`; keeps it open if the result goes on.
-    fn read(&self, cursor: Cursor, rows: usize) -> Result<Page, Failure> {
+    fn read(&self, mut cursor: Cursor, rows: usize) -> Result<Page, Failure> {
         let rows = rows.clamp(1, MAX_PAGE_ROWS);
         let mut batches = Vec::new();
         let mut read = 0;
         let mut done = false;
         while read < rows {
-            match cursor.items.recv() {
+            let item = match cursor.pending.take() {
+                Some(item) => Ok(item),
+                None => cursor.items.recv(),
+            };
+            match item {
                 Ok(Item::Batch(batch)) => {
                     read += batch.num_rows();
                     batches.push(batch);
@@ -180,6 +195,14 @@ impl Kernel {
                     lock(&self.started).remove(&cursor.id);
                     return Err(Failure::Stopped);
                 }
+            }
+        }
+        if !done {
+            match cursor.items.recv_timeout(END_WAIT) {
+                Ok(Item::End(Ok(()))) => done = true,
+                Ok(item) => cursor.pending = Some(item),
+                // still running, or gone: the next page says which
+                Err(_) => {}
             }
         }
         let id = cursor.id;
