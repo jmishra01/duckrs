@@ -2667,6 +2667,7 @@ impl ClientContext {
             optimizer: self.optimizer_options(),
             single_arrow_lambdas: self.setting_text("lambda_syntax") == "ENABLE_SINGLE_ARROW",
             pivot_limit: self.setting_text("pivot_limit").parse().unwrap_or(100_000),
+            pivot_filter_threshold: self.setting_text("pivot_filter_threshold").parse().unwrap_or(20),
             scalar_subquery_error: self.setting_text("scalar_subquery_error_on_multiple_rows") != "false",
             show_behavior: match self.setting_text("show_behavior").to_uppercase().as_str() {
                 "SETTING" => ShowBehavior::Setting,
@@ -5554,6 +5555,7 @@ impl ClientContext {
                 (!modifies || !names.is_empty()).then_some(names),
                 &database_of,
                 &pintail_core::optimizer::can_throw,
+                &pintail_core::optimizer::aggregate_can_throw,
             ),
         };
         match exported {
@@ -5592,6 +5594,7 @@ impl ClientContext {
             &names,
             database_of,
             &pintail_core::optimizer::can_throw,
+            &pintail_core::optimizer::aggregate_can_throw,
         )?;
         let sql = match statement {
             Statement::Copy(copy) => {

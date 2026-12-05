@@ -32,6 +32,7 @@ mod parquet_typed;
 pub mod parquet_variant;
 pub mod parquet_writer;
 pub mod physical;
+pub mod pivot;
 pub mod profiler;
 pub mod result_stream;
 pub mod scan_read_ahead;
@@ -636,6 +637,18 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             }
         },
         LogicalOperatorKind::Window { windows, .. } => window::plan(types, windows, children),
+        LogicalOperatorKind::Pivot {
+            group_count,
+            pivot_values,
+            aggregates,
+            ..
+        } => Box::new(pivot::PhysicalPivot::new(
+            types,
+            group_count,
+            &pivot_values,
+            &aggregates,
+            children,
+        )),
         LogicalOperatorKind::MatchRecognize { data, .. } => {
             Box::new(match_recognize::PhysicalMatchRecognize::new(types, data, children))
         }

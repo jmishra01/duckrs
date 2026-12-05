@@ -882,6 +882,9 @@ pub struct BindOptions {
     pub single_arrow_lambdas: bool,
     /// `pivot_limit`
     pub pivot_limit: u64,
+    /// `pivot_filter_threshold`: up to this many pivot values, a PIVOT is a set of filtered aggregates; past it, a
+    /// pivot operator over `list()` aggregates
+    pub pivot_filter_threshold: u64,
     /// `scalar_subquery_error_on_multiple_rows`
     pub scalar_subquery_error: bool,
     /// `show_behavior`
@@ -916,6 +919,7 @@ impl Default for BindOptions {
             default_null_order: DefaultNullOrder::NullsLast,
             single_arrow_lambdas: false,
             pivot_limit: 100_000,
+            pivot_filter_threshold: 20,
             scalar_subquery_error: true,
             show_behavior: ShowBehavior::Auto,
             optimizer: OptimizerOptions::default(),

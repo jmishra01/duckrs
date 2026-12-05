@@ -233,6 +233,19 @@ pub enum LogicalOperatorKind {
         /// the estimate of its rows, frozen before filters were pushed into it
         estimate: Option<u64>,
     },
+    /// `LogicalPivot`: the groups of its child, then a column for each pivot value and aggregate, which the lists of
+    /// the child's aggregates fill where its list of pivot keys has that value, and the aggregate of no rows elsewhere.
+    Pivot {
+        table_index: usize,
+        /// `BoundPivotInfo::group_count`
+        group_count: usize,
+        /// `BoundPivotInfo::pivot_values`: the key of each pivot column, a value and aggregate at a time
+        pivot_values: Vec<String>,
+        /// `BoundPivotInfo::aggregates`: the aggregates of the child's first stage, one per aggregate of the PIVOT
+        aggregates: Vec<BoundAggregate>,
+        /// `BoundPivotInfo::types`: the groups, then the pivot columns
+        types: Vec<LogicalType>,
+    },
     /// `LogicalUnnest`: a row per element of the lists of `expressions`, next to the child's
     /// columns. A list that runs out gives NULL.
     Unnest {
@@ -752,6 +765,7 @@ impl LogicalOperator {
                 types.extend(right.types());
                 types
             }
+            LogicalOperatorKind::Pivot { types, .. } => types.clone(),
             LogicalOperatorKind::Unnest { expressions, .. } => {
                 let mut types = self.children[0].types();
                 types.extend(
@@ -913,6 +927,7 @@ impl LogicalOperator {
                 bindings.extend(right.column_bindings());
                 bindings
             }
+            LogicalOperatorKind::Pivot { table_index, types, .. } => numbered(*table_index, types.len()),
             LogicalOperatorKind::Unnest {
                 table_index,
                 expressions,

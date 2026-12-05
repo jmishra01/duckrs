@@ -42,6 +42,10 @@ pub type DatabaseOf<'a> = &'a dyn Fn(&TableCatalogEntry) -> Option<String>;
 /// `Expression::CanThrow`, which the optimizer knows: passed in, as the planner sits below it.
 pub type CanThrow<'a> = &'a dyn Fn(&BoundExpr) -> bool;
 
+/// Whether an aggregate function can fail on the arguments it binds (`FunctionErrors::CAN_THROW_RUNTIME_ERROR`),
+/// which the optimizer knows too.
+pub type AggregateCanThrow<'a> = &'a dyn Fn(&crate::function::aggregates::AggregateFunction, &[BoundExpr]) -> bool;
+
 /// `LogicalPlanSQLExporter::Export`: the SQL of `plan`, its result columns named `output_names`
 /// when given (they are not for a statement that reports a count).
 pub fn export_plan(
@@ -49,6 +53,7 @@ pub fn export_plan(
     output_names: Option<&[String]>,
     database_of: DatabaseOf,
     can_throw: CanThrow,
+    aggregate_can_throw: AggregateCanThrow,
 ) -> Res<String> {
     let mut exporter = Exporter {
         next_alias: 0,
@@ -59,6 +64,7 @@ pub fn export_plan(
         delims: Vec::new(),
         database_of,
         can_throw,
+        aggregate_can_throw,
     };
     if let Some(statement) = exporter.statement(plan, output_names)? {
         return finish_sql(&statement);
@@ -82,6 +88,7 @@ pub fn export_query(
     names: &[String],
     database_of: DatabaseOf,
     can_throw: CanThrow,
+    aggregate_can_throw: AggregateCanThrow,
 ) -> Res<QueryNode> {
     let mut exporter = Exporter {
         next_alias: 0,
@@ -92,6 +99,7 @@ pub fn export_query(
         delims: Vec::new(),
         database_of,
         can_throw,
+        aggregate_can_throw,
     };
     let relation = exporter.export(plan)?;
     let mut node = exporter.named_query(relation, names)?;
@@ -501,6 +509,7 @@ struct Exporter<'a> {
     delims: Vec<(usize, Vec<Column>)>,
     database_of: DatabaseOf<'a>,
     can_throw: CanThrow<'a>,
+    aggregate_can_throw: AggregateCanThrow<'a>,
 }
 
 impl Exporter<'_> {
@@ -1146,6 +1155,15 @@ impl Exporter<'_> {
             Op::Window { windows, .. } => {
                 let child = self.export_child(op, 0)?;
                 self.window(child, windows)?
+            }
+            Op::Pivot {
+                group_count,
+                pivot_values,
+                aggregates,
+                ..
+            } => {
+                let child = self.export_child(op, 0)?;
+                self.pivot(child, *group_count, pivot_values, aggregates)?
             }
             Op::Order { orders } => {
                 let child = self.export_child(op, 0)?;
@@ -2259,6 +2277,205 @@ impl Exporter<'_> {
         Ok(collate(&a.return_type, function.into()))
     }
 
+    /// `ExportPivotDefault`: the aggregate of no rows, which a pivot column takes where its group lacks its key, as
+    /// the call of the aggregate on NULL arguments.
+    fn pivot_default(&mut self, aggregate: &BoundAggregate) -> Res<Expr> {
+        let volatile = crate::planner::expression::VOLATILE_FUNCTIONS.contains(&aggregate.function.name.as_str());
+        if volatile || (self.aggregate_can_throw)(&aggregate.function, &aggregate.children) {
+            return Err("A volatile or fallible PIVOT default must be evaluated before query execution".into());
+        }
+        if aggregate.function.export.is_some() {
+            return Err("The PIVOT default requires an ordinary aggregate invocation".into());
+        }
+        let mut copy = aggregate.clone();
+        let mut outer_reference = false;
+        let mut replace = |e: &mut BoundExpr| {
+            e.walk_mut(&mut |e| {
+                if let BoundExprKind::ColumnRef { depth, .. } = &e.kind {
+                    if *depth != 0 {
+                        outer_reference = true;
+                    } else {
+                        *e = BoundExpr::constant(Value::null(e.return_type.clone()));
+                    }
+                }
+            });
+        };
+        copy.children.iter_mut().for_each(&mut replace);
+        copy.filter.iter_mut().for_each(&mut replace);
+        copy.order_by.iter_mut().for_each(|(e, _)| replace(e));
+        if outer_reference {
+            return Err("The PIVOT default contains an unresolved outer reference".into());
+        }
+        self.aggregate_call(&Scope::default(), &copy)
+    }
+
+    /// `LogicalPivot::ToSQL`: each pivot column is the element of its aggregate's list at the position of its key in
+    /// the list of keys, the last one where a key repeats, or the aggregate of no rows, from a CTE of one row.
+    fn pivot(
+        &mut self,
+        child: Relation,
+        group_count: usize,
+        pivot_values: &[String],
+        aggregates: &[BoundAggregate],
+    ) -> Res<Body> {
+        let aggregate_count = aggregates.len();
+        let target_count = pivot_values.len().checked_div(aggregate_count).unwrap_or(0);
+        if target_count == 0 {
+            return Err("The PIVOT has no output targets".into());
+        }
+        // the aggregates of no rows: SELECT aggregate(NULL, ...) AS c0, ... WHERE false
+        let mut defaults = SelectNode {
+            where_clause: Some(Box::new(Expr::constant(Literal::boolean(false)))),
+            ..SelectNode::default()
+        };
+        let defaults_name = self.alias();
+        for (i, aggregate) in aggregates.iter().enumerate() {
+            let value = self.pivot_default(aggregate)?;
+            defaults.select_list.push(value.with_alias(field_name(i)));
+        }
+        let input = self.subquery(child);
+        let column = |i: usize| input.columns[i].expr.clone();
+        let keys = column(group_count + aggregate_count);
+        let key_name = self.alias();
+        let encoded_keys = system_function(
+            "list_transform",
+            vec![
+                keys.clone(),
+                Expr::lambda(
+                    std::slice::from_ref(&key_name),
+                    system_function("encode", vec![Expr::column(vec![key_name.clone()])]),
+                ),
+            ],
+        );
+        let reversed_keys = system_function("list_reverse", vec![encoded_keys]);
+        let length = system_function("len", vec![keys]);
+        let mut columns: Vec<Column> = (0..group_count).map(|i| Column::plain(column(i))).collect();
+        let mut seen_keys = std::collections::HashSet::new();
+        for target in 0..target_count {
+            let key = &pivot_values[target * aggregate_count];
+            let first_target = seen_keys.insert(key.clone());
+            // the last position of the key, counted from the front
+            let position = if first_target {
+                system_function(
+                    "list_position",
+                    vec![
+                        reversed_keys.clone(),
+                        system_function("encode", vec![Expr::constant(Literal::string(key.clone()))]),
+                    ],
+                )
+            } else {
+                cast(&LogicalType::BIGINT, Expr::constant(Literal::null()), false)
+            };
+            let one = Expr::constant(Literal::integer(1));
+            let index = FunctionExpr::operator(
+                "-",
+                vec![
+                    FunctionExpr::operator("+", vec![length.clone(), one]).into(),
+                    position.clone(),
+                ],
+            )
+            .into();
+            for a in 0..aggregate_count {
+                let fallback = Expr::column(vec![defaults_name.clone(), field_name(a)]);
+                let expr = if first_target {
+                    let element = system_function("list_extract", vec![column(group_count + a), Expr::clone(&index)]);
+                    ExprKind::Case {
+                        checks: vec![(Expr::operator(OperatorType::IsNull, vec![position.clone()]), fallback)],
+                        else_expr: Box::new(element),
+                    }
+                    .into()
+                } else {
+                    fallback
+                };
+                columns.push(Column {
+                    expr,
+                    kind: Kind::Computed,
+                    volatile: false,
+                    throws: false,
+                });
+            }
+        }
+        let mut source: TableRef = TableRefKind::BaseTable {
+            name: QualifiedName::new(defaults_name.clone()),
+            at_clause: None,
+        }
+        .into();
+        source.alias = defaults_name.clone();
+        let from: TableRef = TableRefKind::Join(JoinRef {
+            left: Box::new(input.from),
+            right: Box::new(source),
+            condition: None,
+            using_columns: Vec::new(),
+            join_type: JoinType::Inner,
+            ref_type: JoinRefType::Cross,
+            is_implicit: false,
+            nearest_count: 0,
+            nearest_descending: false,
+            nearest_approx: false,
+            ranking_expression: None,
+        })
+        .into();
+        self.ctes.push((
+            defaults_name,
+            CteInfo {
+                aliases: Vec::new(),
+                query: Box::new(QueryNode {
+                    kind: QueryNodeKind::Select(Box::new(defaults)),
+                    modifiers: Vec::new(),
+                    cte_map: Default::default(),
+                }),
+                key_targets: Vec::new(),
+                materialized: CteMaterialize::Always,
+            },
+        ));
+        Ok(Body::Select(self.export_row(Select::new(from, columns))))
+    }
+
+    /// `ExportRow`: the columns of `select` packed into one struct and unnested again in a subquery, so that the row
+    /// is evaluated below what reads it, which can filter or limit the rows, and all of it, whichever of its columns
+    /// are read.
+    fn export_row(&mut self, mut select: Select) -> Select {
+        let count = select.columns.len();
+        let mut pack = FunctionExpr::new("struct_pack", Vec::new());
+        pack.name.qualification = vec!["system".into(), "main".into()];
+        pack.args = select
+            .columns
+            .drain(..)
+            .enumerate()
+            .map(|(i, column)| FunctionArgument {
+                name: field_name(i),
+                expr: column.expr,
+            })
+            .collect();
+        let list = system_function("list_value", vec![pack.into()]);
+        select.columns = vec![Column {
+            expr: FunctionExpr::new("unnest", vec![list]).into(),
+            kind: Kind::Unnest,
+            volatile: false,
+            throws: false,
+        }];
+        let alias = self.alias();
+        let node = finish(select, &[field_name(0)]);
+        let mut from = TableRef::subquery(SelectStatement { node });
+        from.alias = alias.clone();
+        from.column_name_alias = vec![field_name(0)];
+        let columns = (0..count)
+            .map(|i| Column {
+                expr: system_function(
+                    "struct_extract",
+                    vec![
+                        Expr::column(vec![alias.clone(), field_name(0)]),
+                        Expr::constant(Literal::string(field_name(i))),
+                    ],
+                ),
+                kind: Kind::Computed,
+                volatile: false,
+                throws: false,
+            })
+            .collect();
+        Select::new(from, columns)
+    }
+
     fn window(&mut self, child: Relation, windows: &[BoundWindow]) -> Res<Body> {
         let fields = child.fields.clone();
         // `ExportContextExpressions`: the windows go into the SELECT below only where it is a `PlainScope`, its
@@ -3053,6 +3270,12 @@ impl Exporter<'_> {
                     }
                     return Ok(call.into());
                 }
+                // `ListSortUnbind`: a collated sort has the collated values of its elements after its options, which
+                // binding the call again computes from the elements' collation or the default one
+                let children = match function.name.as_str() {
+                    "list_sort" | "array_sort" if children.len() == 4 => &children[..3],
+                    _ => &children[..],
+                };
                 let mut args = Vec::new();
                 for (i, c) in children.iter().enumerate() {
                     // what the binder needs as a constant stays a literal of its own type
