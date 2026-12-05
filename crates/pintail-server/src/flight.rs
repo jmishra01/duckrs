@@ -315,15 +315,22 @@ impl Flight {
         let token = header(metadata, "authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| Status::unauthenticated("no session: log in with the handshake first"))?;
-        let found = crate::lock(&self.server.flight_sessions).get(token).cloned();
         let jwt = self.server.oidc.is_some() && crate::oidc::looks_like_jwt(token);
+        // a JWT's session is the token's and the database's: the same token sent with another `database` header
+        // opens a session of that database (a JWT has no spaces)
+        let key = if jwt {
+            format!("{token} {}", header(metadata, "database").unwrap_or(""))
+        } else {
+            token.to_string()
+        };
+        let found = crate::lock(&self.server.flight_sessions).get(&key).cloned();
         let session = match found {
             Some(session) => {
                 if jwt {
                     // a token that has expired since ends its session
                     let verifier = self.server.oidc.as_ref().expect("jwt");
                     if let Err(reason) = verifier.user(token) {
-                        crate::lock(&self.server.flight_sessions).remove(token);
+                        crate::lock(&self.server.flight_sessions).remove(&key);
                         return Err(Status::unauthenticated(format!(
                             "the bearer token is no longer valid: {reason}"
                         )));
@@ -333,7 +340,7 @@ impl Flight {
             }
             None if jwt => {
                 let user = self.login(request)?;
-                self.open_session(user, request, token.to_string()).await?
+                self.open_session(user, request, key).await?
             }
             None => {
                 return Err(Status::unauthenticated(
@@ -359,7 +366,8 @@ impl Flight {
     }
 
     /// Opens a session of user `name` (logged in already) on the database the call names, or the user's only one,
-    /// under `token`, the bearer token its calls send.
+    /// under `token`, what its calls find it by: the session token the handshake gives, or a JWT and the `database`
+    /// header it came with.
     async fn open_session<T>(
         &self,
         user: crate::config::User,

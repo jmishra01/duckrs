@@ -2198,16 +2198,23 @@ async fn a_token_lists_the_databases_of_a_flight_user_the_configuration_lacks() 
     );
 
     // of several, the call names one, and only one the token lists
-    // (a JWT's session is the token's: each client signs its own)
-    let token = || provider.token_with(erin, serde_json::json!({"groups": "hr,sales"}));
+    // one token, a session per database it is sent with
+    let token = provider.token_with(erin, serde_json::json!({"groups": "hr,sales"}));
     let mut hr = client(address).await;
-    hr.set_token(token());
+    hr.set_token(token.clone());
     hr.set_header("database", "hr");
     assert_eq!(scalar(&mut hr, "SELECT x FROM in_hr").await.unwrap(), "7");
     let mut sales = client(address).await;
-    sales.set_token(token());
+    sales.set_token(token.clone());
     sales.set_header("database", "sales");
     assert!(scalar(&mut sales, "SELECT x FROM in_hr").await.is_err());
+    assert_eq!(scalar(&mut hr, "SELECT x FROM in_hr").await.unwrap(), "7");
+    // a database the token does not list is refused, though the token has sessions already
+    let mut finance = client(address).await;
+    finance.set_token(token);
+    finance.set_header("database", "finance");
+    let error = scalar(&mut finance, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("may not open"), "{error}");
     let mut other = client(address).await;
     other.set_token(provider.token_with(erin, serde_json::json!({"groups": ["hr"]})));
     other.set_header("database", "sales");
