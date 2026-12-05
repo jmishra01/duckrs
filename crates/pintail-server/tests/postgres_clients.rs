@@ -2049,7 +2049,11 @@ async fn sighup_reloads_the_users_of_the_server_binary() {
             to_hex(&salted)
         )
     };
-    let head = format!("listen = \"127.0.0.1:{port}\"\nplaintext = true\nshutdown_grace_ms = 200\n");
+    let audit = dir.0.join("audit.jsonl");
+    let head = format!(
+        "listen = \"127.0.0.1:{port}\"\nplaintext = true\nshutdown_grace_ms = 200\n[audit]\npath = {:?}\nstatements = \"none\"\n",
+        audit.display().to_string()
+    );
     let config_path = dir.0.join("server.toml");
     std::fs::write(&config_path, format!("{head}{}", user("alice"))).unwrap();
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pintail-server"))
@@ -2069,6 +2073,9 @@ async fn sighup_reloads_the_users_of_the_server_binary() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(connect_as(address, "carol", PASSWORD, "sales").await.is_err());
+    // rotated by renaming: SIGHUP opens a new file at the path
+    let rotated = dir.0.join("audit.jsonl.1");
+    std::fs::rename(&audit, &rotated).unwrap();
     let pid = child.id().unwrap().to_string();
     let signal = |name: &str| {
         assert!(
@@ -2102,6 +2109,10 @@ async fn sighup_reloads_the_users_of_the_server_binary() {
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
     assert!(log.contains("added: carol"), "{log}");
+    let old = std::fs::read_to_string(&rotated).unwrap();
+    let new = std::fs::read_to_string(&audit).unwrap();
+    assert!(old.contains("\"login\"") && !old.contains("users reloaded"), "{old}");
+    assert!(new.contains("\"users reloaded\"") && new.contains("carol"), "{new}");
 }
 
 /// Reloads of `[[users]]` have audit lines, and a session the server ends says why in its `session closed` line.
@@ -2191,4 +2202,43 @@ async fn an_address_with_too_many_failed_logins_is_refused_for_a_while() {
     tokio::time::sleep(Duration::from_millis(2_100)).await;
     let client = connect(address).await;
     assert_eq!(simple_rows(&client, "SELECT 1").await, [[Some("1".to_string())]]);
+}
+
+/// The audit file, renamed away to rotate it, is created again at its path by [`Server::reopen_audit`].
+#[tokio::test]
+async fn the_audit_file_is_reopened_after_it_is_renamed() {
+    use pintail_server::config::{Audit, AuditStatements};
+    let dir = TempDir::new("audit-reopen");
+    let path = dir.0.join("audit.jsonl");
+    let rotated = dir.0.join("audit.jsonl.1");
+    let mut config = test_config();
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::All,
+    });
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    simple_rows(&client, "SELECT 'before'").await;
+    std::fs::rename(&path, &rotated).unwrap();
+    // until it is reopened, lines go to the renamed file
+    simple_rows(&client, "SELECT 'renamed'").await;
+    assert!(server.reopen_audit().unwrap());
+    simple_rows(&client, "SELECT 'after'").await;
+    let old = std::fs::read_to_string(&rotated).unwrap();
+    let new = audit_lines(&path, |line| line["sql"] == "SELECT 'after'").await;
+    assert!(
+        old.contains("SELECT 'before'") && old.contains("SELECT 'renamed'"),
+        "{old}"
+    );
+    assert!(!old.contains("SELECT 'after'"), "{old}");
+    let sql: Vec<_> = new.iter().filter_map(|line| line["sql"].as_str()).collect();
+    assert_eq!(sql, ["SELECT 'after'"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // a server without [audit] has none to reopen
+    let (plain, _) = start_server(test_config()).await;
+    assert!(!plain.reopen_audit().unwrap());
 }
