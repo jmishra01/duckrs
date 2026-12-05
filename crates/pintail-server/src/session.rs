@@ -21,7 +21,7 @@ use pintail::{
     StreamItem, Value,
 };
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
@@ -38,6 +38,8 @@ pub struct Session {
     /// for a session a token logged in, when the token stops being taken (seconds since the Unix epoch); 0 for one
     /// a password logged in
     token_expires: Arc<AtomicU64>,
+    /// whether a token logged the session's user in by its `databases_claim`, the user not in `[[users]]`
+    by_claim: Arc<AtomicBool>,
 }
 
 /// Whose a session is, for its log lines.
@@ -171,7 +173,13 @@ impl Session {
             parser: OnceLock::new(),
             connection_permit: Mutex::default(),
             token_expires: Arc::default(),
+            by_claim: Arc::default(),
         }
+    }
+
+    /// Where the login of a token stores whether it logged in a user `[[users]]` lacks.
+    pub(crate) fn by_claim(&self) -> Arc<AtomicBool> {
+        self.by_claim.clone()
     }
 
     /// Where the login of a token stores when it stops being taken (seconds since the Unix epoch): the session ends
@@ -196,13 +204,23 @@ impl Session {
                 "the token this session logged in with has expired: log in again with a new one",
             ));
         }
+        let metadata = client.metadata();
+        let user = metadata.get("user").cloned().unwrap_or_default();
+        let database = metadata.get("database").cloned().unwrap_or_else(|| user.clone());
+        if !self
+            .server
+            .may_go_on(&user, &database, self.by_claim.load(Ordering::Relaxed))
+        {
+            // FATAL, as above: `[[users]]` was reloaded without this user, or without its database
+            return Err(encode::server_error(
+                "28000",
+                format!("user \"{user}\" may no longer open database \"{database}\": the server's users changed"),
+            ));
+        }
         let mut open = self.open.lock().await;
         if let Some(open) = &*open {
             return Ok(open.clone());
         }
-        let metadata = client.metadata();
-        let user = metadata.get("user").cloned().unwrap_or_default();
-        let database = metadata.get("database").cloned().unwrap_or_else(|| user.clone());
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes().to_vec());
         let who = Arc::new(Who {

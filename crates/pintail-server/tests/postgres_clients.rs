@@ -1946,3 +1946,148 @@ async fn a_session_ends_when_its_token_expires() {
         .unwrap();
     assert_eq!(simple_rows(&again, "SELECT 1").await, [[Some("1".to_string())]]);
 }
+
+/// Waits up to 5 s for `client`'s connection to close.
+async fn closes(client: &Client) -> bool {
+    let started = Instant::now();
+    while !client.is_closed() && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.is_closed()
+}
+
+#[tokio::test]
+async fn reloaded_users_take_effect_for_new_logins_and_open_sessions() {
+    let (server, address) = start_server(test_config()).await;
+    let alice = connect(address).await;
+    assert_eq!(simple_rows(&alice, "SELECT 1").await, [[Some("1".to_string())]]);
+    let stranger = connect_as(address, "bob", PASSWORD, "sales").await.unwrap_err();
+    assert!(stranger.contains("password authentication failed"), "{stranger}");
+
+    // alice may now open hr only, and bob is added
+    let mut config = test_config();
+    config.users[0].databases = vec!["hr".into()];
+    let mut bob = config.users[0].clone();
+    bob.name = "bob".into();
+    bob.databases = vec!["sales".into()];
+    config.users.push(bob);
+    let report = server.reload_users(&config).unwrap();
+    assert_eq!(report, "2 users; added: bob; removed: none; changed: alice");
+
+    // alice's session on sales ends at its next statement
+    let error = alice.simple_query("SELECT 1").await.unwrap_err();
+    assert_eq!(sqlstate(&error), "28000", "{error}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("may no longer open database \"sales\""), "{message}");
+    assert!(closes(&alice).await);
+    let denied = connect_as(address, "alice", PASSWORD, "sales").await.unwrap_err();
+    assert!(denied.contains("permission denied for database"), "{denied}");
+    let alice = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();
+    assert_eq!(simple_rows(&alice, "SELECT 1").await, [[Some("1".to_string())]]);
+    let bob = connect_as(address, "bob", PASSWORD, "sales").await.unwrap();
+    assert_eq!(simple_rows(&bob, "SELECT 1").await, [[Some("1".to_string())]]);
+
+    // a configuration that can't be taken leaves the users as they were
+    let mut empty = test_config();
+    empty.users.clear();
+    assert!(server.reload_users(&empty).unwrap_err().contains("nobody could log in"));
+    let mut tokens = test_config();
+    tokens.users[0].salt.clear();
+    tokens.users[0].salted_password.clear();
+    assert!(server.reload_users(&tokens).is_err());
+    assert_eq!(simple_rows(&bob, "SELECT 1").await, [[Some("1".to_string())]]);
+
+    // alice removed: her session ends, she can't log in, bob goes on with a new password
+    let mut config = test_config();
+    let (salt, salted) = hash_password("new password");
+    config.users[0] = User {
+        name: "bob".into(),
+        salt: to_hex(&salt),
+        salted_password: to_hex(&salted),
+        databases: vec!["sales".into()],
+    };
+    let report = server.reload_users(&config).unwrap();
+    assert_eq!(report, "1 users; added: none; removed: alice; changed: bob");
+    let error = alice.simple_query("SELECT 1").await.unwrap_err();
+    assert_eq!(sqlstate(&error), "28000", "{error}");
+    assert!(closes(&alice).await);
+    let gone = connect_as(address, "alice", PASSWORD, "hr").await.unwrap_err();
+    assert!(gone.contains("password authentication failed"), "{gone}");
+    // a session goes on when only its user's password changed; logins take the new one
+    assert_eq!(simple_rows(&bob, "SELECT 1").await, [[Some("1".to_string())]]);
+    assert!(connect_as(address, "bob", PASSWORD, "sales").await.is_err());
+    assert!(connect_as(address, "bob", "new password", "sales").await.is_ok());
+}
+
+/// The server binary takes the `[[users]]` of its configuration file again on SIGHUP.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_reloads_the_users_of_the_server_binary() {
+    let dir = TempDir::new("sighup");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (salt, salted) = hash_password(PASSWORD);
+    let user = |name: &str| {
+        format!(
+            "[[users]]\nname = \"{name}\"\nsalt = \"{}\"\nsalted_password = \"{}\"\ndatabases = [\"sales\"]\n",
+            to_hex(&salt),
+            to_hex(&salted)
+        )
+    };
+    let head = format!("listen = \"127.0.0.1:{port}\"\nplaintext = true\nshutdown_grace_ms = 200\n");
+    let config_path = dir.0.join("server.toml");
+    std::fs::write(&config_path, format!("{head}{}", user("alice"))).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pintail-server"))
+        .args(["serve", "--config"])
+        .arg(&config_path)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let started = Instant::now();
+    while let Err(error) = connect_as(address, "alice", PASSWORD, "sales").await {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the server did not start: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(connect_as(address, "carol", PASSWORD, "sales").await.is_err());
+    let pid = child.id().unwrap().to_string();
+    let signal = |name: &str| {
+        assert!(
+            std::process::Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // a file that doesn't parse is refused, and the users stay
+    std::fs::write(&config_path, format!("{head}[[users]]\nname = 3\n")).unwrap();
+    signal("-HUP");
+    std::fs::write(&config_path, format!("{head}{}{}", user("alice"), user("carol"))).unwrap();
+    signal("-HUP");
+    let started = Instant::now();
+    loop {
+        match connect_as(address, "carol", PASSWORD, "sales").await {
+            Ok(_) => break,
+            Err(_) if started.elapsed() < Duration::from_secs(10) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("carol was not taken: {error}"),
+        }
+    }
+    signal("-TERM");
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the server stops")
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("added: carol"), "{log}");
+}

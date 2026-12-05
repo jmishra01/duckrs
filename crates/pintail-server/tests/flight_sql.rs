@@ -2228,3 +2228,32 @@ async fn a_token_lists_the_databases_of_a_flight_user_the_configuration_lacks() 
     assert!(error.contains("not one of the server's users"), "{error}");
     let _ = std::fs::remove_file(&jwks_path);
 }
+
+#[tokio::test]
+async fn a_flight_session_ends_when_its_user_is_reloaded_away() {
+    let (server, address) = start(config()).await;
+    let mut alice = logged_in(address).await;
+    let mut bob = client(address).await;
+    bob.set_header("database", "hr");
+    bob.handshake("bob", PASSWORD).await.unwrap();
+    assert!(query(&mut alice, "SELECT 1").await.is_ok());
+
+    // alice removed, bob kept to sales
+    let mut config = config();
+    config.users.remove(0);
+    config.users[0].databases = vec!["sales".into()];
+    let report = server.reload_users(&config).unwrap();
+    assert_eq!(report, "1 users; added: none; removed: alice; changed: bob");
+    let error = query(&mut alice, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("may no longer open"), "{error}");
+    // the session is gone, and so is the login
+    let error = query(&mut alice, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("log in again"), "{error}");
+    assert!(client(address).await.handshake("alice", PASSWORD).await.is_err());
+    // bob's session on hr ends; he may still open sales
+    let error = query(&mut bob, "SELECT 1").await.unwrap_err();
+    assert!(error.contains("may no longer open database") && error.contains("hr"), "{error}");
+    let mut bob = client(address).await;
+    bob.handshake("bob", PASSWORD).await.unwrap();
+    assert!(query(&mut bob, "SELECT 1").await.is_ok());
+}

@@ -84,6 +84,8 @@ pub struct Server {
     background: std::sync::Once,
     /// the quotas of `config.tenants` that hold sessions and queries, by database
     tenants: HashMap<String, TenantSlots>,
+    /// the users who may log in: `config.users` until [`Server::reload_users`] takes others
+    users: std::sync::RwLock<Arc<[config::User]>>,
 }
 
 /// A permit per session and per running query of one database, as many as its `[tenants]` quotas, and its storage
@@ -192,8 +194,72 @@ impl Server {
             oidc,
             background: std::sync::Once::new(),
             tenants,
+            users: std::sync::RwLock::new(config.users.clone().into()),
             config,
         }))
+    }
+
+    /// User `name` of `[[users]]`, as the server has them now: those it started with, or those a reload took since.
+    pub(crate) fn user(&self, name: &str) -> Option<config::User> {
+        let users = self
+            .users
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        users.iter().find(|user| user.name == name).cloned()
+    }
+
+    /// Takes the `[[users]]` of `config` (read again from its file) in place of the server's: logins from now on
+    /// check the new ones, and a session whose user is gone, or may no longer open its database, ends at its next
+    /// statement or call. Sessions of users still there go on, whatever their new password. The rest of `config` is
+    /// not taken: it needs a restart. Says what changed; on an error the server keeps its users.
+    pub fn reload_users(&self, config: &Config) -> Result<String, String> {
+        config.check()?;
+        if config.users.is_empty() {
+            return Err("no [[users]], so nobody could log in".into());
+        }
+        if self.oidc.is_none()
+            && let Some(user) = config.users.iter().find(|user| !user.has_password())
+        {
+            return Err(format!(
+                "user {:?} has no password, and the server started without [oidc]: a token login needs a restart",
+                user.name
+            ));
+        }
+        let mut users = self.users.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let named = |list: &[config::User], name: &str| list.iter().find(|user| user.name == name).cloned();
+        let mut added = Vec::new();
+        let mut changed = Vec::new();
+        for user in &config.users {
+            match named(&users, &user.name) {
+                None => added.push(user.name.as_str()),
+                Some(old) if old != *user => changed.push(user.name.as_str()),
+                Some(_) => {}
+            }
+        }
+        let removed: Vec<&str> = users
+            .iter()
+            .filter(|user| named(&config.users, &user.name).is_none())
+            .map(|user| user.name.as_str())
+            .collect();
+        let report = format!(
+            "{} users; added: {}; removed: {}; changed: {}",
+            config.users.len(),
+            list_or_none(&added),
+            list_or_none(&removed),
+            list_or_none(&changed)
+        );
+        *users = config.users.clone().into();
+        Ok(report)
+    }
+
+    /// Whether a session of user `name` on `database` may go on: its user is in `[[users]]` and may still open the
+    /// database, or, logged in by a token's `databases_claim` (`by_claim`), is still not in `[[users]]`.
+    pub(crate) fn may_go_on(&self, name: &str, database: &str, by_claim: bool) -> bool {
+        match self.user(name) {
+            Some(user) => user.may_open(database),
+            None => by_claim,
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -216,8 +282,8 @@ impl Server {
     /// The user a token logs in: one of `[[users]]`, or, with `[oidc] databases_claim`, a user the configuration
     /// lacks, who may open the databases its token lists.
     fn token_user(&self, identity: &oidc::Identity) -> Option<config::User> {
-        if let Some(user) = self.config.user(&identity.name) {
-            return Some(user.clone());
+        if let Some(user) = self.user(&identity.name) {
+            return Some(user);
         }
         let databases = identity.databases.clone()?;
         Some(config::User {
@@ -608,15 +674,20 @@ pub fn hash_password(password: &str) -> (Vec<u8>, Vec<u8>) {
     (salt, salted)
 }
 
+/// `names` apart by commas, or `none`.
+fn list_or_none(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    }
+}
+
 /// The user a login names, if it may open the database it asks for: as Postgres, the user's name when it names none.
-fn login_user<'a>(
-    server: &'a Server,
-    login: &LoginInfo,
-    fail: impl Fn() -> PgWireError,
-) -> PgWireResult<&'a config::User> {
+fn login_user(server: &Server, login: &LoginInfo, fail: impl Fn() -> PgWireError) -> PgWireResult<config::User> {
     let name = login.user().unwrap_or_default();
-    let user = server.config.user(name).ok_or_else(&fail)?;
-    may_open(user, login)?;
+    let user = server.user(name).ok_or_else(&fail)?;
+    may_open(&user, login)?;
     Ok(user)
 }
 
@@ -664,6 +735,8 @@ struct Tokens {
     server: Arc<Server>,
     /// when the connection's session ends: when its token stops being taken (seconds since the Unix epoch)
     expires: Arc<std::sync::atomic::AtomicU64>,
+    /// set when the token logs in a user `[[users]]` lacks, by its `databases_claim`
+    by_claim: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -690,12 +763,14 @@ impl AuthSource for Tokens {
         if identity.name != name {
             return Err(refused(&format!("the token is {:?}'s", identity.name)));
         }
+        let listed = self.server.user(name).is_some();
         let user = self
             .server
             .token_user(&identity)
             .ok_or_else(|| refused("no such user"))?;
         may_open(&user, login)?;
         self.expires.store(identity.expires.max(1), Ordering::Relaxed);
+        self.by_claim.store(!listed, Ordering::Relaxed);
         Ok(None)
     }
 }
@@ -745,6 +820,7 @@ impl PgWireServerHandlers for Handlers {
                 Tokens {
                     server: self.server.clone(),
                     expires: self.session.token_expiry(),
+                    by_claim: self.session.by_claim(),
                 },
                 parameters,
             ),
@@ -816,7 +892,7 @@ impl StartupHandler for Startup {
             // a user without a password logs in with a token, sent as its password
             let user = startup.parameters.get("user").map(String::as_str);
             let by_token = self.server.oidc.is_some()
-                && user.is_some_and(|name| match self.server.config.user(name) {
+                && user.is_some_and(|name| match self.server.user(name) {
                     Some(user) => !user.has_password(),
                     // a user the configuration lacks may still come with a token that lists its databases
                     None => self.server.takes_unlisted_token_users(),

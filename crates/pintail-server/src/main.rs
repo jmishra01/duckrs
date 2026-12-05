@@ -124,6 +124,8 @@ fn serve(path: &Path) -> Result<(), String> {
                 None => std::future::pending().await,
             }
         };
+        #[cfg(unix)]
+        tokio::spawn(reload_on_hangup(server.clone(), path.to_path_buf()));
         let serving = server.clone().serve(listener);
         let stopped = async {
             stop_signal().await?;
@@ -189,6 +191,26 @@ fn init_logging(log: &config::Log) {
     match log.format {
         LogFormat::Text => lines.init(),
         LogFormat::Json => lines.json().flatten_event(true).init(),
+    }
+}
+
+/// On each SIGHUP, reads the configuration file again and takes its `[[users]]`; a file that doesn't load keeps the
+/// users the server has.
+#[cfg(unix)]
+async fn reload_on_hangup(server: std::sync::Arc<Server>, path: PathBuf) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(hangup) => hangup,
+        Err(error) => {
+            tracing::warn!("no reload of [[users]] on SIGHUP: {error}");
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        match Config::load(&path).and_then(|config| server.reload_users(&config)) {
+            Ok(report) => tracing::info!("reloaded [[users]] from {}: {report}", path.display()),
+            Err(error) => tracing::error!("[[users]] not reloaded, the server keeps its users: {error}"),
+        }
     }
 }
 

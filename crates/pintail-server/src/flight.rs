@@ -95,6 +95,8 @@ pub(crate) struct FlightSession {
     running: Mutex<Option<Bytes>>,
     /// the results of statements run when their `FlightInfo` was asked for, by handle, until their ticket is read
     ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
+    /// whether a token's `databases_claim` logged its user in, the user not in `[[users]]`
+    by_claim: bool,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
     /// one of its database's `[tenants]` `max_connections`, if it has a quota
@@ -287,7 +289,7 @@ impl Flight {
             .and_then(|decoded| String::from_utf8(decoded).ok())
             .ok_or_else(|| Status::unauthenticated("log in with Basic credentials"))?;
         let (name, password) = credentials.split_once(':').ok_or_else(refused)?;
-        let user = self.server.config.user(name).ok_or_else(refused)?;
+        let user = self.server.user(name).ok_or_else(refused)?;
         if !user.has_password() {
             return Err(refused());
         }
@@ -302,10 +304,9 @@ impl Flight {
         if !same(&salted, &stored) {
             return Err(refused());
         }
-        Ok(user.clone())
+        Ok(user)
     }
 
-    /// The session of the call's bearer token. Closes the sessions idle too long first.
     /// The session of the call's bearer token: a session token the handshake gave, or, with `[oidc]`, a JWT, whose
     /// first call opens a session for it as a handshake would. A JWT's session lasts while the token is valid.
     /// Closes the sessions idle too long first.
@@ -335,6 +336,16 @@ impl Flight {
                             "the bearer token is no longer valid: {reason}"
                         )));
                     }
+                }
+                if !self
+                    .server
+                    .may_go_on(&session.who.user, &session.who.database, session.by_claim)
+                {
+                    crate::lock(&self.server.flight_sessions).remove(&key);
+                    return Err(Status::unauthenticated(format!(
+                        "user {:?} may no longer open database {:?}: the server's users changed",
+                        session.who.user, session.who.database
+                    )));
                 }
                 session
             }
@@ -375,6 +386,8 @@ impl Flight {
         token: String,
     ) -> Result<Arc<FlightSession>, Status> {
         let name = user.name.clone();
+        // a user not in `[[users]]` was logged in by its token's `databases_claim`
+        let by_claim = self.server.user(&name).is_none();
         let metadata = request.metadata();
         let client = client_address(request);
         let database = match header(metadata, "database") {
@@ -476,6 +489,7 @@ impl Flight {
             transaction: Mutex::default(),
             running: Mutex::default(),
             ran: Mutex::default(),
+            by_claim,
             _slot: slot,
             _tenant_slot: tenant_slot,
         });
