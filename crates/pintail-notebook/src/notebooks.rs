@@ -55,7 +55,9 @@ pub enum Refusal {
     /// no such notebook (404)
     Missing,
     /// the file changed since the page read it, or was made meanwhile (409)
-    Changed { version: Option<String> },
+    Changed {
+        version: Option<String>,
+    },
     /// the file isn't a notebook this version reads (422)
     Invalid(String),
     Io(std::io::Error),
@@ -68,7 +70,9 @@ pub struct Folder {
 
 impl Folder {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
-        Ok(Folder { root: std::fs::canonicalize(root.into())? })
+        Ok(Folder {
+            root: std::fs::canonicalize(root.into())?,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -110,7 +114,10 @@ impl Folder {
         }
         let mut text = serde_json::to_string_pretty(notebook).map_err(|e| Refusal::Invalid(e.to_string()))?;
         text.push('\n');
-        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let temporary = file.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
         std::fs::write(&temporary, text.as_bytes()).map_err(Refusal::Io)?;
         if let Err(e) = std::fs::rename(&temporary, &file) {
@@ -129,22 +136,31 @@ impl Folder {
         for component in relative.components() {
             match component {
                 Component::Normal(name) if !name.to_string_lossy().starts_with('.') => {}
-                _ => return Err(Refusal::BadPath(format!("{path}: not a path inside the notebook folder"))),
+                _ => {
+                    return Err(Refusal::BadPath(format!(
+                        "{path}: not a path inside the notebook folder"
+                    )));
+                }
             }
         }
         let file = self.root.join(relative);
         // the folder it is in must exist and be inside the root once links are followed
         let parent = file.parent().ok_or_else(|| Refusal::BadPath(path.to_string()))?;
-        let real_parent = std::fs::canonicalize(parent).map_err(|_| Refusal::BadPath(format!("{path}: no such folder")))?;
+        let real_parent =
+            std::fs::canonicalize(parent).map_err(|_| Refusal::BadPath(format!("{path}: no such folder")))?;
         if !real_parent.starts_with(&self.root) {
-            return Err(Refusal::BadPath(format!("{path}: not a path inside the notebook folder")));
+            return Err(Refusal::BadPath(format!(
+                "{path}: not a path inside the notebook folder"
+            )));
         }
         let file = real_parent.join(file.file_name().unwrap_or_default());
         // a link in the notebook's own place may not lead out either
         if let Ok(real) = std::fs::canonicalize(&file)
             && !real.starts_with(&self.root)
         {
-            return Err(Refusal::BadPath(format!("{path}: not a path inside the notebook folder")));
+            return Err(Refusal::BadPath(format!(
+                "{path}: not a path inside the notebook folder"
+            )));
         }
         Ok(file)
     }
@@ -153,7 +169,13 @@ impl Folder {
     pub fn relative(&self, file: &Path) -> Option<String> {
         let parent = std::fs::canonicalize(file.parent()?).ok()?;
         let inside = parent.strip_prefix(&self.root).ok()?.join(file.file_name()?);
-        Some(inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+        Some(
+            inside
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
     }
 }
 
@@ -162,14 +184,21 @@ pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
     let notebook: Notebook =
         serde_json::from_slice(bytes).map_err(|e| Refusal::Invalid(format!("not a notebook file: {e}")))?;
     if notebook.format != FORMAT {
-        return Err(Refusal::Invalid(format!("a notebook of format {:?}; this version reads {FORMAT}", notebook.format)));
+        return Err(Refusal::Invalid(format!(
+            "a notebook of format {:?}; this version reads {FORMAT}",
+            notebook.format
+        )));
     }
     Ok(notebook)
 }
 
 /// The version of a file: the SHA-256 of its bytes, in hex.
 pub fn version(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn walk(root: &Path, dir: &Path, depth: usize, found: &mut Vec<Listed>) {
@@ -191,8 +220,16 @@ fn walk(root: &Path, dir: &Path, depth: usize, found: &mut Vec<Listed>) {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             let Ok(inside) = path.strip_prefix(root) else { continue };
-            let path = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-            found.push(Listed { path, modified, size: meta.len() });
+            let path = inside
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            found.push(Listed {
+                path,
+                modified,
+                size: meta.len(),
+            });
         }
         if found.len() >= MAX_LISTED * 2 {
             return;
@@ -220,14 +257,26 @@ mod tests {
         Notebook {
             format: FORMAT.into(),
             database: None,
-            cells: vec![Cell { id: "a".into(), kind: CellKind::Sql, source: source.into() }],
+            cells: vec![Cell {
+                id: "a".into(),
+                kind: CellKind::Sql,
+                source: source.into(),
+            }],
         }
     }
 
     #[test]
     fn paths_stay_inside_the_folder() {
         let (folder, dir) = folder();
-        for bad in ["../x.pnb", "/etc/x.pnb", "x.txt", ".pnb", ".hidden/x.pnb", "sub/../../x.pnb", "missing/x.pnb"] {
+        for bad in [
+            "../x.pnb",
+            "/etc/x.pnb",
+            "x.txt",
+            ".pnb",
+            ".hidden/x.pnb",
+            "sub/../../x.pnb",
+            "missing/x.pnb",
+        ] {
             assert!(matches!(folder.resolve(bad), Err(Refusal::BadPath(_))), "{bad}");
         }
         assert!(folder.resolve("a.pnb").is_ok());
@@ -246,9 +295,14 @@ mod tests {
         assert!(matches!(folder.read("a.pnb"), Err(Refusal::Missing)));
         let v1 = folder.write("a.pnb", &notebook("SELECT 1"), None).unwrap();
         // a second create of the same file is refused
-        assert!(matches!(folder.write("a.pnb", &notebook("SELECT 2"), None), Err(Refusal::Changed { .. })));
+        assert!(matches!(
+            folder.write("a.pnb", &notebook("SELECT 2"), None),
+            Err(Refusal::Changed { .. })
+        ));
         let v2 = folder.write("a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
-        assert!(matches!(folder.write("a.pnb", &notebook("SELECT 3"), Some(&v1)), Err(Refusal::Changed { version: Some(v) }) if v == v2));
+        assert!(
+            matches!(folder.write("a.pnb", &notebook("SELECT 3"), Some(&v1)), Err(Refusal::Changed { version: Some(v) }) if v == v2)
+        );
         let (read, version) = folder.read("a.pnb").unwrap();
         assert_eq!((read, version), (notebook("SELECT 2"), v2));
         folder.write("sub/b.pnb", &notebook("SELECT 4"), None).unwrap();
@@ -263,7 +317,12 @@ mod tests {
     #[test]
     fn other_files_are_not_notebooks() {
         assert!(matches!(parse(b"{}"), Err(Refusal::Invalid(_))));
-        assert!(matches!(parse(br#"{"format":"x/9","cells":[]}"#), Err(Refusal::Invalid(_))));
-        assert!(parse(br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"markdown","source":"hi"}]}"#).is_ok());
+        assert!(matches!(
+            parse(br#"{"format":"x/9","cells":[]}"#),
+            Err(Refusal::Invalid(_))
+        ));
+        assert!(
+            parse(br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"markdown","source":"hi"}]}"#).is_ok()
+        );
     }
 }

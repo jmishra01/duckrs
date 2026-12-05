@@ -20,13 +20,18 @@ async fn start() -> SocketAddr {
 /// Sends a GET and returns the status code and the body.
 async fn get(address: SocketAddr, path: &str, host: &str, token: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(address).await.unwrap();
-    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     let status = response[9..12].parse().unwrap();
-    let body = response.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
     (status, body)
 }
 
@@ -61,5 +66,15 @@ async fn the_api_needs_the_token() {
 async fn other_hosts_are_refused() {
     let address = start().await;
     assert_eq!(get(address, "/", "evil.example", None).await.0, 403);
-    assert_eq!(get(address, "/api/info", &format!("evil.example:{}", address.port()), Some(TOKEN)).await.0, 403);
+    assert_eq!(
+        get(
+            address,
+            "/api/info",
+            &format!("evil.example:{}", address.port()),
+            Some(TOKEN)
+        )
+        .await
+        .0,
+        403
+    );
 }

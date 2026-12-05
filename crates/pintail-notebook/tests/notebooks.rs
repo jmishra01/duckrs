@@ -28,12 +28,20 @@ fn temp_dir() -> PathBuf {
 async fn start(dir: &Path, database: Database) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = App::new(database, "db", TOKEN).unwrap().with_notebooks(dir, None).unwrap();
+    let app = App::new(database, "db", TOKEN)
+        .unwrap()
+        .with_notebooks(dir, None)
+        .unwrap();
     tokio::spawn(serve(Arc::new(app), listener, std::future::pending()));
     address
 }
 
-async fn request(address: SocketAddr, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let head = format!(
@@ -70,8 +78,13 @@ async fn notebooks_are_saved_listed_and_read() {
 
     let (status, body) = request(address, "GET", "/api/notebooks/a.pnb", None).await;
     assert_eq!(status, 404, "{body}");
-    let (status, saved) =
-        request(address, "PUT", "/api/notebooks/a.pnb", Some(serde_json::json!({ "notebook": notebook("SELECT 1"), "base_version": null }))).await;
+    let (status, saved) = request(
+        address,
+        "PUT",
+        "/api/notebooks/a.pnb",
+        Some(serde_json::json!({ "notebook": notebook("SELECT 1"), "base_version": null })),
+    )
+    .await;
     assert_eq!(status, 200, "{saved}");
     let v1 = saved["version"].as_str().unwrap().to_string();
 
@@ -103,9 +116,18 @@ async fn notebooks_are_saved_listed_and_read() {
     let (_, listed) = request(address, "GET", "/api/notebooks", None).await;
     assert_eq!(listed["notebooks"][0]["path"], "a.pnb", "{listed}");
 
-    for bad in ["/api/notebooks/..%2Fx.pnb", "/api/notebooks/x.txt", "/api/notebooks/.hidden.pnb"] {
-        let (status, body) =
-            request(address, "PUT", bad, Some(serde_json::json!({ "notebook": notebook("x"), "base_version": null }))).await;
+    for bad in [
+        "/api/notebooks/..%2Fx.pnb",
+        "/api/notebooks/x.txt",
+        "/api/notebooks/.hidden.pnb",
+    ] {
+        let (status, body) = request(
+            address,
+            "PUT",
+            bad,
+            Some(serde_json::json!({ "notebook": notebook("x"), "base_version": null })),
+        )
+        .await;
         assert_eq!(status, 400, "{bad} {body}");
     }
     let (status, _) = request(

@@ -18,9 +18,10 @@
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanPath, newCell, store, toFile } from './notebook';
   import Sidebar from './Sidebar.svelte';
+  import { refreshCatalog } from './catalog.svelte';
   import SqlCell from './SqlCell.svelte';
 
-  type Refs = { run?: () => Promise<boolean>; focus: (at?: 'start' | 'end') => void };
+  type Refs = { run?: () => Promise<boolean>; focus: (at?: 'start' | 'end') => void; insert?: (text: string) => void };
 
   let conn = $state<{ kind: 'loading' } | { kind: 'ready'; info: Info } | { kind: 'error'; message: string }>({ kind: 'loading' });
   let cells = $state<NotebookCell[]>([]);
@@ -83,6 +84,7 @@
     try {
       const i = await info();
       conn = { kind: 'ready', info: i };
+      refreshCatalog();
       await refreshList();
       const last = store.get<string | null>(LAST, null);
       if (i.notebook) await open(i.notebook, false);
@@ -291,6 +293,14 @@
     addCell(index + 1, 'sql', sql);
   }
 
+  /** A name from the schema tree goes into the SQL cell being edited, or into a new one. */
+  function insertName(text: string) {
+    const cell = focused ? cells.find((c) => c.id === focused) : undefined;
+    const insert = cell?.kind === 'sql' ? refs[cell.id]?.insert : undefined;
+    if (insert) insert(text);
+    else insertFromHistory(text);
+  }
+
   function showToast(message: string, undo?: () => void) {
     clearTimeout(toastTimer);
     toast = { message, undo };
@@ -357,6 +367,7 @@
       onopen={(p) => open(p)}
       onnew={() => (dialog = { kind: 'new', name: '', error: '' })}
       oninsert={insertFromHistory}
+      onname={insertName}
     />
   {/if}
 
@@ -397,7 +408,11 @@
               onchange={(v) => ((cell.source = v), changed())}
               onran={(mode) => afterRun(cell.id, mode)}
               onfocus={() => (focused = cell.id)}
-              onrunning={(r) => (runningCells += r ? 1 : -1)}
+              onrunning={(r) => {
+                runningCells += r ? 1 : -1;
+                // a cell may have made or dropped tables: the tree and the completions follow
+                if (!r) refreshCatalog();
+              }}
             />
           {:else}
             <MarkdownCell

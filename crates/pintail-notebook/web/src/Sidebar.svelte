@@ -1,7 +1,8 @@
 <script lang="ts">
-  // The notebooks in the folder, and the queries run in this browser.
+  // The notebooks in the folder, the tables and their columns, and the queries run in this browser.
   import type { Listed } from './api';
   import type { Ran } from './history';
+  import SchemaTree from './SchemaTree.svelte';
 
   interface Props {
     dir: string;
@@ -11,8 +12,10 @@
     onopen: (path: string) => void;
     onnew: () => void;
     oninsert: (sql: string) => void;
+    /** a table or column name, for the cell being edited */
+    onname: (text: string) => void;
   }
-  let { dir, notebooks, current, history, onopen, onnew, oninsert }: Props = $props();
+  let { dir, notebooks, current, history, onopen, onnew, oninsert, onname }: Props = $props();
 
   let filter = $state('');
   const shown = $derived(
@@ -37,6 +40,8 @@
       <li class="empty">No notebooks here yet.</li>
     {/each}
   </ul>
+
+  <SchemaTree oninsert={onname} onquery={oninsert} />
 
   <div class="head"><h2>History</h2></div>
   <input type="search" placeholder="Filter queries" aria-label="Filter history" bind:value={filter} id="history-filter" />

@@ -40,14 +40,21 @@ pub fn locate(message: &str, sql: &str) -> Option<Located> {
         Some(snippet) if !source_line.starts_with("...") => (3, snippet),
         _ => (0, rendered),
     };
-    let snippet = snippet.strip_suffix("...").filter(|s| source_line.contains(*s)).unwrap_or(snippet);
+    let snippet = snippet
+        .strip_suffix("...")
+        .filter(|s| source_line.contains(*s))
+        .unwrap_or(snippet);
     let render_start = if begin == 0 { 0 } else { source_line.find(snippet)? };
     // the carets' offset counts display columns from the start of the shown part; one column a character here
     let width = caret_start.checked_sub(indicator + begin)?;
     let shown = &source_line[render_start..];
     let error_byte = render_start + shown.char_indices().nth(width).map(|(i, _)| i).unwrap_or(shown.len());
     let column = source_line[..error_byte].chars().count() + 1;
-    let length_bytes = source_line[error_byte..].char_indices().nth(caret_count).map(|(i, _)| i).unwrap_or(source_line.len() - error_byte);
+    let length_bytes = source_line[error_byte..]
+        .char_indices()
+        .nth(caret_count)
+        .map(|(i, _)| i)
+        .unwrap_or(source_line.len() - error_byte);
 
     // the offset in the SQL as given, \r\n counting as two
     let mut offset = 0;
@@ -63,8 +70,17 @@ pub fn locate(message: &str, sql: &str) -> Option<Located> {
     }
     offset += sql[..line_start_byte].encode_utf16().count();
     offset += source_line[..error_byte].encode_utf16().count();
-    let length = source_line[error_byte..error_byte + length_bytes].encode_utf16().count().max(1);
-    Some(Located { message: message[..at].to_string(), line, column, offset, length })
+    let length = source_line[error_byte..error_byte + length_bytes]
+        .encode_utf16()
+        .count()
+        .max(1);
+    Some(Located {
+        message: message[..at].to_string(),
+        line,
+        column,
+        offset,
+        length,
+    })
 }
 
 #[cfg(test)]
@@ -77,14 +93,20 @@ mod tests {
         let message = "Referenced column \"nope\" not found!\n\nLINE 2: SELECT nope FROM range(1)\n               ^^^^";
         let located = locate(message, sql).unwrap();
         assert_eq!(located.message, "Referenced column \"nope\" not found!");
-        assert_eq!((located.line, located.column, located.offset, located.length), (2, 8, 17, 4));
+        assert_eq!(
+            (located.line, located.column, located.offset, located.length),
+            (2, 8, 17, 4)
+        );
     }
 
     #[test]
     fn a_line_cut_at_its_start() {
         let sql = format!("SELECT {} FROM t WHERE nope = 1", "a, ".repeat(40));
         let shown = &sql[60..];
-        let message = format!("Bad!\n\nLINE 1: ...{shown}\n{}^", " ".repeat("LINE 1: ...".len() + shown.find("nope").unwrap()));
+        let message = format!(
+            "Bad!\n\nLINE 1: ...{shown}\n{}^",
+            " ".repeat("LINE 1: ...".len() + shown.find("nope").unwrap())
+        );
         let located = locate(&message, &sql).unwrap();
         assert_eq!(located.column, sql.find("nope").unwrap() + 1);
         assert_eq!(located.offset, sql.find("nope").unwrap());

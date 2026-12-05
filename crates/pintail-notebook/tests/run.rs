@@ -69,11 +69,21 @@ async fn request(address: SocketAddr, method: &str, path: &str, body: Option<ser
         .filter_map(|l| l.split_once(": "))
         .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
         .collect();
-    Response { status, headers, body: raw[split + 4..].to_vec() }
+    Response {
+        status,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    }
 }
 
 async fn run(address: SocketAddr, sql: &str, rows: usize) -> Response {
-    request(address, "POST", "/api/run", Some(serde_json::json!({ "sql": sql, "rows": rows }))).await
+    request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": sql, "rows": rows })),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -92,7 +102,12 @@ async fn a_result_comes_a_page_at_a_time() {
     values.extend(rest.first_column());
     assert_eq!(values, (0..10000).collect::<Vec<i64>>());
     // read to its end, the result is closed
-    assert_eq!(request(address, "GET", &format!("/api/results/{id}"), None).await.status, 410);
+    assert_eq!(
+        request(address, "GET", &format!("/api/results/{id}"), None)
+            .await
+            .status,
+        410
+    );
 }
 
 #[tokio::test]
@@ -126,12 +141,27 @@ async fn running_a_cell_closes_the_open_result() {
     assert_eq!(first.header("x-done"), "false");
     let id = first.header("x-result-id").to_string();
     assert_eq!(run(address, "SELECT 5::BIGINT", 10).await.first_column(), vec![5]);
-    assert_eq!(request(address, "GET", &format!("/api/results/{id}"), None).await.status, 410);
+    assert_eq!(
+        request(address, "GET", &format!("/api/results/{id}"), None)
+            .await
+            .status,
+        410
+    );
     // and closing one by hand
     let second = run(address, "SELECT range FROM range(1000000)", 100).await;
     let id = second.header("x-result-id").to_string();
-    assert_eq!(request(address, "DELETE", &format!("/api/results/{id}"), None).await.status, 204);
-    assert_eq!(request(address, "GET", &format!("/api/results/{id}"), None).await.status, 410);
+    assert_eq!(
+        request(address, "DELETE", &format!("/api/results/{id}"), None)
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        request(address, "GET", &format!("/api/results/{id}"), None)
+            .await
+            .status,
+        410
+    );
     assert_eq!(run(address, "SELECT 6::BIGINT", 10).await.first_column(), vec![6]);
 }
 
@@ -141,7 +171,10 @@ async fn cancel_stops_a_running_query() {
     let slow = tokio::spawn(async move { run(address, "SELECT count(*) FROM range(1000000000000)", 10).await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(request(address, "POST", "/api/cancel", None).await.status, 204);
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(20), slow).await.unwrap().unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(20), slow)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(answer.header("x-sql-error"), "true");
     assert_eq!(answer.json()["kind"], "INTERRUPT");
     assert_eq!(run(address, "SELECT 8::BIGINT", 10).await.first_column(), vec![8]);

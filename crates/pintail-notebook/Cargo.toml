@@ -15,7 +15,9 @@ path = "src/main.rs"
 pintail.workspace = true
 clap.workspace = true
 ring.workspace = true
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs"] }
+# an export streamed to the browser from its file
+tokio-util = { version = "0.7", features = ["io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # the results as Arrow IPC streams, the format the page decodes (apache-arrow)

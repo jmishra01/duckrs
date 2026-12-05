@@ -10,7 +10,11 @@ fn main() {
     let dist = manifest.join("web").join("dist");
     let fallback = manifest.join("src").join("fallback.html");
     // a missing path would rerun this script on every build, so without web/dist watch web/, where it will appear
-    let watched = if dist.is_dir() { dist.clone() } else { manifest.join("web") };
+    let watched = if dist.is_dir() {
+        dist.clone()
+    } else {
+        manifest.join("web")
+    };
     println!("cargo::rerun-if-changed={}", watched.display());
     println!("cargo::rerun-if-changed={}", fallback.display());
 
@@ -26,7 +30,12 @@ fn main() {
     let _ = writeln!(out, "pub const BUILT: bool = {};", dist.join("index.html").is_file());
     out.push_str("pub static ASSETS: &[(&str, &str, &[u8])] = &[\n");
     for (path, file) in &files {
-        let _ = writeln!(out, "    ({path:?}, {:?}, include_bytes!({:?})),", mime(path), file.display().to_string());
+        let _ = writeln!(
+            out,
+            "    ({path:?}, {:?}, include_bytes!({:?})),",
+            mime(path),
+            file.display().to_string()
+        );
     }
     out.push_str("];\n");
     let target = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("assets.rs");
@@ -40,7 +49,11 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
         if path.is_dir() {
             collect(root, &path, files);
         } else if let Ok(relative) = path.strip_prefix(root) {
-            let name = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            let name = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             files.push((name, path));
         }
     }

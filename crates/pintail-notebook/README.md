@@ -45,6 +45,30 @@ cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the he
 first cell that fails. The sidebar lists the folder's notebooks and the queries run in this browser (kept in its
 localStorage); a query from the list goes into a new cell.
 
+## Exploring a result
+
+The sidebar's **Tables** lists the tables and views of every attached database with their columns
+(`duckdb_columns()`, read on a connection of its own, so it never closes a cell's result; temporary tables of the
+notebook's session don't show). The filter finds tables and columns by name. A click puts the name in the SQL cell
+being edited, and **Query** adds a cell that selects from the table. The list is read again after each run. The
+editor completes table and column names (after `t.` the columns of `t`) and function names from the same catalog.
+
+A result has three tabs:
+
+- **Table**: the rows.
+- **Chart**: a FacetViz chart of the rows the cell has loaded. Pick the x column, one or more number columns, a
+  column to split into one series per value, an aggregate over equal x values (sum, avg, count, min, max, or none),
+  and the kind (column, bar, line, area, scatter, pie; auto picks a line for dates, columns for text). A series is
+  evenly sampled down to 5,000 points, and a text axis shows its first 200 values. **Load all rows** reads the rest
+  of the result first (up to 1,000,000 rows). FacetViz is loaded the first time a chart is shown.
+- **Plan**: `EXPLAIN` of the cell's last statement, or `EXPLAIN ANALYZE`, which runs it again and shows the time and
+  rows of each operator.
+
+**Export** writes the whole result of the cell's last statement to CSV (with a header), Parquet or JSON lines with
+`COPY`, in a folder of the server's own under the system's temporary folder (mode 700). The browser fetches the file
+once from `/download/{ticket}`, within two minutes. The plan and an export run on the notebook's connection, in its
+session, so they close a result that hasn't been read to its end.
+
 Markdown cells are rendered with markdown-it with HTML turned off, so HTML in a notebook from someone else shows as
 text and never runs.
 
@@ -52,12 +76,17 @@ text and never runs.
 
 The server listens on the loopback address only. Every `/api` request needs the token from the printed URL, sent as
 `Authorization: Bearer` (the page keeps it in sessionStorage), and requests whose `Host` isn't `127.0.0.1`,
-`localhost` or `[::1]` on the server's port are refused, so other web sites can't reach the API.
+`localhost` or `[::1]` on the server's port are refused, so other web sites can't reach the API. An export's
+download link carries a random 48-digit ticket instead of the token; it works once and for two minutes.
 
 ## Building the web app
 
 The web app (Vite, Svelte 5, TypeScript) is in `web/`. `build.rs` puts every file of `web/dist` into the binary;
 without `web/dist` the binary serves a page that says how to build it, so `cargo build` and CI need no Node.
+
+The charts use FacetViz, taken from a local checkout next to this repository (`"facetviz": "file:../../../../../facetviz"`
+in `web/package.json`, which is `langs/facetviz` from either worktree): npm has an older FacetViz (0.1.37) only. Its
+`dist/` must be built (`npm run build` there) before `npm install` here.
 
 ```bash
 cd crates/pintail-notebook/web
@@ -104,6 +133,10 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` | stops the running query |
+| `GET /api/schema` | the tables and views with their columns, and the function names |
+| `POST /api/explain` `{"sql", "analyze"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
+| `POST /api/export` `{"sql", "format", "name"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
+| `GET /download/{ticket}` | an export, as an attachment, once; the ticket is the secret, as a link can't send the token |
 | anything else | a file of the web app; a path without an extension gets `index.html` |
 
 Rows come as an Arrow IPC stream (`application/vnd.apache.arrow.stream`), each field carrying its PintailDB type in

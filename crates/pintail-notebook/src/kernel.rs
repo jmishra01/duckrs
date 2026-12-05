@@ -110,7 +110,12 @@ impl Kernel {
             lock(&self.started).remove(&closed.id);
         }
         let (sender, items) = sync_channel(AHEAD);
-        lock(&self.jobs).send(Job { sql: sql.to_string(), items: sender }).map_err(|_| Failure::Stopped)?;
+        lock(&self.jobs)
+            .send(Job {
+                sql: sql.to_string(),
+                items: sender,
+            })
+            .map_err(|_| Failure::Stopped)?;
         let schema = match items.recv() {
             Ok(Item::Columns(schema)) => schema,
             Ok(Item::End(Err(error))) => return Err(Failure::Sql(error)),
@@ -197,7 +202,13 @@ impl Kernel {
                 lock(&self.started).remove(&id);
             }
         }
-        Ok(Page { id, schema, batches, done, elapsed })
+        Ok(Page {
+            id,
+            schema,
+            batches,
+            done,
+            elapsed,
+        })
     }
 }
 
@@ -229,7 +240,9 @@ fn serve_jobs(mut connection: Connection, jobs: Receiver<Job>) {
 
 fn send(items: &SyncSender<Item>, item: Item) -> pintail::Result<()> {
     // an error here stops the query: the reader closed the result
-    items.send(item).map_err(|_| Error::new(ErrorKind::Interrupt, "the result was closed"))
+    items
+        .send(item)
+        .map_err(|_| Error::new(ErrorKind::Interrupt, "the result was closed"))
 }
 
 /// The Arrow schema of the columns, each field carrying its PintailDB type as `pintail.type`, for the grid's

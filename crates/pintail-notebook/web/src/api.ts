@@ -187,3 +187,64 @@ export async function saveNotebook(path: string, notebook: NotebookFile, base: s
   if (!response.ok) throw await failure(response);
   return (await response.json()).version;
 }
+
+export interface SchemaColumn {
+  name: string;
+  type: string;
+}
+
+export interface SchemaTable {
+  database: string;
+  schema: string;
+  name: string;
+  view: boolean;
+  columns: SchemaColumn[];
+}
+
+export interface Schema {
+  tables: SchemaTable[];
+  functions: string[];
+}
+
+/** The tables and views every connection sees, with their columns, and the function names. */
+export async function schema(): Promise<Schema> {
+  const response = await send('/schema');
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
+export type PlanOutcome = { ok: true; plan: string } | { ok: false; error: SqlError };
+
+async function sqlJson<T>(response: Response): Promise<{ ok: true; body: T } | { ok: false; error: SqlError }> {
+  if (response.headers.get('x-sql-error') === 'true') return { ok: false, error: (await response.json()) as SqlError };
+  if (!response.ok) throw await failure(response);
+  return { ok: true, body: (await response.json()) as T };
+}
+
+/** The plan of a cell's last statement; `analyze` runs it and times each operator. */
+export async function explain(sql: string, analyze: boolean): Promise<PlanOutcome> {
+  const answer = await sqlJson<{ plan: string }>(
+    await send('/explain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, analyze }),
+    }),
+  );
+  return answer.ok ? { ok: true, plan: answer.body.plan } : answer;
+}
+
+export type ExportFormat = 'csv' | 'parquet' | 'json';
+
+export type ExportOutcome = { ok: true; url: string; bytes: number } | { ok: false; error: SqlError };
+
+/** Writes the whole result of a cell's last statement to a file; answers with a link good for one download. */
+export async function exportResult(sql: string, format: ExportFormat, name: string): Promise<ExportOutcome> {
+  const answer = await sqlJson<{ url: string; bytes: number }>(
+    await send('/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, format, name }),
+    }),
+  );
+  return answer.ok ? { ok: true, ...answer.body } : answer;
+}

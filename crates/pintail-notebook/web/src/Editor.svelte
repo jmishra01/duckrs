@@ -8,10 +8,12 @@
   import { onMount } from 'svelte';
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
-  import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
+  import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
   import { sql, PostgreSQL } from '@codemirror/lang-sql';
   import { markdown } from '@codemirror/lang-markdown';
-  import { closeCompletion } from '@codemirror/autocomplete';
+  import { closeCompletion, completeFromList, ifNotIn, type CompletionContext } from '@codemirror/autocomplete';
+  import { catalog } from './catalog.svelte';
+  import { completionNamespace, looseCompletions } from './completion';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
 
@@ -33,8 +35,32 @@
     view.dispatch({ selection: { anchor: at === 'start' ? 0 : view.state.doc.length } });
   }
 
+  /** Puts `text` in place of the selection, and the cursor after it. */
+  export function insert(text: string) {
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true });
+    view.focus();
+  }
+
   let host: HTMLDivElement;
   let view: EditorView | undefined;
+
+  // the SQL language with the catalog's tables, columns and functions to complete; set again when the catalog changes
+  const sqlSupport = new Compartment();
+  function sqlExtension() {
+    const { namespace, defaultSchema } = completionNamespace(catalog.schema.tables);
+    const loose = completeFromList(looseCompletions(catalog.schema.tables, catalog.schema.functions));
+    return [
+      sql({ dialect: PostgreSQL, upperCaseKeywords: true, schema: namespace, defaultSchema }),
+      PostgreSQL.language.data.of({
+        // not after a `.`: there lang-sql completes the columns of that table only
+        autocomplete: ifNotIn(['QuotedIdentifier', 'String', 'LineComment', 'BlockComment'], (context: CompletionContext) =>
+          context.matchBefore(/\.[\w$]*$/) ? null : loose(context),
+        ),
+      }),
+    ];
+  }
 
   const setMark = StateEffect.define<{ from: number; to: number } | null>();
   const markField = StateField.define<DecorationSet>({
@@ -88,7 +114,7 @@
             ]),
           ),
           basicSetup,
-          language === 'sql' ? sql({ dialect: PostgreSQL, upperCaseKeywords: true }) : markdown(),
+          language === 'sql' ? sqlSupport.of(sqlExtension()) : markdown(),
           syntaxHighlighting(colours),
           theme,
           markField,
@@ -108,6 +134,12 @@
     });
     if (autofocus) focus();
     return () => view?.destroy();
+  });
+
+  $effect(() => {
+    // read here, so the effect runs again when the catalog changes
+    void catalog.schema;
+    if (view && language === 'sql') view.dispatch({ effects: sqlSupport.reconfigure(sqlExtension()) });
   });
 
   $effect(() => {

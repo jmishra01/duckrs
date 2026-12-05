@@ -15,16 +15,17 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use kernel::{Failure, Kernel, Page};
-use serde::Deserialize;
 use clap::Parser;
+use kernel::{Failure, Kernel, Page};
 use pintail::Database;
+use serde::Deserialize;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+pub mod explore;
 pub mod kernel;
 mod location;
 pub mod notebooks;
@@ -76,8 +77,10 @@ pub struct Startup {
 impl Options {
     /// Sorts out the files given: which is the database, which the notebook, and the folder.
     pub fn startup(&self) -> Result<Startup, String> {
-        let (notebooks, databases): (Vec<&PathBuf>, Vec<&PathBuf>) =
-            self.files.iter().partition(|f| f.extension().is_some_and(|e| e == "pnb"));
+        let (notebooks, databases): (Vec<&PathBuf>, Vec<&PathBuf>) = self
+            .files
+            .iter()
+            .partition(|f| f.extension().is_some_and(|e| e == "pnb"));
         if notebooks.len() > 1 || databases.len() > 1 {
             return Err("give at most one database and one notebook (.pnb)".into());
         }
@@ -93,7 +96,11 @@ impl Options {
         let folder = notebooks::Folder::new(&folder_path).map_err(|e| format!("{}: {e}", folder_path.display()))?;
         let opened = match notebook {
             Some(file) => Some(folder.relative(file).ok_or_else(|| {
-                format!("{} is not inside the notebook folder {}", file.display(), folder.root().display())
+                format!(
+                    "{} is not inside the notebook folder {}",
+                    file.display(),
+                    folder.root().display()
+                )
             })?),
             None => None,
         };
@@ -106,7 +113,10 @@ impl Options {
                     match saved.database.as_deref() {
                         None | Some(":memory:") => None,
                         Some(name) => {
-                            let base = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(FilePath::new("."));
+                            let base = file
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or(FilePath::new("."));
                             let path = base.join(name);
                             if !path.exists() {
                                 return Err(format!(
@@ -125,7 +135,11 @@ impl Options {
             },
             (None, None) => None,
         };
-        Ok(Startup { database, folder: folder.root().to_path_buf(), notebook: opened })
+        Ok(Startup {
+            database,
+            folder: folder.root().to_path_buf(),
+            notebook: opened,
+        })
     }
 }
 
@@ -142,14 +156,19 @@ pub struct App {
     folder: notebooks::Folder,
     /// the notebook to show first
     opened: Option<String>,
+    /// exports waiting to be downloaded
+    exports: explore::Exports,
 }
 
 impl App {
     /// An app whose notebooks are in the current folder; see [`App::with_notebooks`].
     pub fn new(database: Database, name: impl Into<String>, token: impl Into<String>) -> pintail::Result<Self> {
         let kernel = Kernel::start(&database)?;
-        let folder = notebooks::Folder::new(".").map_err(|e| pintail::Error::new(pintail::ErrorKind::Io, e.to_string()))?;
+        let folder =
+            notebooks::Folder::new(".").map_err(|e| pintail::Error::new(pintail::ErrorKind::Io, e.to_string()))?;
         let database_file = database.path().and_then(|p| std::fs::canonicalize(p).ok());
+        let exports = explore::Exports::new()
+            .map_err(|e| pintail::Error::new(pintail::ErrorKind::Io, format!("no folder for exports: {e}")))?;
         Ok(App {
             database: Arc::new(database),
             kernel,
@@ -158,6 +177,7 @@ impl App {
             token: token.into(),
             folder,
             opened: None,
+            exports,
         })
     }
 
@@ -216,9 +236,12 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     };
-    let app = match App::new(database, name, token).map_err(|e| e.to_string()).and_then(|app| {
-        app.with_notebooks(&startup.folder, startup.notebook.clone()).map_err(|e| e.to_string())
-    }) {
+    let app = match App::new(database, name, token)
+        .map_err(|e| e.to_string())
+        .and_then(|app| {
+            app.with_notebooks(&startup.folder, startup.notebook.clone())
+                .map_err(|e| e.to_string())
+        }) {
         Ok(app) => Arc::new(app),
         Err(error) => {
             eprintln!("pintail notebook: {error}");
@@ -248,7 +271,10 @@ async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
     if !assets::BUILT {
         eprintln!("The web app isn't built into this binary; see crates/pintail-notebook/README.md.");
     }
-    println!("PintailDB Notebook on {}\n\n    {url}\n\nPress Ctrl+C to stop.", app.name);
+    println!(
+        "PintailDB Notebook on {}\n\n    {url}\n\nPress Ctrl+C to stop.",
+        app.name
+    );
     if !options.no_browser && open_browser(&url).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
@@ -259,9 +285,15 @@ async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
 }
 
 /// Serves the notebook on `listener` until `shutdown` completes.
-pub async fn serve(app: Arc<App>, listener: TcpListener, shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
+pub async fn serve(
+    app: Arc<App>,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let address = listener.local_addr()?;
-    axum::serve(listener, router(app, address)).with_graceful_shutdown(shutdown).await
+    axum::serve(listener, router(app, address))
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 /// The routes: `/api/*` behind the token, everything else the web app's files.
@@ -274,12 +306,21 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/cancel", post(cancel))
         .route("/notebooks", get(list_notebooks))
         .route("/notebooks/{*path}", get(read_notebook).put(write_notebook))
+        .route("/schema", get(schema))
+        .route("/explain", post(explain))
+        .route("/export", post(export))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
         .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
     Router::new()
         .nest("/api", api)
+        // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
+        // once, is the secret instead
+        .route("/download/{ticket}", get(download))
         .fallback(asset)
-        .layer(middleware::from_fn_with_state(Arc::new(allowed_hosts(address)), check_host))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(allowed_hosts(address)),
+            check_host,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
         .with_state(app)
 }
@@ -301,7 +342,9 @@ async fn list_notebooks(State(app): State<Arc<App>>) -> Response {
 async fn read_notebook(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
     let read = tokio::task::spawn_blocking(move || app.folder.read(&path)).await;
     match read {
-        Ok(Ok((notebook, version))) => Json(serde_json::json!({ "notebook": notebook, "version": version })).into_response(),
+        Ok(Ok((notebook, version))) => {
+            Json(serde_json::json!({ "notebook": notebook, "version": version })).into_response()
+        }
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "reading the notebook failed"),
     }
@@ -316,10 +359,17 @@ struct SaveRequest {
 
 /// `PUT /api/notebooks/{path}` with `{"notebook", "base_version"}`: saves it if the file is still at that version;
 /// answers with the new version. The notebook records the open database, as a path from its own folder when it can.
-async fn write_notebook(State(app): State<Arc<App>>, Path(path): Path<String>, Json(request): Json<SaveRequest>) -> Response {
+async fn write_notebook(
+    State(app): State<Arc<App>>,
+    Path(path): Path<String>,
+    Json(request): Json<SaveRequest>,
+) -> Response {
     let mut notebook = request.notebook;
     if notebook.format != notebooks::FORMAT {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("this version writes {}", notebooks::FORMAT));
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("this version writes {}", notebooks::FORMAT),
+        );
     }
     let written = tokio::task::spawn_blocking(move || {
         notebook.database = Some(database_from(&app, &path));
@@ -335,10 +385,16 @@ async fn write_notebook(State(app): State<Arc<App>>, Path(path): Path<String>, J
 
 /// The open database as notebook `path` records it: from the notebook's folder when it is under it, else absolute.
 fn database_from(app: &App, path: &str) -> String {
-    let Some(file) = &app.database_file else { return ":memory:".into() };
+    let Some(file) = &app.database_file else {
+        return ":memory:".into();
+    };
     let notebook_dir = app.folder.root().join(path).parent().map(FilePath::to_path_buf);
     match notebook_dir.and_then(|dir| file.strip_prefix(dir).ok().map(FilePath::to_path_buf)) {
-        Some(inside) => inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+        Some(inside) => inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
         None => file.display().to_string(),
     }
 }
@@ -364,13 +420,24 @@ fn refused(refusal: notebooks::Refusal) -> Response {
 /// The `Host` values a browser on this machine sends for `address`.
 fn allowed_hosts(address: SocketAddr) -> Vec<String> {
     let port = address.port();
-    vec![format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")]
+    vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ]
 }
 
 async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, next: Next) -> Response {
-    let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
     if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host)) {
-        return error(StatusCode::FORBIDDEN, "this server answers only on 127.0.0.1 and localhost");
+        return error(
+            StatusCode::FORBIDDEN,
+            "this server answers only on 127.0.0.1 and localhost",
+        );
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -382,7 +449,10 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
 
 async fn require_token(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if !has_token(request.headers(), &app.token) {
-        return error(StatusCode::UNAUTHORIZED, "open the link printed in the terminal; it carries the token");
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "open the link printed in the terminal; it carries the token",
+        );
     }
     next.run(request).await
 }
@@ -418,6 +488,107 @@ async fn info(State(app): State<Arc<App>>) -> Response {
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }
+}
+
+/// `GET /api/schema`: the tables and views with their columns, and the function names.
+async fn schema(State(app): State<Arc<App>>) -> Response {
+    let database = app.database.clone();
+    match tokio::task::spawn_blocking(move || explore::schema(&database)).await {
+        Ok(Ok(schema)) => Json(schema).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExplainRequest {
+    sql: String,
+    #[serde(default)]
+    analyze: bool,
+}
+
+/// `POST /api/explain` with `{"sql": ..., "analyze": bool}`: the plan of the cell's last statement as text. With
+/// `analyze` the statement runs, in the notebook's session, and the plan has the time and rows of each operator.
+async fn explain(State(app): State<Arc<App>>, Json(request): Json<ExplainRequest>) -> Response {
+    let sql = request.sql;
+    let worker = app.clone();
+    let planned = {
+        let sql = sql.clone();
+        tokio::task::spawn_blocking(move || -> Result<String, Failure> {
+            let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
+            explore::explain(&worker.kernel, &statement, request.analyze)
+        })
+        .await
+    };
+    match planned {
+        Ok(Ok(plan)) => Json(serde_json::json!({ "plan": plan })).into_response(),
+        other => failure_response(other.map(|r| r.map(|_| ())), &sql),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    sql: String,
+    format: explore::Format,
+    /// the name to give the file, without its extension
+    name: Option<String>,
+}
+
+/// `POST /api/export` with `{"sql": ..., "format": "csv" | "parquet" | "json"}`: writes the whole result of the
+/// cell's last statement to a file (`COPY`, in the notebook's session) and answers with the link to fetch it from,
+/// once, within two minutes.
+async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>) -> Response {
+    let sql = request.sql;
+    let worker = app.clone();
+    let written = {
+        let sql = sql.clone();
+        let name = request.name.unwrap_or_else(|| "result".into());
+        tokio::task::spawn_blocking(move || -> Result<(String, u64), Failure> {
+            let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
+            worker.exports.export(&worker.kernel, &statement, request.format, &name)
+        })
+        .await
+    };
+    match written {
+        Ok(Ok((ticket, bytes))) => {
+            Json(serde_json::json!({ "url": format!("/download/{ticket}"), "bytes": bytes })).into_response()
+        }
+        other => failure_response(other.map(|r| r.map(|_| ())), &sql),
+    }
+}
+
+/// `GET /download/{ticket}`: an export's file, as an attachment; the ticket is good once.
+async fn download(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> Response {
+    let Some(found) = app.exports.take(&ticket) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "no such download: an export can be fetched once, within two minutes",
+        );
+    };
+    let file = match tokio::fs::File::open(&found.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cannot read the export: {e}"),
+            );
+        }
+    };
+    let length = file.metadata().await.map(|m| m.len()).ok();
+    // the open file keeps its bytes; where a file in use can't be removed, the folder goes when the server stops
+    let _ = std::fs::remove_file(&found.path);
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(found.format.mime()));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", found.filename)) {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    if let Some(length) = length {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    response
 }
 
 /// The rows of a page when the request doesn't say.
@@ -472,8 +643,19 @@ async fn cancel(State(app): State<Arc<App>>) -> StatusCode {
 fn page_response(read: Result<Result<Page, Failure>, tokio::task::JoinError>, sql: &str) -> Response {
     match read {
         Ok(Ok(page)) => arrow_response(&page),
+        other => failure_response(other.map(|r| r.map(|_| ())), sql),
+    }
+}
+
+/// The answer to a kernel job that failed (or, never used, one that didn't).
+fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, sql: &str) -> Response {
+    match done {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(Failure::Sql(e))) => sql_error(&e, sql),
-        Ok(Err(Failure::Gone)) => error(StatusCode::GONE, "this result was closed when another cell ran; run it again"),
+        Ok(Err(Failure::Gone)) => error(
+            StatusCode::GONE,
+            "this result was closed when another cell ran; run it again",
+        ),
         Ok(Err(Failure::Stopped)) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the kernel thread stopped"),
     }
 }
@@ -489,15 +671,24 @@ fn arrow_response(page: &Page) -> Response {
         writer.finish()
     })();
     if let Err(e) = written {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("cannot write the result as Arrow: {e}"));
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("cannot write the result as Arrow: {e}"),
+        );
     }
     let rows: usize = page.batches.iter().map(|b| b.num_rows()).sum();
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.apache.arrow.stream"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apache.arrow.stream"),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-result-id", HeaderValue::from(page.id));
-    headers.insert("x-done", HeaderValue::from_static(if page.done { "true" } else { "false" }));
+    headers.insert(
+        "x-done",
+        HeaderValue::from_static(if page.done { "true" } else { "false" }),
+    );
     headers.insert("x-rows", HeaderValue::from(rows));
     headers.insert("x-elapsed-ms", HeaderValue::from(page.elapsed.as_millis() as u64));
     response
@@ -520,10 +711,16 @@ fn sql_error(e: &pintail::Error, sql: &str) -> Response {
         body["position"] = l.offset.into();
         body["length"] = l.length.into();
     }
-    let status = if e.kind == pintail::ErrorKind::Interrupt { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+    let status = if e.kind == pintail::ErrorKind::Interrupt {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
     let mut response = (status, Json(body)).into_response();
     // an interrupted query is an answer, not a failure of the request: the page tells them apart by this header
-    response.headers_mut().insert("x-sql-error", HeaderValue::from_static("true"));
+    response
+        .headers_mut()
+        .insert("x-sql-error", HeaderValue::from_static("true"));
     response
 }
 
@@ -533,13 +730,21 @@ async fn asset(uri: Uri) -> Response {
     let path = if path.is_empty() { "index.html" } else { path };
     let found = assets::ASSETS.iter().find(|(name, _, _)| *name == path).or_else(|| {
         let last = path.rsplit('/').next().unwrap_or("");
-        if last.contains('.') { None } else { assets::ASSETS.iter().find(|(name, _, _)| *name == "index.html") }
+        if last.contains('.') {
+            None
+        } else {
+            assets::ASSETS.iter().find(|(name, _, _)| *name == "index.html")
+        }
     });
     let Some((name, mime, bytes)) = found else {
         return error(StatusCode::NOT_FOUND, "no such file");
     };
     // Vite names the files under assets/ by their content hash, so they never change; the page itself may
-    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = if name.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     ([(header::CONTENT_TYPE, *mime), (header::CACHE_CONTROL, cache)], *bytes).into_response()
 }
 
@@ -565,7 +770,12 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     } else {
         std::process::Command::new("xdg-open")
     };
-    command.arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
+    command
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(test)]
