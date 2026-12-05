@@ -244,6 +244,29 @@ pub struct Oidc {
     /// `[[users]]`; a user that is keeps its `databases`, whatever its token says.
     #[serde(default)]
     pub databases_claim: Option<String>,
+    /// How a Postgres client logs in with a token: as its password (the default; any client), or with SASL
+    /// `OAUTHBEARER` (libpq 18's `oauth_issuer` and `oauth_client_id`, which run the provider's device flow).
+    #[serde(default)]
+    pub postgres_auth: PostgresAuth,
+    /// The scopes an `OAUTHBEARER` client asks the provider for, apart by spaces.
+    #[serde(default = "default_scope")]
+    pub scope: String,
+}
+
+/// How a Postgres client of a user without a password logs in with a token (`[oidc] postgres_auth`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostgresAuth {
+    /// the token is sent as the password, in cleartext password authentication (inside TLS)
+    #[default]
+    Password,
+    /// SASL `OAUTHBEARER` (RFC 7628), as PostgreSQL 18's `oauth` method: the server tells the client its issuer,
+    /// and the client gets a token there
+    Oauthbearer,
+}
+
+fn default_scope() -> String {
+    "openid".into()
 }
 
 fn default_user_claim() -> String {

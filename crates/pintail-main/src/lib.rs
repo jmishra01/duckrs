@@ -116,6 +116,8 @@ pub struct DatabaseInstance {
     log_manager: pintail_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
+    /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
+    file_system: Arc<pintail_common::file_system::VirtualFileSystem>,
     /// `BufferManager::GetBufferPool`: the memory that `memory_limit` bounds, of all its connections and of
     /// the databases attached to it, which share it
     buffer_pool: Arc<storage::buffer_pool::BufferPool>,
@@ -379,6 +381,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
+            file_system: Arc::default(),
             // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
             buffer_pool: storage::buffer_pool::BufferPool::new(
                 pintail_core::execution::temporary::default_memory_limit(),
@@ -2407,6 +2410,16 @@ impl ClientContext {
             .unwrap_or_default()
     }
 
+    /// `PlanAsOfJoin`'s choice for each ASOF join of `plan`, before its bindings are resolved.
+    fn asof_plans(
+        &self,
+        plan: &pintail_core::planner::logical::LogicalOperator,
+    ) -> Vec<pintail_core::execution::asof_loop_join::AsOfPlan> {
+        let threshold = self.setting_text("asof_loop_join_threshold").parse().unwrap_or(64);
+        let force = self.setting_text("debug_asof_iejoin").eq_ignore_ascii_case("true");
+        pintail_core::execution::asof_loop_join::choose(plan, threshold, force)
+    }
+
     /// What `current_setting` and `getvariable` read.
     fn session_values(&self) -> Arc<SessionValues> {
         let (db, session) = (self.home.clone(), self.settings.clone());
@@ -4062,6 +4075,7 @@ impl ClientContext {
         // `FileSystem::GetHomeDirectory` of this connection
         pintail_core::execution::file_system::set_home_directory(Some(self.setting_text("home_directory")));
         pintail_core::execution::file_system::set_file_search_path(&self.setting_text("file_search_path"));
+        pintail_core::execution::file_system::set_file_system(Some(self.db.file_system.clone()));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
@@ -5654,7 +5668,9 @@ impl ClientContext {
         let estimate = estimate_plan(&plan);
         let logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintail_core::execution::join_filter::note_probe_estimates(&plan);
+        let asof_plans = self.asof_plans(&plan);
         resolve_column_bindings(&mut plan)?;
+        pintail_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintail_core::execution::check_plan(&plan)?;
         let physical_plan = create_plan(plan);
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
@@ -6630,7 +6646,9 @@ impl ClientContext {
             (plan.clone(), estimate)
         });
         pintail_core::execution::join_filter::note_probe_estimates(&plan);
+        let asof_plans = self.asof_plans(&plan);
         resolve_column_bindings(&mut plan)?;
+        pintail_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintail_core::execution::check_plan(&plan)?;
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());

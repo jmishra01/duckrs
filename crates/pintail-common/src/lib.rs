@@ -6,6 +6,7 @@ pub mod column_data;
 pub mod comparison;
 mod error;
 pub mod executor;
+pub mod file_system;
 mod fmt_float;
 pub mod geojson;
 pub mod geometry;

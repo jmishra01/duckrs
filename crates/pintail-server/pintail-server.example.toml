@@ -88,6 +88,9 @@ listen = "127.0.0.1:31337"
 # user_claim = "email"
 # leeway_secs = 60
 # databases_claim = "pintail_databases"  # lets a user not in [[users]] log in, to the databases its token lists
+# postgres_auth = "password"     # Postgres token logins: the token as the password (any client), or "oauthbearer":
+#                                # SASL OAUTHBEARER, as libpq 18's oauth_issuer/oauth_client_id (it runs the device flow)
+# scope = "openid"               # the scopes an OAUTHBEARER client asks the provider for
 
 # Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
 # server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.

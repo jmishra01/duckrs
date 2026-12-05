@@ -7,6 +7,7 @@
 //! the calling thread.
 
 pub mod art;
+pub mod asof_loop_join;
 pub mod copy_batch;
 pub mod csv;
 pub mod csv_sniffer;

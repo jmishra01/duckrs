@@ -592,6 +592,8 @@ pub(crate) mod tests {
             user_claim: "email".into(),
             leeway_secs: 30,
             databases_claim: None,
+            postgres_auth: Default::default(),
+            scope: "openid".into(),
         };
         (Verifier::new(&config).unwrap(), path)
     }

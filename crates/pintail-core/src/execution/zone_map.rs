@@ -1474,6 +1474,25 @@ impl Group<'_> {
                     Some(max) => max.data() == &pintail_common::value::ValueData::Bool(false),
                 })
             }
+            // `x IN (c1, c2, ..)` of a column: no row is any of the values, checked without making the comparisons,
+            // which a scan asks for each vector
+            BoundExprKind::Operator {
+                op: BoundOperator::In,
+                children,
+            } if children.len() > 1
+                && matches!(children[0].kind, BoundExprKind::Reference(_))
+                && children[0].return_type.id() != LogicalTypeId::Boolean
+                && children[1..]
+                    .iter()
+                    .all(|c| matches!(c.kind, BoundExprKind::Constant(_))) =>
+            {
+                children[1..].iter().all(|c| {
+                    let BoundExprKind::Constant(constant) = &c.kind else {
+                        unreachable!("checked")
+                    };
+                    self.comparison_fails(ComparisonOp::Equal, &children[0], constant)
+                })
+            }
             // an IN list as its comparisons
             BoundExprKind::Operator {
                 op: op @ (BoundOperator::In | BoundOperator::NotIn),
