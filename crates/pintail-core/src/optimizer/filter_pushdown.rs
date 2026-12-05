@@ -605,13 +605,6 @@ impl FilterPushdown {
                 JoinSide::Left => left.filters.push(f),
                 JoinSide::Right => right.filters.push(f),
                 JoinSide::Both => {
-                    // the filter stays on the join, so these only have to keep what it keeps
-                    if let Some(filter) = side_of_disjunction(&f.filter, &left_tables) {
-                        left.add_filter(filter);
-                    }
-                    if let Some(filter) = side_of_disjunction(&f.filter, &right_tables) {
-                        right.add_filter(filter);
-                    }
                     // an IN the rewriter makes a join of stays a filter above the join, not one of its conditions
                     if super::in_clause_rewriter::has_rewritable_in(&f.filter) {
                         above.push(f.filter);
@@ -1096,37 +1089,6 @@ fn replace_coalesce(expr: &mut BoundExpr, key_of: &impl Fn(&BoundExpr) -> Option
     for child in expr.children_mut() {
         replace_coalesce(child, key_of, key, with);
     }
-}
-
-fn side_of_disjunction(expr: &BoundExpr, side: &BTreeSet<usize>) -> Option<BoundExpr> {
-    let BoundExprKind::Conjunction { and: false, children } = &expr.kind else {
-        return None;
-    };
-    let mut alternatives = Vec::with_capacity(children.len());
-    for child in children {
-        let mut conjuncts = Vec::new();
-        split_conjuncts(child.clone(), &mut conjuncts);
-        conjuncts.retain(|conjunct| {
-            let mut tables = BTreeSet::new();
-            expression_tables(conjunct, &mut tables);
-            !tables.is_empty()
-                && tables.is_subset(side)
-                && !conjunct.is_volatile()
-                && !can_throw(conjunct)
-                && !contains_subquery(conjunct)
-        });
-        if conjuncts.is_empty() {
-            return None;
-        }
-        alternatives.push(conjunction_of(conjuncts));
-    }
-    Some(BoundExpr::new(
-        BoundExprKind::Conjunction {
-            and: false,
-            children: alternatives,
-        },
-        pintail_common::types::LogicalType::BOOLEAN,
-    ))
 }
 
 /// `FilterCombiner::GetComparedExpression`: the one side that is not constant of a comparison,

@@ -32,13 +32,24 @@ pub fn rewrite_plan(op: &mut LogicalOperator) {
         rewrite_plan(right);
     }
     // the expressions of RecursiveCte's recursive part are resolved already; the binder rewrote them
-    let is_filter = matches!(op.kind, LogicalOperatorKind::Filter { .. });
-    // each conjunct of a filter is a root of its own
     if let LogicalOperatorKind::Filter { expressions } = &mut op.kind {
+        // each conjunct of a filter is a root of its own; a rule can add conjuncts, which are
+        // roots too, so this repeats until splitting adds none
         split_predicates(expressions);
-    }
-    for expr in op.expressions_mut() {
-        rewrite_expression(expr, is_filter);
+        let mut visited = 0;
+        loop {
+            for expr in &mut expressions[visited..] {
+                rewrite_expression(expr, true);
+            }
+            visited = expressions.len();
+            if !split_appending(expressions) {
+                break;
+            }
+        }
+    } else {
+        for expr in op.expressions_mut() {
+            rewrite_expression(expr, false);
+        }
     }
     if let LogicalOperatorKind::Join { conditions, .. }
     | LogicalOperatorKind::DelimJoin { conditions, .. }
@@ -61,6 +72,29 @@ pub(crate) fn split_predicates(expressions: &mut Vec<BoundExpr>) {
         split_conjuncts(expr, &mut result);
     }
     *expressions = result;
+}
+
+/// `LogicalFilter::SplitPredicates` as C++ writes it: an AND keeps its first child in its place
+/// and appends the others, so the expressions already rewritten stay before the new ones. Says
+/// whether it split any.
+fn split_appending(expressions: &mut Vec<BoundExpr>) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while i < expressions.len() {
+        if let BoundExprKind::Conjunction { and: true, children } = &mut expressions[i].kind
+            && !children.is_empty()
+        {
+            found = true;
+            let mut children = std::mem::take(children).into_iter();
+            let first = children.next().expect("not empty");
+            expressions.extend(children);
+            expressions[i] = first;
+            // the first child may be an AND itself
+            continue;
+        }
+        i += 1;
+    }
+    found
 }
 
 pub(crate) fn split_conjuncts(expr: BoundExpr, result: &mut Vec<BoundExpr>) {

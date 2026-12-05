@@ -102,9 +102,29 @@ fn an_or_across_a_join_filters_each_side() {
         // NULL on one side of an alternative
         "SELECT count(*), sum(a.x), sum(b.y) FROM a JOIN b ON a.k = b.k WHERE (a.x IS NULL AND b.y > 20) OR (a.x = b.y AND a.s = 'n2')",
         "SELECT count(*), sum(a.x), sum(b.y) FROM a LEFT JOIN b ON a.k = b.k AND ((a.x < 5 AND b.y < 5) OR (a.x > 30 AND b.y > 25))",
+        // two columns of a side in each alternative
+        "SELECT count(*), sum(a.x), sum(b.y) FROM a, b WHERE a.k = b.k AND \
+         ((a.s = 'n1' AND b.t = 'm2' AND a.x < 10) OR (a.s = 'n3' AND b.y < 5 AND a.x > 30))",
     ] {
         assert_eq!(rows(&mut actual, query), rows(&mut expected, query), "{query}");
     }
+}
+
+/// The OR a side gets is a filter of its own, which `PredicateFactoringRule` splits per column,
+/// so each column's OR goes into the scan, as in C++.
+#[test]
+fn an_or_across_a_join_filters_the_scan_per_column() {
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("CREATE TABLE a AS SELECT i % 500 AS k, i % 40 AS x, 'n' || (i % 6) AS s FROM range(3000) r(i)")
+        .unwrap();
+    c.query("CREATE TABLE b AS SELECT i % 700 AS k, i % 30 AS y, 'm' || (i % 4) AS t FROM range(2000) r(i)")
+        .unwrap();
+    let query = "SELECT count(*) FROM a, b WHERE a.k = b.k AND \
+                 ((a.s = 'n1' AND b.t = 'm2' AND a.x < 10) OR (a.s = 'n3' AND b.y < 5 AND a.x > 30))";
+    let plan = rows(&mut c, &format!("EXPLAIN {query}")).concat().concat();
+    assert!(plan.contains("s IN ('n1', 'n3')"), "{plan}");
+    assert!(plan.contains("(x < 10) OR (x > 30)"), "{plan}");
 }
 
 /// Join order adds the equalities that follow from others (`a.k = b.k AND a.k = c.k` gives
