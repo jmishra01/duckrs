@@ -32,6 +32,7 @@ use futures::Sink;
 use metrics::{Metrics, QueryOutcome, Refusal};
 use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
+use pgwire::api::auth::sasl::oauth::{Oauth, OauthValidator, ValidatorModuleResult};
 use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
 use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler};
 use pgwire::api::cancel::CancelHandler;
@@ -748,7 +749,11 @@ fn login_user(server: &Server, login: &LoginInfo, fail: impl Fn() -> PgWireError
 
 /// Whether `user` may open the database `login` asks for.
 fn may_open(user: &config::User, login: &LoginInfo) -> PgWireResult<()> {
-    let database = login.database().unwrap_or(&user.name);
+    may_open_database(user, login.database().unwrap_or(&user.name))
+}
+
+/// Whether `user` may open `database`.
+fn may_open_database(user: &config::User, database: &str) -> PgWireResult<()> {
     if !config::valid_database_name(database) {
         return Err(encode::server_error(
             "3D000",
@@ -783,6 +788,75 @@ impl AuthSource for Users {
     }
 }
 
+/// The user `token` logs in as user `name` of a Postgres login, and its identity; refused (`28P01`, saying why) when
+/// the token isn't taken or is another user's.
+async fn check_token(
+    server: &Server,
+    verifier: &oidc::Verifier,
+    token: &str,
+    name: &str,
+) -> PgWireResult<(oidc::Identity, config::User)> {
+    let refused = |reason: &str| {
+        encode::server_error(
+            "28P01",
+            format!("token authentication failed for user \"{name}\": {reason}"),
+        )
+    };
+    let identity = verifier
+        .identity_waiting(token)
+        .await
+        .map_err(|reason| refused(&reason))?;
+    if identity.name != name {
+        return Err(refused(&format!("the token is {:?}'s", identity.name)));
+    }
+    let user = server.token_user(&identity).ok_or_else(|| refused("no such user"))?;
+    Ok((identity, user))
+}
+
+/// The `OAUTHBEARER` logins of `[oidc] postgres_auth = "oauthbearer"` (PostgreSQL 18's `oauth` method): pgwire runs
+/// the SASL exchange (a client without a token is told the issuer, gets one there, and connects again), and this
+/// checks the token the client sends, as [`Tokens`] checks one sent as a password.
+#[derive(Debug)]
+struct BearerTokens {
+    server: Arc<Server>,
+    /// the database the connection's startup message asks for (the user's name when it names none)
+    database: Arc<Mutex<String>>,
+    /// when the connection's session ends: when its token stops being taken (seconds since the Unix epoch)
+    expires: Arc<std::sync::atomic::AtomicU64>,
+    /// set when the token logs in a user `[[users]]` lacks, by its `databases_claim`
+    by_claim: Arc<AtomicBool>,
+    /// set once a token was checked: a login that fails before has sent none, as a client's first, discovery round
+    /// does (it asks where to get a token), and is no failed login
+    checked: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl OauthValidator for BearerTokens {
+    async fn validate(
+        &self,
+        token: &str,
+        username: &str,
+        _issuer: &str,
+        _scopes: &str,
+    ) -> PgWireResult<ValidatorModuleResult> {
+        self.checked.store(true, Ordering::Relaxed);
+        let Some(verifier) = &self.server.oidc else {
+            return Err(encode::server_error("28P01", "the server takes no tokens"));
+        };
+        let (identity, user) = check_token(&self.server, verifier, token, username).await?;
+        let listed = self.server.user(username).is_some();
+        let database = lock(&self.database).clone();
+        may_open_database(&user, &database)?;
+        self.expires.store(identity.expires.max(1), Ordering::Relaxed);
+        self.by_claim.store(!listed, Ordering::Relaxed);
+        Ok(ValidatorModuleResult {
+            authorized: true,
+            authn_id: Some(identity.name),
+            metadata: None,
+        })
+    }
+}
+
 /// The token logins of `[oidc]` over the Postgres protocol, for a user without a password: the client sends its JWT
 /// as its password (cleartext, inside TLS), and the token's claim must name the user it logs in as.
 #[derive(Debug)]
@@ -814,18 +888,8 @@ impl AuthSource for Tokens {
             .as_ref()
             .ok_or_else(|| refused("the server takes no tokens"))?;
         let token = std::str::from_utf8(presented).map_err(|_| refused("not a JWT"))?;
-        let identity = verifier
-            .identity_waiting(token.trim())
-            .await
-            .map_err(|reason| refused(&reason))?;
-        if identity.name != name {
-            return Err(refused(&format!("the token is {:?}'s", identity.name)));
-        }
+        let (identity, user) = check_token(&self.server, verifier, token.trim(), name).await?;
         let listed = self.server.user(name).is_some();
-        let user = self
-            .server
-            .token_user(&identity)
-            .ok_or_else(|| refused("no such user"))?;
         may_open(&user, login)?;
         self.expires.store(identity.expires.max(1), Ordering::Relaxed);
         self.by_claim.store(!listed, Ordering::Relaxed);
@@ -870,6 +934,25 @@ impl PgWireServerHandlers for Handlers {
             let _ = scram.configure_certificate(certificates);
         }
         let parameters = Arc::new(parameters);
+        let oauth_database = Arc::new(Mutex::new(String::new()));
+        let oauth_checked = Arc::new(AtomicBool::new(false));
+        let oauth = self
+            .server
+            .config
+            .oidc
+            .as_ref()
+            .filter(|oidc| oidc.postgres_auth == config::PostgresAuth::Oauthbearer)
+            .map(|oidc| {
+                let validator = BearerTokens {
+                    server: self.server.clone(),
+                    database: oauth_database.clone(),
+                    expires: self.session.token_expiry(),
+                    by_claim: self.session.by_claim(),
+                    checked: oauth_checked.clone(),
+                };
+                let oauth = Oauth::new(oidc.issuer.clone(), oidc.scope.clone(), Arc::new(validator));
+                SASLAuthStartupHandler::new(parameters.clone()).with_oauth(oauth)
+            });
         Arc::new(Startup {
             server: self.server.clone(),
             session: self.session.clone(),
@@ -883,6 +966,9 @@ impl PgWireServerHandlers for Handlers {
                 parameters,
             ),
             by_token: AtomicBool::new(false),
+            oauth,
+            oauth_database,
+            oauth_checked,
         })
     }
 
@@ -905,6 +991,12 @@ struct Startup {
     token: CleartextPasswordAuthStartupHandler<Tokens, Arc<DefaultServerParameterProvider>>,
     /// whether this connection's user logs in with a token: chosen at its startup message, from the user it names
     by_token: AtomicBool,
+    /// the `OAUTHBEARER` login of token users, in place of `token`, with `[oidc] postgres_auth = "oauthbearer"`
+    oauth: Option<SASLAuthStartupHandler<DefaultServerParameterProvider>>,
+    /// the database the startup message asks for, for the `OAUTHBEARER` login to check
+    oauth_database: Arc<Mutex<String>>,
+    /// whether the `OAUTHBEARER` login checked a token, which a discovery round doesn't send
+    oauth_checked: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -982,6 +1074,7 @@ impl StartupHandler for Startup {
                 .map(String::as_str)
                 .or(user)
                 .unwrap_or("");
+            *lock(&self.oauth_database) = database.to_string();
             match self.server.tenant_connection(database) {
                 Ok(Some(permit)) => self.session.hold_connection(permit),
                 Ok(None) => {}
@@ -1004,7 +1097,10 @@ impl StartupHandler for Startup {
         }
         // an unknown user, a database the user may not open, or a wrong password
         let was_ready = matches!(client.state(), PgWireConnectionState::ReadyForQuery);
-        let result = if self.by_token.load(Ordering::Relaxed) {
+        let by_token = self.by_token.load(Ordering::Relaxed);
+        let result = if by_token && let Some(oauth) = &self.oauth {
+            oauth.on_startup(client, message).await
+        } else if by_token {
             self.token.on_startup(client, message).await
         } else {
             self.sasl.on_startup(client, message).await
@@ -1014,6 +1110,13 @@ impl StartupHandler for Startup {
         let database = metadata.get("database").map(String::as_str).or(user);
         let client_address = address.to_string();
         match &result {
+            // an OAUTHBEARER client without a token asked where to get one: it connects again with one
+            Err(_) if by_token && self.oauth.is_some() && !self.oauth_checked.load(Ordering::Relaxed) => {
+                tracing::debug!(
+                    target: "pintail_server::login",
+                    client = %address, user = user.unwrap_or(""), "OAUTHBEARER discovery: told the client the issuer"
+                );
+            }
             Err(error) => {
                 tracing::warn!(
                     target: "pintail_server::login",

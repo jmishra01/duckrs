@@ -1728,6 +1728,8 @@ async fn a_user_without_a_password_logs_in_with_a_jwt() {
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: None,
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     for name in ["carol@example.com", "dave@example.com"] {
         config.users.push(User {
@@ -1855,6 +1857,8 @@ async fn a_token_lists_the_databases_of_a_user_the_configuration_lacks() {
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: Some("pintail_databases".into()),
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -1931,6 +1935,8 @@ async fn a_session_ends_when_its_token_expires() {
         user_claim: "email".into(),
         leeway_secs: 0,
         databases_claim: None,
+        postgres_auth: Default::default(),
+        scope: "openid".into(),
     });
     config.users.push(User {
         name: "carol@example.com".into(),
@@ -2256,4 +2262,185 @@ async fn the_audit_file_is_reopened_after_it_is_renamed() {
     // a server without [audit] has none to reopen
     let (plain, _) = start_server(test_config()).await;
     assert!(!plain.reopen_audit().unwrap());
+}
+
+/// A Postgres client that speaks the protocol itself, for SASL `OAUTHBEARER`, which tokio-postgres lacks: the
+/// messages the server sends, as their type byte and body.
+#[derive(Debug)]
+struct Wire(tokio::net::TcpStream);
+
+impl Wire {
+    async fn connect(address: SocketAddr, user: &str, database: &str) -> Wire {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut body = 196_608i32.to_be_bytes().to_vec();
+        for (key, value) in [("user", user), ("database", database)] {
+            body.extend_from_slice(key.as_bytes());
+            body.push(0);
+            body.extend_from_slice(value.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut message = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        message.extend_from_slice(&body);
+        stream.write_all(&message).await.unwrap();
+        Wire(stream)
+    }
+
+    async fn send(&mut self, kind: u8, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mut message = vec![kind];
+        message.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        message.extend_from_slice(body);
+        self.0.write_all(&message).await.unwrap();
+    }
+
+    /// The next message: its type and body.
+    async fn receive(&mut self) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let kind = self.0.read_u8().await.unwrap();
+        let length = self.0.read_i32().await.unwrap() as usize;
+        let mut body = vec![0; length - 4];
+        self.0.read_exact(&mut body).await.unwrap();
+        (kind, body)
+    }
+
+    /// The SASL initial response of `OAUTHBEARER` with `auth`: `Bearer <token>`, or empty to ask for the issuer.
+    async fn oauthbearer(&mut self, auth: &str) {
+        let data = format!("n,,\x01auth={auth}\x01\x01");
+        let mut body = b"OAUTHBEARER\0".to_vec();
+        body.extend_from_slice(&(data.len() as i32).to_be_bytes());
+        body.extend_from_slice(data.as_bytes());
+        self.send(b'p', &body).await;
+    }
+
+    /// The text of an `ErrorResponse` body: its message field.
+    fn error_message(body: &[u8]) -> String {
+        body.split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(b"M"))
+            .map(|message| String::from_utf8_lossy(message).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Logs in with `token` after the server offered `OAUTHBEARER`: Ok once the server is ready for a query, or the
+    /// error's message.
+    async fn log_in(address: SocketAddr, user: &str, database: &str, token: &str) -> Result<Wire, String> {
+        let mut wire = Wire::connect(address, user, database).await;
+        let (kind, body) = wire.receive().await;
+        if kind == b'E' {
+            return Err(Wire::error_message(&body));
+        }
+        assert_eq!(
+            (kind, &body[..4]),
+            (b'R', &10i32.to_be_bytes()[..]),
+            "AuthenticationSASL"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("OAUTHBEARER"));
+        wire.oauthbearer(&format!("Bearer {token}")).await;
+        loop {
+            match wire.receive().await {
+                (b'E', body) => return Err(Wire::error_message(&body)),
+                (b'Z', _) => return Ok(wire),
+                _ => {}
+            }
+        }
+    }
+
+    /// The text of the one value `sql` returns.
+    async fn value(&mut self, sql: &str) -> Result<String, String> {
+        let mut query = sql.as_bytes().to_vec();
+        query.push(0);
+        self.send(b'Q', &query).await;
+        let mut value = None;
+        loop {
+            match self.receive().await {
+                (b'D', body) => {
+                    let length = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                    value = Some(String::from_utf8_lossy(&body[6..6 + length]).into_owned());
+                }
+                (b'E', body) => return Err(Wire::error_message(&body)),
+                (b'Z', _) => return value.ok_or_else(|| "no row".to_string()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// With `[oidc] postgres_auth = "oauthbearer"`, a user without a password logs in with SASL `OAUTHBEARER`, as
+/// libpq 18's `oauth_issuer` does: a client without a token is told where to get one (and that round is no failed
+/// login), and one with a token logs in as the token's user, to a database it may open.
+#[tokio::test]
+async fn token_users_log_in_with_oauthbearer() {
+    let (key, jwks) = es256_key();
+    let dir = TempDir::new("pg-oauthbearer");
+    let jwks_path = dir.0.join("jwks.json");
+    std::fs::write(&jwks_path, jwks).unwrap();
+    let mut config = test_config();
+    config.limits.max_failed_logins = 2;
+    config.oidc = Some(pintail_server::config::Oidc {
+        issuer: "https://id.example".into(),
+        audience: "pintail".into(),
+        jwks_path: Some(jwks_path),
+        jwks_uri: None,
+        jwks_ca_path: None,
+        jwks_refresh_secs: 300,
+        user_claim: "email".into(),
+        leeway_secs: 0,
+        databases_claim: None,
+        postgres_auth: pintail_server::config::PostgresAuth::Oauthbearer,
+        scope: "openid email".into(),
+    });
+    config.users.push(User {
+        name: "carol@example.com".into(),
+        salt: String::new(),
+        salted_password: String::new(),
+        databases: vec!["sales".into()],
+    });
+    let address = start_with(config).await;
+    let carol = "carol@example.com";
+
+    // discovery, as libpq does it before it has a token: three times, past max_failed_logins, without a lockout
+    for _ in 0..3 {
+        let mut wire = Wire::connect(address, carol, "sales").await;
+        assert_eq!(wire.receive().await.0, b'R');
+        wire.oauthbearer("").await;
+        let (kind, body) = wire.receive().await;
+        assert_eq!(
+            (kind, &body[..4]),
+            (b'R', &11i32.to_be_bytes()[..]),
+            "AuthenticationSASLContinue"
+        );
+        let error: serde_json::Value = serde_json::from_slice(&body[4..]).unwrap();
+        assert_eq!(
+            (&error["status"], &error["openid-configuration"], &error["scope"]),
+            (
+                &"invalid_token".into(),
+                &"https://id.example/.well-known/openid-configuration".into(),
+                &"openid email".into()
+            )
+        );
+        wire.send(b'p', b"\x01").await;
+        assert_eq!(wire.receive().await.0, b'E');
+    }
+
+    let mut session = Wire::log_in(address, carol, "sales", &jwt(&key, carol, 300))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(session.value("SELECT 40 + 2").await.unwrap(), "42");
+    let other = Wire::log_in(address, carol, "hr", &jwt(&key, carol, 300))
+        .await
+        .unwrap_err();
+    assert!(other.contains("permission denied for database"), "{other}");
+    let theirs = Wire::log_in(address, carol, "sales", &jwt(&key, "dave@example.com", 300))
+        .await
+        .unwrap_err();
+    assert!(theirs.contains("the token is"), "{theirs}");
+    // two failed logins: the address is locked out now, as with any login
+    let locked = Wire::log_in(address, carol, "sales", &jwt(&key, carol, 300)).await;
+    assert!(locked.is_err());
+    // a user with a password still logs in with SCRAM
+    assert!(
+        connect_as(address, "alice", PASSWORD, "sales").await.is_err(),
+        "locked out too"
+    );
 }
