@@ -231,3 +231,23 @@ fn binary_str_fallible_skips_nulls_and_stops_at_an_error() {
     assert_eq!(constant.vector_type(), VectorType::Constant);
     assert_eq!(constant.get_value(0), Value::bigint(4));
 }
+
+/// `unary_pure` of a dictionary vector, with fewer entries than rows and with more: each row gets `f` of its value,
+/// and a NULL entry stays NULL.
+#[test]
+fn unary_pure_of_small_and_large_dictionaries() {
+    for entries in [3usize, 5000] {
+        let values: Vec<Option<i32>> = (0..entries).map(|i| (i % 7 != 3).then_some(i as i32)).collect();
+        let rows = 2048usize;
+        let selection: Vec<u32> = (0..rows).map(|row| ((row * 31) % entries.min(rows)) as u32).collect();
+        let mut input = ints(&values);
+        input.slice(&SelectionVector::from_vec(selection.clone()), rows);
+        let mut result = Vector::new(LogicalType::INTEGER, rows);
+        unary_pure::<i32, i32>(&input, &mut result, rows, |x| x * 2 + 1);
+        let expected: Vec<Option<i32>> = selection
+            .iter()
+            .map(|&entry| values[entry as usize].map(|x| x * 2 + 1))
+            .collect();
+        assert_eq!(read_ints(&result, rows), expected, "{entries} entries");
+    }
+}
