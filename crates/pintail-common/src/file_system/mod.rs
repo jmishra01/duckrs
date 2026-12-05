@@ -53,6 +53,15 @@ impl OpenFlags {
     };
 }
 
+/// `FileMetadata`: what `Stats` gives of a path without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStats {
+    pub size: u64,
+    /// microseconds since the epoch, if the file system knows it
+    pub last_modified: Option<i64>,
+    pub is_directory: bool,
+}
+
 /// `FileOpener`: the state of the client whose statement opens a file.
 pub trait FileOpener {
     /// `TryGetCurrentSetting`: the setting's value for the client, if it has one.
@@ -121,6 +130,9 @@ pub trait FileSystem: Send + Sync {
     /// `DirectoryExists`.
     fn directory_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool>;
 
+    /// `GetStatsIfExists`: the size and time of the file or directory at `path`, or `None` if there is none.
+    fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>>;
+
     /// `IsPipe`.
     fn is_pipe(&self, _path: &str, _opener: &dyn FileOpener) -> Result<bool> {
         Ok(false)
@@ -177,6 +189,14 @@ pub fn glob_match(name: &[u8], pattern: &[u8]) -> bool {
 /// `FileSystem::IsRemoteFile`, by the scheme of the path.
 pub fn is_remote(path: &str) -> bool {
     path.contains("://")
+}
+
+/// A time of the file system, in microseconds since the epoch.
+pub(crate) fn epoch_micros(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_micros()).ok(),
+        Err(before) => i64::try_from(before.duration().as_micros()).ok().map(|m| -m),
+    }
 }
 
 fn io_error(message: String) -> Error {

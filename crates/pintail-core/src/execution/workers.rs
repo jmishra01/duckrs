@@ -30,10 +30,12 @@ fn pool() -> &'static rayon::ThreadPool {
 }
 
 /// Runs `work` on one of the threads, where rayon's parallel calls in it use them all.
-/// What a task carries from the thread that starts it: the time zone of the statement (ICU).
+/// What a task carries from the thread that starts it: the time zone of the statement (ICU) and the file system of
+/// its database.
 fn carried<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let zone = crate::function::icu::current();
-    move || crate::function::icu::with_zone(zone, work)
+    let file_system = crate::execution::file_system::current_file_system();
+    move || crate::execution::file_system::with_file_system(file_system, || crate::function::icu::with_zone(zone, work))
 }
 
 pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {

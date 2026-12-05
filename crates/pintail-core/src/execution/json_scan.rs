@@ -955,7 +955,7 @@ impl PhysicalOperator for PhysicalJsonScan {
             if matches!(scan.compression.for_path(path), Compression::Gzip | Compression::Zstd) {
                 return None;
             }
-            total += std::fs::metadata(super::file_system::expand_path(path)).ok()?.len();
+            total += super::file_system::file_size(&super::file_system::expand_path(path))?;
         }
         if total < 2 * PARALLEL_PART_BYTES as u64 || total > PARALLEL_MAX_BYTES {
             return None;
@@ -1038,7 +1038,7 @@ impl PhysicalOperator for PhysicalJsonScan {
             if state.records.is_none() && state.lines.is_none() {
                 state.data = read_file(path, scan.compression)?;
                 // the buffers read all of the file
-                let bytes = std::fs::metadata(path).map_or(state.data.len() as u64, |m| m.len());
+                let bytes = super::file_system::file_size(path).unwrap_or(state.data.len() as u64);
                 if let Some(profiler) = super::profiler::current() {
                     profiler.add_bytes_scanned(self, bytes);
                 }

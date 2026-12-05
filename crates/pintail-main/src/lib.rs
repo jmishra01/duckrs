@@ -4075,6 +4075,13 @@ impl ClientContext {
         // `FileSystem::GetHomeDirectory` of this connection
         pintail_core::execution::file_system::set_home_directory(Some(self.setting_text("home_directory")));
         pintail_core::execution::file_system::set_file_search_path(&self.setting_text("file_search_path"));
+        // `VirtualFileSystem::SetDisabledFileSystems`: the setting only ever grows, so this takes what it says now
+        self.db.file_system.set_disabled(
+            self.setting_text("disabled_filesystems")
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+        );
         pintail_core::execution::file_system::set_file_system(Some(self.db.file_system.clone()));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {

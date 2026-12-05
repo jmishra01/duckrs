@@ -3,7 +3,7 @@
 //
 //! `LocalFileSystem`: the files of the local disk.
 
-use super::{FileHandle, FileOpener, FileSystem, OpenFlags, glob_match, has_glob, io_error};
+use super::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags, epoch_micros, glob_match, has_glob, io_error};
 use crate::Result;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -89,10 +89,7 @@ impl FileHandle for LocalFile {
                 self.path
             ))
         })?;
-        Ok(match modified.duration_since(std::time::UNIX_EPOCH) {
-            Ok(after) => i64::try_from(after.as_micros()).ok(),
-            Err(before) => i64::try_from(before.duration().as_micros()).ok().map(|m| -m),
-        })
+        Ok(epoch_micros(modified))
     }
 
     fn sync(&self) -> Result<()> {
@@ -234,6 +231,17 @@ impl FileSystem for LocalFileSystem {
         Ok(Path::new(path).is_dir())
     }
 
+    fn stats(&self, path: &str, _opener: &dyn FileOpener) -> Result<Option<FileStats>> {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Ok(None);
+        };
+        Ok(Some(FileStats {
+            size: metadata.len(),
+            last_modified: metadata.modified().ok().and_then(epoch_micros),
+            is_directory: metadata.is_dir(),
+        }))
+    }
+
     fn is_pipe(&self, path: &str, _opener: &dyn FileOpener) -> Result<bool> {
         #[cfg(unix)]
         {
@@ -333,6 +341,11 @@ mod tests {
         assert!(fs.file_exists(&format!("{dir}/x.csv"), &NoOpener).unwrap());
         assert!(!fs.file_exists(&format!("{dir}/a"), &NoOpener).unwrap());
         assert!(fs.directory_exists(&format!("{dir}/a"), &NoOpener).unwrap());
+        let stats = fs.stats(&format!("{dir}/x.csv"), &NoOpener).unwrap().unwrap();
+        assert_eq!((stats.size, stats.is_directory), (0, false));
+        assert!(stats.last_modified.is_some());
+        assert!(fs.stats(&format!("{dir}/a"), &NoOpener).unwrap().unwrap().is_directory);
+        assert_eq!(fs.stats(&format!("{dir}/none"), &NoOpener).unwrap(), None);
         fs.create_directory(&format!("{dir}/c"), &NoOpener).unwrap();
         fs.create_directory(&format!("{dir}/c"), &NoOpener).unwrap();
         fs.remove_file(&format!("{dir}/y.tsv"), &NoOpener).unwrap();

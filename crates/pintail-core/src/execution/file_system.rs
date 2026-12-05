@@ -7,7 +7,8 @@
 //! (docs/OBJECT_STORAGE_DESIGN.md), and a file compressed in a way nothing here reads fails instead of reading as
 //! garbage.
 
-use pintail_common::file_system::{FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
+pub use pintail_common::file_system::FileStats;
+use pintail_common::file_system::{FileHandle, FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
 pub use pintail_common::file_system::{glob_match, has_glob};
 use pintail_common::{Error, ErrorKind, Result};
 use std::sync::{Arc, OnceLock};
@@ -20,6 +21,117 @@ thread_local! {
 /// Sets the file system of this thread, for the statement that starts: that of its database.
 pub fn set_file_system(file_system: Option<Arc<VirtualFileSystem>>) {
     FILE_SYSTEM.with(|current| *current.borrow_mut() = file_system);
+}
+
+/// The file system this thread was given, if any: what a task this thread starts on another thread carries there.
+pub fn current_file_system() -> Option<Arc<VirtualFileSystem>> {
+    FILE_SYSTEM.with(|current| current.borrow().clone())
+}
+
+/// Runs `f` with `file_system` the file system of this thread, as the thread that started the work had it.
+pub fn with_file_system<T>(file_system: Option<Arc<VirtualFileSystem>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<VirtualFileSystem>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FILE_SYSTEM.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(FILE_SYSTEM.with(|current| current.replace(file_system)));
+    f()
+}
+
+/// A file opened for reading through the statement's file system, read as a stream (`Read` and `Seek`, each reader
+/// with a position of its own) or at offsets. Clones share the open file.
+#[derive(Clone)]
+pub struct FileReader {
+    handle: Arc<dyn FileHandle>,
+    size: u64,
+    position: u64,
+}
+
+impl std::fmt::Debug for FileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileReader")
+            .field("path", &self.handle.path())
+            .field("size", &self.size)
+            .field("position", &self.position)
+            .finish()
+    }
+}
+
+impl FileReader {
+    /// `OpenFile` with `FILE_FLAGS_READ`; the error is C++'s "Cannot open file".
+    pub fn open(path: &str) -> Result<Self> {
+        let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &NoOpener)?);
+        let size = handle.size()?;
+        Ok(Self {
+            handle,
+            size,
+            position: 0,
+        })
+    }
+
+    /// The size of the file when it was opened.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn path(&self) -> &str {
+        self.handle.path()
+    }
+
+    /// `GetLastModifiedTime`, in microseconds since the epoch.
+    pub fn last_modified(&self) -> Option<i64> {
+        self.handle.last_modified().ok().flatten()
+    }
+
+    /// Fills `buffer` from `offset`; a file that ends first is the error of `read_exact`.
+    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let read = self.handle.read_at(buffer, offset).map_err(std::io::Error::other)?;
+        if read < buffer.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Read for FileReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self
+            .handle
+            .read_at(buffer, self.position)
+            .map_err(std::io::Error::other)?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl std::io::Seek for FileReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            std::io::SeekFrom::Start(offset) => Some(offset),
+            std::io::SeekFrom::End(delta) => self.size.checked_add_signed(delta),
+            std::io::SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+        };
+        let Some(position) = position else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            ));
+        };
+        self.position = position;
+        Ok(position)
+    }
+}
+
+/// `GetStatsIfExists` of the statement's file system: the size and time of what is at `path`, if anything is.
+pub fn file_stats(path: &str) -> Option<FileStats> {
+    file_system().stats(path, &NoOpener).ok().flatten()
+}
+
+/// The size of what is at `path`, if anything is (a pipe's is 0).
+pub fn file_size(path: &str) -> Option<u64> {
+    file_stats(path).map(|stats| stats.size)
 }
 
 /// `FileSystem::GetFileSystem`: the file system of the statement this thread runs, or, on a thread that runs
@@ -215,7 +327,7 @@ pub fn plain_file_size(path: &str, compression: Compression) -> Option<u64> {
     if !is_file(&path) {
         return None;
     }
-    file_system().open(&path, OpenFlags::READ, &NoOpener).ok()?.size().ok()
+    file_size(&path)
 }
 
 /// Bytes `start..start + len` of the file at `path`, or as many of them as it has.

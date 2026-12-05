@@ -9,12 +9,12 @@
 //! fetched is read when the page reader first reaches it, so the payload of a row group whose filter columns
 //! match nothing is never read.
 
+use crate::execution::file_system::FileReader as File;
 use crate::storage::external_file_cache::{CachedFile, ExternalFileCache};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use parquet::file::reader::{ChunkReader, Length};
 use pintail_common::{Error, ErrorKind, Result};
-use std::fs::File;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
@@ -184,8 +184,7 @@ impl ScanHandle {
     fn open(path: &str, logger: Option<Arc<crate::logging::LogTarget>>) -> Result<Self> {
         let delay = crate::execution::file_system::local_delay();
         crate::execution::file_system::apply_local_delay(delay);
-        let file =
-            File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        let file = File::open(path)?;
         crate::logging::log_file_system_to(logger.as_ref(), path, "OPEN", None);
         Ok(Self {
             file,
@@ -580,25 +579,8 @@ fn read_range(file: &File, path: &str, location: u64, size: u64) -> Result<Bytes
     Ok(Bytes::from(data))
 }
 
-#[cfg(unix)]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    while !buffer.is_empty() {
-        match std::os::windows::fs::FileExt::seek_read(file, buffer, offset) {
-            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buffer = &mut buffer[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    file.read_exact_at(buffer, offset)
 }
 
 /// `x > 0`, false for NaN too.
@@ -636,7 +618,7 @@ impl PrefetchFile {
     pub fn open(path: &str) -> Result<Self> {
         let logger = crate::logging::current_file_logger();
         let file = ScanHandle::open(path, logger.clone())?;
-        let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut len = file.size();
         let file = Arc::new(file);
         let mut heads = ReadAhead::new(path, Arc::clone(&file), len, logger);
         // `CachingFileSystem::OpenFile`: the instance's cache, of the statement or of the query's pool
@@ -669,7 +651,7 @@ impl PrefetchFile {
     /// The file at `path` read neither through the cache nor logged: for what the profiler counts.
     pub fn open_unlogged(path: &str) -> Result<Self> {
         let file = ScanHandle::open(path, None)?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let len = file.size();
         let file = Arc::new(file);
         Ok(Self {
             heads: Arc::new(Mutex::new(ReadAhead::new(path, Arc::clone(&file), len, None))),
@@ -825,6 +807,30 @@ impl Read for PrefetchRead {
         self.buffer = self.buffer.slice(n..);
         self.pos += n as u64;
         Ok(n)
+    }
+}
+
+/// The `parquet` crate reads a footer, a bloom filter or a page index from a file opened through the statement's file
+/// system as it reads one from a `std::fs::File`.
+impl Length for File {
+    fn len(&self) -> u64 {
+        self.size()
+    }
+}
+
+impl ChunkReader for File {
+    type T = File;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let mut reader = self.clone();
+        std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(start))?;
+        Ok(reader)
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let mut data = vec![0u8; length];
+        self.read_exact_at(&mut data, start)?;
+        Ok(Bytes::from(data))
     }
 }
 
