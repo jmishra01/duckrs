@@ -49,6 +49,8 @@ pub enum Refusal {
     NoTls,
     /// `limits.max_connections` sessions were running
     TooMany,
+    /// its address failed `limits.max_failed_logins` logins in the window
+    FailedLogins,
 }
 
 /// The server's counters. Gauges that the semaphores already know (sessions, running queries) are read from them
@@ -58,6 +60,7 @@ pub struct Metrics {
     connections: AtomicU64,
     refused_no_tls: AtomicU64,
     refused_too_many: AtomicU64,
+    refused_failed_logins: AtomicU64,
     queued: AtomicI64,
     outcomes: [AtomicU64; 4],
     /// per bucket of `DURATION_BUCKETS`, then the rest
@@ -123,6 +126,7 @@ impl Metrics {
         match why {
             Refusal::NoTls => &self.refused_no_tls,
             Refusal::TooMany => &self.refused_too_many,
+            Refusal::FailedLogins => &self.refused_failed_logins,
         }
         .fetch_add(1, Ordering::Relaxed);
     }
@@ -194,6 +198,10 @@ impl Metrics {
                 (
                     "{reason=\"max_connections\"}".into(),
                     load(&self.refused_too_many).to_string(),
+                ),
+                (
+                    "{reason=\"failed_logins\"}".into(),
+                    load(&self.refused_failed_logins).to_string(),
                 ),
             ],
         );

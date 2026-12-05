@@ -17,6 +17,7 @@ mod flight_service;
 mod flight_session_options;
 mod flight_sql_info;
 pub mod http;
+mod lockout;
 pub mod metrics;
 mod oidc;
 mod pgtypes;
@@ -86,6 +87,8 @@ pub struct Server {
     tenants: HashMap<String, TenantSlots>,
     /// the users who may log in: `config.users` until [`Server::reload_users`] takes others
     users: std::sync::RwLock<Arc<[config::User]>>,
+    /// the failed logins of each client address, if `limits.max_failed_logins` refuses some
+    lockout: Option<lockout::Lockout>,
 }
 
 /// A permit per session and per running query of one database, as many as its `[tenants]` quotas, and its storage
@@ -195,6 +198,10 @@ impl Server {
             background: std::sync::Once::new(),
             tenants,
             users: std::sync::RwLock::new(config.users.clone().into()),
+            lockout: lockout::Lockout::new(
+                config.limits.max_failed_logins,
+                Duration::from_secs(config.limits.failed_login_window_secs),
+            ),
             config,
         }))
     }
@@ -263,6 +270,20 @@ impl Server {
             .collect();
         *users = config.users.clone().into();
         Ok(reload)
+    }
+
+    /// Whether logins from `address` are refused for now: it failed `limits.max_failed_logins` in the window.
+    pub(crate) fn locked_out(&self, address: std::net::IpAddr) -> bool {
+        self.lockout
+            .as_ref()
+            .is_some_and(|lockout| lockout.locked(address, Instant::now()))
+    }
+
+    /// Counts a failed login from `address`.
+    pub(crate) fn login_failed(&self, address: std::net::IpAddr) {
+        if let Some(lockout) = &self.lockout {
+            lockout.failed(address, Instant::now());
+        }
     }
 
     /// Whether a session of user `name` on `database` may go on: its user is in `[[users]]` and may still open the
@@ -895,6 +916,25 @@ impl StartupHandler for Startup {
                     "this server takes only connections with TLS (sslmode=require)",
                 ));
             }
+            if self.server.locked_out(address.ip()) {
+                self.server.metrics.refused(Refusal::FailedLogins);
+                tracing::warn!(target: "pintail_server::login", client = %address, "client refused: too many failed logins");
+                let reason = Some("too many failed logins");
+                let user = startup.parameters.get("user").map(String::as_str);
+                self.server.audit_login(
+                    "postgres",
+                    &address.to_string(),
+                    user,
+                    None,
+                    None,
+                    Login::Refused,
+                    reason,
+                );
+                return Err(encode::server_error(
+                    "28000",
+                    "too many failed logins from this address: try again later",
+                ));
+            }
             let permit = self.server.connections.clone().try_acquire_owned().map_err(|_| {
                 self.server.metrics.refused(Refusal::TooMany);
                 tracing::warn!(
@@ -971,6 +1011,7 @@ impl StartupHandler for Startup {
                     reason = %error,
                     "login failed"
                 );
+                self.server.login_failed(address.ip());
                 let reason = error.to_string();
                 self.server.audit_login(
                     "postgres",

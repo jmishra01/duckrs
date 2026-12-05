@@ -2168,3 +2168,27 @@ async fn audit_lines_have_user_reloads_and_why_sessions_ended() {
         .collect();
     assert_eq!(ended, [("hr", "access revoked"), ("sales", "shutdown")]);
 }
+
+#[tokio::test]
+async fn an_address_with_too_many_failed_logins_is_refused_for_a_while() {
+    let mut config = test_config();
+    config.limits.max_failed_logins = 3;
+    config.limits.failed_login_window_secs = 2;
+    let (server, address) = start_server(config).await;
+    let operations = start_http(&server).await;
+    for _ in 0..2 {
+        assert!(connect_as(address, "alice", "wrong", "sales").await.is_err());
+    }
+    // a database the user may not open counts as a failure too
+    assert!(connect_as(address, "alice", PASSWORD, "hr").await.is_err());
+    let refused = connect_as(address, "alice", PASSWORD, "sales").await.unwrap_err();
+    assert!(refused.contains("too many failed logins"), "{refused}");
+    let (_, metrics) = http(operations, "GET", "/metrics").await;
+    assert_eq!(
+        sample(&metrics, "pintail_connections_refused_total{reason=\"failed_logins\"}"),
+        1.0
+    );
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let client = connect(address).await;
+    assert_eq!(simple_rows(&client, "SELECT 1").await, [[Some("1".to_string())]]);
+}

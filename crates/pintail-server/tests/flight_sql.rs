@@ -2118,6 +2118,8 @@ async fn the_keys_of_jwks_uri_are_fetched_and_rotated() {
         salted_password: String::new(),
         databases: vec!["sales".into()],
     });
+    // the test retries logins until the keys are fetched: more failures than max_failed_logins allows
+    config.limits.max_failed_logins = 0;
     config.check().unwrap();
     let (_server, address) = start(config).await;
     let login = async |provider: &Provider| {
@@ -2292,4 +2294,20 @@ async fn a_flight_session_ends_when_its_user_is_reloaded_away() {
     let mut bob = client(address).await;
     bob.handshake("bob", PASSWORD).await.unwrap();
     assert!(query(&mut bob, "SELECT 1").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_flight_client_with_too_many_failed_logins_is_refused_for_a_while() {
+    let mut config = config();
+    config.limits.max_failed_logins = 2;
+    config.limits.failed_login_window_secs = 2;
+    let (_server, address) = start(config).await;
+    for _ in 0..2 {
+        assert!(client(address).await.handshake("alice", "wrong").await.is_err());
+    }
+    let refused = client(address).await.handshake("alice", PASSWORD).await.unwrap_err();
+    assert!(refused.to_string().contains("too many failed logins"), "{refused}");
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let mut alice = logged_in(address).await;
+    assert!(query(&mut alice, "SELECT 1").await.is_ok());
 }
