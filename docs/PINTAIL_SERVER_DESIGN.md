@@ -387,7 +387,7 @@ Until then: cap result size with a setting, and return an error past it.
 
 ## 9. Leaving room for later levels
 
-- **Object storage (Level 2):** file access in the engine is free functions today
+- **Object storage (Level 2):** designed in `OBJECT_STORAGE_DESIGN.md` (phase 268). File access in the engine is free functions today
   (`execution/file_system.rs`: `read_range`, `read_file`, `glob`, ...), not a trait. Reading
   Parquet/CSV from S3, and keeping database files on S3, needs a `FileSystem` trait in
   `pintail-core/src/storage/` (or `pintail-common`) with local and remote implementations. That
@@ -421,7 +421,7 @@ Each one goes on its own branch and is useful without the server:
 | 1 | `pintail-server`: Postgres protocol (simple + extended query), SCRAM auth, TLS, one database per tenant, limits, cancel, health and metrics, Docker image |
 | 2 | Arrow Flight SQL endpoint (started: typed Arrow export in 199, queries and updates in 200, prepared statements and metadata in 202, transactions and cancel in 204, bulk ingest in 205, keys and type info in 207, nested types in ingest in 208, every ingest type as a parameter in 210, nested result types from typed vectors in 212, C++'s Arrow types for the rest in 213, the rest of C++'s Arrow layouts read in 216, text-only result types cast a column at a time in 217, the SQL in `GetSqlInfo` in 218, its casts in 221, `GetSchema` and `PollFlightInfo` in 223, session options in 225, large client messages in 226, calls given up interrupted in 228, compressed results and batches in 229, TPC-H from 8 sessions checked in 230, real ADBC and pyarrow clients checked and statements without query rows run at `GetFlightInfo` in 233) |
 | 3 | Token auth (OIDC), audit log, per-tenant quotas (started: audit log in 236, quotas per database in 238, JWT logins over Flight SQL in 240 and over Postgres in 241, keys from `jwks_uri` in 243, storage quota in 244, databases from a token claim in 247, Postgres token sessions end with their token in 248, a Flight JWT session per database in 252, users reloaded on SIGHUP in 255, why sessions ended and user reloads in the audit log in 256, failed logins limited per address in 259, the audit file reopened on SIGHUP in 260, checked against Keycloak in 261, Postgres `OAUTHBEARER` logins in 265) |
-| 4 | Object storage (separate design, see §9) |
+| 4 | Object storage (designed in `OBJECT_STORAGE_DESIGN.md`, phase 268; nothing built yet) |
 
 **Done for phase 1:** `psql` connects over TLS, runs TPC-H Q1–Q22 on a server database and gets
 the same results as the CLI; Ctrl-C cancels a long query; 50 concurrent clients run without
