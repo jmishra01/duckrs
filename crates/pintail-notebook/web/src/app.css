@@ -1,0 +1,16 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #0b0c0c);
+  --ink: light-dark(#0b0c0c, #f2f4f3);
+  --mute: light-dark(#5b605e, #9aa29f);
+  --line: light-dark(#e2e5e4, #262a29);
+  --panel: light-dark(#f6f7f7, #121414);
+  --mint: #b8f5d0;
+  --err: light-dark(#b42318, #ff8a80);
+  --errbg: light-dark(#fdecea, #2a1513);
+  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;
+}
+* { box-sizing: border-box; min-width: 0; }
+html, body, #app { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 Inter, system-ui, sans-serif; }
+code { font-family: var(--mono); font-size: 0.9em; }
