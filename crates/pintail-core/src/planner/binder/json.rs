@@ -295,7 +295,7 @@ impl Binder<'_> {
             {
                 let data = read_file(path, compression)?;
                 let (found, detected) = read_sample_records(&data, format, sample_size);
-                let size = std::fs::metadata(path).map_or(data.len() as u64, |m| m.len());
+                let size = crate::execution::file_system::file_size(path).unwrap_or(data.len() as u64);
                 cardinality_per_file =
                     crate::execution::json_scan::estimate_per_file(&data, &found, detected, size, sample_size);
                 sampled_objects = found
@@ -320,7 +320,7 @@ impl Binder<'_> {
                     read_sample_records(&data, format, sample_size)
                 };
                 if at == 0 {
-                    let size = std::fs::metadata(path).map_or(data.len() as u64, |m| m.len());
+                    let size = crate::execution::file_system::file_size(path).unwrap_or(data.len() as u64);
                     cardinality_per_file =
                         crate::execution::json_scan::estimate_per_file(&data, &found, detected, size, sample_size);
                 }

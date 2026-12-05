@@ -1324,7 +1324,7 @@ pub fn morsel_bytes(scan: &CsvScanData, morsels: &CsvMorsels, index: usize) -> u
     if index != 0 {
         return 0;
     }
-    std::fs::metadata(&scan.files[0].path).map_or(morsels.end as u64, |m| m.len())
+    super::file_system::file_size(&scan.files[0].path).unwrap_or(morsels.end as u64)
 }
 
 /// The columns of `chunk` that the scan outputs: of a part of a file, none of them virtual.
@@ -1399,7 +1399,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
             } else {
                 None
             };
-            state.file_bytes = std::fs::metadata(&file.path).map_or(data.len() as u64, |m| m.len());
+            state.file_bytes = super::file_system::file_size(&file.path).unwrap_or(data.len() as u64);
             state.bytes_counted = 0;
             let file = state.current.as_ref().unwrap_or(file);
             let machine = Machine::new(file.dialect.clone(), bom);

@@ -243,7 +243,7 @@ impl Binder<'_> {
         // `ParquetReader::LoadMetadata`: a footer length given for a file must fit in it
         for (path, footer_size) in &entries {
             if let Some(length) = footer_size {
-                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let size = crate::execution::file_system::file_size(path).unwrap_or(0);
                 if *length == 0 || *length > u64::from(u32::MAX) || size < 12 + *length {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,

@@ -3,8 +3,8 @@
 // its own errors don't say which of these it ran into.
 
 use super::parquet::{ThriftReader, ThriftValue, raw_footer};
+use crate::execution::file_system::FileReader as File;
 use pintail_common::{Error, ErrorKind};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 const DELTA_BINARY_PACKED: i64 = 5;

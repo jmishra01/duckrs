@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -191,6 +191,17 @@ go `read_range`, `read_file`, `plain_file_size`, `glob` and `is_pipe`; `glob_mat
 remaining direct `std::fs` calls, the file system on worker threads (as `with_local_delay` is passed today), and
 `disabled_filesystems` given to `set_disabled` (it is checked in a few places by hand today). One message changed:
 "Cannot open file" names the path after `~` and `file:` are expanded, as C++'s does.
+
+**Done, 4b (phase 273):** the readers open files through it: the Parquet scan (`ScanHandle`, its read heads and
+direct reads), footers, bloom filters, page indexes and the metadata functions read a `FileReader`
+(`execution/file_system.rs`: `Read` and `Seek` of its own position over a shared `FileHandle`, and the `parquet`
+crate's `ChunkReader`); the sizes and times CSV, JSON and Parquet ask for come from `FileSystem::stats`
+(`GetStatsIfExists`), which opens nothing, so a pipe is not opened to be measured. The pool's tasks
+(`workers::carried`) and the Parquet scan's file-opening threads carry the statement's file system, as they carry its
+time zone and file-system delay. `disabled_filesystems` is given to `set_disabled` at each statement, so a disabled
+`LocalFileSystem` stops every reader with C++'s error (`crates/pintail/tests/file_systems.rs`). Left on `std::fs`,
+for later steps: COPY's writes and its directory checks (4e), the database file, WAL and temporary files (4f, and
+local-only), and the cache key of a Parquet footer (`canonicalize`, local paths only).
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

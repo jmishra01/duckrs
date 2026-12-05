@@ -9,12 +9,12 @@
 use super::prefetch::PrefetchFile;
 use super::{ParquetScanData, ThriftReader, ThriftValue, statistic_text, try_cast_value};
 use crate::catalog::ColumnZone;
+use crate::execution::file_system::FileReader as File;
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::Value;
 use pintail_common::{Error, ErrorKind, Result};
-use std::fs::File;
 
 /// `ParquetPageRowRange`: the rows `[begin, end)` of a row group that may still hold matching rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

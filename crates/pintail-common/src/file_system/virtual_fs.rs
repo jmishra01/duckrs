@@ -4,7 +4,7 @@
 //! `VirtualFileSystem`: the file system of a database instance, which gives each path to the file system that
 //! takes it.
 
-use super::{FileHandle, FileOpener, FileSystem, LocalFileSystem, OpenFlags};
+use super::{FileHandle, FileOpener, FileStats, FileSystem, LocalFileSystem, OpenFlags};
 use crate::{Error, ErrorKind, Result};
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
@@ -115,6 +115,10 @@ impl FileSystem for VirtualFileSystem {
         self.find(path)?.directory_exists(path, opener)
     }
 
+    fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
+        self.find(path)?.stats(path, opener)
+    }
+
     fn is_pipe(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
         self.find(path)?.is_pipe(path, opener)
     }
@@ -187,6 +191,13 @@ mod tests {
         }
         fn directory_exists(&self, _path: &str, _opener: &dyn FileOpener) -> Result<bool> {
             Ok(false)
+        }
+        fn stats(&self, path: &str, _opener: &dyn FileOpener) -> Result<Option<FileStats>> {
+            Ok(Some(FileStats {
+                size: path.len() as u64,
+                last_modified: None,
+                is_directory: false,
+            }))
         }
         fn remove_file(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
             Ok(())

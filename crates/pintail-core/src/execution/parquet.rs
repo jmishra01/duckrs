@@ -5,6 +5,7 @@
 //! neither filters nor projections are pushed into the file.
 
 use super::physical::{PhysicalOperator, SourceState};
+use crate::execution::file_system::FileReader as File;
 use crate::execution::parquet_writer::{Codec, ParquetFileWriter};
 use crate::function::cast::{CastMode, cast_vector};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
@@ -19,7 +20,6 @@ use pintail_common::value::{Value, ValueData};
 use pintail_common::vector::{DataChunk, Vector};
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::HashMap;
-use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3719,6 +3719,7 @@ impl PhysicalParquetScan {
         let cache = crate::storage::external_file_cache::current();
         let memory = crate::execution::temporary::current();
         let delay = u64::try_from(crate::execution::file_system::local_delay().as_millis()).unwrap_or(u64::MAX);
+        let file_system = crate::execution::file_system::current_file_system();
         let work = move || {
             let path = &scan.files[file];
             let run = || -> Result<(OpenedFile, usize)> {
@@ -3735,8 +3736,10 @@ impl PhysicalParquetScan {
                 Some(cache) => crate::storage::external_file_cache::with_cache(cache, run),
                 None => run(),
             };
-            let result = crate::execution::temporary::with_memory(memory, || {
-                crate::execution::file_system::with_local_delay(delay, run)
+            let result = crate::execution::file_system::with_file_system(file_system, || {
+                crate::execution::temporary::with_memory(memory, || {
+                    crate::execution::file_system::with_local_delay(delay, run)
+                })
             });
             let state = match result {
                 Ok((opened, groups)) => FileOpen::Open { opened, groups },
@@ -5396,13 +5399,13 @@ fn all_files_opened(scan: &ParquetScanData) -> bool {
 
 /// `ParquetFileMetadataCache` in the `ObjectCache`: the footers of the files read with `parquet_metadata_cache`, by
 /// path, with the size and modification time they were read at.
-type MetadataCache = HashMap<String, (u64, Option<std::time::SystemTime>, Arc<ParquetMetaData>)>;
+type MetadataCache = HashMap<String, (u64, Option<i64>, Arc<ParquetMetaData>)>;
 static METADATA_CACHE: std::sync::LazyLock<Mutex<MetadataCache>> = std::sync::LazyLock::new(Default::default);
 
 /// The size and modification time of the file at `path`, which tell whether a kept footer is still its.
-fn file_version(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()))
+fn file_version(path: &str) -> Option<(u64, Option<i64>)> {
+    let stats = crate::execution::file_system::file_stats(path)?;
+    Some((stats.size, stats.last_modified))
 }
 
 /// The file a path names, however it is spelled.
@@ -7049,8 +7052,7 @@ fn push_varint(out: &mut Vec<u8>, mut value: u64) {
 /// (`ParquetPageIndexProcessor`).
 pub fn page_index_rows(path: &str) -> Result<Vec<String>> {
     let (metadata, _) = read_metadata(path)?;
-    let mut file =
-        File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+    let mut file = File::open(path)?;
     let mut rows = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
         for (column, chunk) in row_group.columns().iter().enumerate() {
@@ -7256,8 +7258,7 @@ pub fn bloom_probe_rows(path: &str, column: &str, value: &Value) -> Result<Vec<S
         )
     })?;
     let normalized = normalized_interval_blooms(&metadata);
-    let mut file =
-        File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+    let mut file = File::open(path)?;
     let mut rows = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
         let Some(chunk) = row_group
@@ -7283,7 +7284,7 @@ fn read_bloom_filter(
     path: &str,
 ) -> Option<crate::execution::parquet_writer::BloomFilter> {
     use std::io::{Read, Seek, SeekFrom};
-    let file_size = file.metadata().ok()?.len();
+    let file_size = file.size();
     if offset == 0 || offset >= file_size {
         return None;
     }
