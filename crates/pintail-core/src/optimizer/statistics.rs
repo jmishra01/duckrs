@@ -557,7 +557,7 @@ pub(crate) fn compare_values(op: ComparisonOp, a: &Value, b: &Value) -> Option<b
     }
     // values of a type ordered as the integers it stores: compared as they are, rather than through an
     // expression to fold, which zone maps ask for each vector they check
-    if let Some(ordering) = numeric_order(a, b) {
+    if let Some(ordering) = numeric_order(a, b).or_else(|| byte_order(a, b)) {
         use std::cmp::Ordering::*;
         return Some(match op {
             ComparisonOp::Equal | ComparisonOp::NotDistinctFrom => ordering == Equal,
@@ -620,6 +620,20 @@ fn numeric_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (ValueData::UInt32(x), ValueData::UInt32(y)) => Some(x.cmp(y)),
         (ValueData::UInt64(x), ValueData::UInt64(y)) => Some(x.cmp(y)),
         (ValueData::UInt128(x), ValueData::UInt128(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// How `a` and `b`, of the same type, compare, for VARCHAR without a collation and BLOB, which order
+/// by their bytes and then by length (`string_t` comparison), when neither is NULL. `None` for any
+/// other.
+fn byte_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let ty = a.logical_type();
+    if !matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) || ty.collation().is_some() {
+        return None;
+    }
+    match (a.data(), b.data()) {
+        (ValueData::Bytes(x), ValueData::Bytes(y)) => Some(x.as_slice().cmp(y.as_slice())),
         _ => None,
     }
 }
