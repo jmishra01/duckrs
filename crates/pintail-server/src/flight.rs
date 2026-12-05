@@ -275,13 +275,14 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 impl Flight {
     /// The user of `Basic` credentials, if the password is theirs, or of a JWT.
-    fn check_login(&self, metadata: &MetadataMap) -> Result<crate::config::User, Status> {
+    async fn check_login(&self, metadata: &MetadataMap) -> Result<crate::config::User, Status> {
         if let Some(token) = header(metadata, "authorization").and_then(|value| value.strip_prefix("Bearer "))
             && let Some(verifier) = &self.server.oidc
             && crate::oidc::looks_like_jwt(token)
         {
             let identity = verifier
-                .identity(token)
+                .identity_waiting(token)
+                .await
                 .map_err(|reason| Status::unauthenticated(format!("bearer token refused: {reason}")))?;
             return self.server.token_user(&identity).ok_or_else(|| {
                 Status::unauthenticated(format!(
@@ -360,7 +361,7 @@ impl Flight {
                 session
             }
             None if jwt => {
-                let user = self.login(request)?;
+                let user = self.login(request).await?;
                 self.open_session(user, request, key).await?
             }
             None => {
@@ -375,7 +376,7 @@ impl Flight {
 
     /// The user a call logs in: its Basic credentials, or its JWT with `[oidc]`. A login refused is logged and
     /// audited.
-    fn login<T>(&self, request: &Request<T>) -> Result<crate::config::User, Status> {
+    async fn login<T>(&self, request: &Request<T>) -> Result<crate::config::User, Status> {
         let metadata = request.metadata();
         let ip = request.remote_addr().map(|address| address.ip());
         if ip.is_some_and(|ip| self.server.locked_out(ip)) {
@@ -390,7 +391,7 @@ impl Flight {
                 "too many failed logins from this address: try again later",
             ));
         }
-        self.check_login(metadata).inspect_err(|error| {
+        self.check_login(metadata).await.inspect_err(|error| {
             if let Some(ip) = ip {
                 self.server.login_failed(ip);
             }
@@ -1261,7 +1262,7 @@ impl FlightSqlService for Flight {
         &self,
         request: Request<Streaming<HandshakeRequest>>,
     ) -> Result<Response<Stream_<HandshakeResponse>>, Status> {
-        let user = self.login(&request)?;
+        let user = self.login(&request).await?;
         let mut token = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
             .map_err(|_| Status::internal("no randomness for a session token"))?;

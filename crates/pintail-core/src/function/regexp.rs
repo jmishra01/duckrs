@@ -1,16 +1,17 @@
 // Ported from duckdb/src/function/scalar/string/regexp.cpp and regexp/*.cpp @ rust-port-baseline
 //
 //! The regular expression functions, over the `regex` crate instead of RE2. Both are linear-time
-//! engines without backreferences, and their syntax mostly agrees.
+//! engines without backreferences, and their syntax mostly agrees. They match bytes, as RE2 does, so
+//! that RE2's `\C` (any one byte) can be had.
 
 use super::bit_functions::strict_rows;
 use super::nested::row_wise;
 use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
-use pintail_common::types::LogicalType;
+use pintail_common::types::{ListEntry, LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::vector::{DataChunk, Vector};
+use pintail_common::vector::{DataChunk, UnifiedFormat, Vector, VectorType};
 use pintail_common::{Error, ErrorKind, Result};
-use regex::{Regex, RegexBuilder};
+use regex::bytes::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -49,12 +50,33 @@ fn regex_error(error: &str, pattern: &str) -> String {
     }
 }
 
+/// A compiled pattern: whether it has `\C`, which can match part of a character, so that what it gives
+/// must be checked to be UTF-8 (`VerifyUTF8Result`).
+#[derive(Clone)]
+struct Compiled {
+    regex: Regex,
+    single_byte: bool,
+}
+
+impl Compiled {
+    /// `VerifyUTF8Result`: a string a pattern with `\C` gave is one
+    fn check(&self, bytes: &[u8]) -> Result<()> {
+        if self.single_byte && std::str::from_utf8(bytes).is_err() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Regular expression result is not valid UTF-8 - \\C matched part of a character",
+            ));
+        }
+        Ok(())
+    }
+}
+
 thread_local! {
-    static CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<String, Compiled>> = RefCell::new(HashMap::new());
 }
 
 /// How the option letters of `ParseRegexOptions` read.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Options {
     case_insensitive: bool,
     dot_matches_newline: bool,
@@ -148,18 +170,64 @@ fn check_stacked_repetition(pattern: &str) -> Result<()> {
     Ok(())
 }
 
-fn compile(pattern: &str, options: Options, anchored: bool) -> Result<Regex> {
+/// RE2's `\C` (any one byte, even inside a character), outside a character class, as the `regex` crate has it,
+/// or `None` of a pattern without one.
+fn single_byte_pattern(pattern: &str) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut found = false;
+    let mut in_class = false;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('C') if !in_class => {
+                    out += "(?s-u:.)";
+                    found = true;
+                }
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push('[');
+                // a `]` first in a class is one of its characters
+                if chars.peek() == Some(&'^') {
+                    out.push(chars.next().expect("peeked"));
+                }
+                if chars.peek() == Some(&']') {
+                    out.push(chars.next().expect("peeked"));
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(']');
+            }
+            other => out.push(other),
+        }
+    }
+    found.then_some(out)
+}
+
+fn compile(pattern: &str, options: Options, anchored: bool) -> Result<Compiled> {
     let key = format!("{options:?}{anchored}{pattern}");
-    if let Some(regex) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return Ok(regex);
+    if let Some(compiled) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(compiled);
     }
     if !options.literal {
         check_stacked_repetition(pattern)?;
     }
+    let single_byte = if options.literal {
+        None
+    } else {
+        single_byte_pattern(pattern)
+    };
     let source = if options.literal {
         regex::escape(pattern)
     } else {
-        pattern.to_string()
+        single_byte.clone().unwrap_or_else(|| pattern.to_string())
     };
     let source = if anchored { format!("^(?:{source})$") } else { source };
     let regex = RegexBuilder::new(&source)
@@ -169,8 +237,195 @@ fn compile(pattern: &str, options: Options, anchored: bool) -> Result<Regex> {
         .octal(true)
         .build()
         .map_err(|error| Error::new(ErrorKind::InvalidInput, regex_error(&error.to_string(), pattern)))?;
-    CACHE.with(|cache| cache.borrow_mut().insert(key, regex.clone()));
-    Ok(regex)
+    let compiled = Compiled {
+        regex,
+        single_byte: single_byte.is_some(),
+    };
+    CACHE.with(|cache| cache.borrow_mut().insert(key, compiled.clone()));
+    Ok(compiled)
+}
+
+/// The pattern of each row, compiled once while the pattern and the options stay the same, as they do for a
+/// constant pattern.
+struct Patterns {
+    anchored: bool,
+    global_ok: bool,
+    keep_ok: bool,
+    last: Option<(Vec<u8>, Vec<u8>, Options, Compiled)>,
+}
+
+impl Patterns {
+    fn new(anchored: bool, global_ok: bool, keep_ok: bool) -> Self {
+        Self {
+            anchored,
+            global_ok,
+            keep_ok,
+            last: None,
+        }
+    }
+
+    /// The pattern `pattern` with the options `options` (none when NULL or not given), and the options.
+    fn get(&mut self, pattern: &[u8], options: Option<&[u8]>) -> Result<(&Compiled, Options)> {
+        let options = options.unwrap_or_default();
+        let same = self
+            .last
+            .as_ref()
+            .is_some_and(|(p, o, ..)| p.as_slice() == pattern && o.as_slice() == options);
+        if !same {
+            let parsed = parse_options(&String::from_utf8_lossy(options))?;
+            check_option_letters(parsed, self.global_ok, self.keep_ok)?;
+            let compiled = compile(&String::from_utf8_lossy(pattern), parsed, self.anchored)?;
+            self.last = Some((pattern.to_vec(), options.to_vec(), parsed, compiled));
+        }
+        let (_, _, parsed, compiled) = self.last.as_ref().expect("set above");
+        Ok((compiled, *parsed))
+    }
+}
+
+/// The arguments of a call as unified formats, and the rows to work out: one when all are constant.
+struct Rows {
+    formats: Vec<UnifiedFormat>,
+    rows: usize,
+    constant: bool,
+}
+
+impl Rows {
+    fn new(args: &DataChunk) -> Self {
+        let count = args.len();
+        let constant = args.columns().iter().all(|c| c.vector_type() == VectorType::Constant);
+        Self {
+            formats: args.columns().iter().map(|c| c.to_unified(count)).collect(),
+            rows: if constant { 1.min(count) } else { count },
+            constant,
+        }
+    }
+
+    /// The string of argument `at` in row `row`, `None` when NULL or not given.
+    fn str(&self, at: usize, row: usize) -> Option<&[u8]> {
+        let format = self.formats.get(at)?;
+        format.is_valid(row).then(|| format.str_at(row))
+    }
+
+    fn is_null(&self, at: usize, row: usize) -> bool {
+        self.formats.get(at).is_some_and(|f| !f.is_valid(row))
+    }
+}
+
+/// Writes the boolean `f` gives each row (`None` for NULL) to `result`.
+fn write_bools(rows: &Rows, result: &mut Vector, mut f: impl FnMut(usize) -> Result<Option<bool>>) -> Result<()> {
+    result.prepare_flat(rows.rows.max(1));
+    let mut nulls = Vec::new();
+    {
+        let out = result.data_mut::<bool>();
+        for (row, slot) in out.iter_mut().enumerate().take(rows.rows) {
+            match f(row)? {
+                Some(value) => *slot = value,
+                None => nulls.push(row),
+            }
+        }
+    }
+    nulls.into_iter().for_each(|row| result.set_null(row, true));
+    if rows.constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// Writes the string `f` puts in the buffer for each row (`false` for NULL) to `result`.
+fn write_strings(
+    rows: &Rows,
+    result: &mut Vector,
+    mut f: impl FnMut(usize, &mut Vec<u8>) -> Result<bool>,
+) -> Result<()> {
+    result.prepare_flat(rows.rows.max(1));
+    let mut error = None;
+    result.write_strs(rows.rows, |row, buffer| {
+        if error.is_some() {
+            return false;
+        }
+        f(row, buffer).unwrap_or_else(|e| {
+            error = Some(e);
+            false
+        })
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if rows.constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// The items of the lists, one after the other: their bytes, where each ends, and which are NULL.
+#[derive(Default)]
+struct ListItems {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    nulls: Vec<usize>,
+}
+
+impl ListItems {
+    fn push(&mut self, item: Option<&[u8]>) {
+        match item {
+            Some(item) => self.bytes.extend_from_slice(item),
+            None => self.nulls.push(self.ends.len()),
+        }
+        self.ends.push(self.bytes.len());
+    }
+}
+
+/// Writes the list of strings `f` adds to the items for each row (`false` for NULL) to `result`.
+fn write_lists(
+    rows: &Rows,
+    result: &mut Vector,
+    mut f: impl FnMut(usize, &mut ListItems) -> Result<bool>,
+) -> Result<()> {
+    let ty = result.logical_type().clone();
+    let mut items = ListItems::default();
+    let mut entries = Vec::with_capacity(rows.rows);
+    let mut nulls = Vec::new();
+    for row in 0..rows.rows {
+        let start = items.ends.len();
+        if !f(row, &mut items)? {
+            items.ends.truncate(start);
+            nulls.push(row);
+        }
+        entries.push(ListEntry::new(start as u64, (items.ends.len() - start) as u64));
+    }
+    let total = items.ends.len();
+    let mut child = Vector::new(LogicalType::VARCHAR, total.max(1));
+    child.set_strs_owned(items.bytes, &items.ends);
+    for at in items.nulls {
+        child.set_null(at, true);
+    }
+    *result = Vector::new(ty, rows.rows.max(1));
+    result.data_mut::<ListEntry>()[..rows.rows].copy_from_slice(&entries);
+    result.set_list_size(total);
+    *result.list_child_mut() = child;
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    if rows.constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// `AdvanceOneUTF8Basic`: past the character at `at`, or one byte where none starts there (`\C` can leave a match
+/// inside one).
+fn advance_one(input: &[u8], at: usize) -> usize {
+    let Some(&first) = input.get(at) else {
+        return 1;
+    };
+    let len = match first {
+        b if b & 0x80 == 0 => 1,
+        b if b & 0xE0 == 0xC0 => 2,
+        b if b & 0xF0 == 0xE0 => 3,
+        b if b & 0xF8 == 0xF0 => 4,
+        _ => return 1,
+    };
+    if at + len > input.len() { 1 } else { len }
 }
 
 fn text(value: &Value) -> String {
@@ -181,8 +436,7 @@ fn text(value: &Value) -> String {
 }
 
 /// `ParseRegexOptions`: `g` only for `regexp_replace`, `k` only for `regexp_extract`.
-fn options_for(row: &[Value], at: usize, global_ok: bool, keep_ok: bool) -> Result<Options> {
-    let options = options_of(row, at)?;
+fn check_option_letters(options: Options, global_ok: bool, keep_ok: bool) -> Result<()> {
     if options.global && !global_ok {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -195,28 +449,41 @@ fn options_for(row: &[Value], at: usize, global_ok: bool, keep_ok: bool) -> Resu
             "Option 'k' (keep input on no match) is only valid for regexp_extract",
         ));
     }
+    Ok(())
+}
+
+/// The options of the regex functions with the pattern struct of `bind_regexp_struct`, of a row of values.
+fn options_for(row: &[Value], at: usize, global_ok: bool, keep_ok: bool) -> Result<Options> {
+    let options = match row.get(at) {
+        Some(options) if !options.is_null() => parse_options(&text(options))?,
+        _ => Options::default(),
+    };
+    check_option_letters(options, global_ok, keep_ok)?;
     Ok(options)
 }
 
-fn options_of(row: &[Value], at: usize) -> Result<Options> {
-    match row.get(at) {
-        Some(options) => parse_options(&text(options)),
-        None => Ok(Options::default()),
-    }
+/// `regexp_matches` and `regexp_full_match`: whether the pattern matches somewhere, or all of the string.
+fn matches_with(args: &DataChunk, result: &mut Vector, anchored: bool) -> Result<()> {
+    let rows = Rows::new(args);
+    let mut patterns = Patterns::new(anchored, false, false);
+    write_bools(&rows, result, |row| {
+        let (Some(input), Some(pattern)) = (rows.str(0, row), rows.str(1, row)) else {
+            return Ok(None);
+        };
+        if rows.is_null(2, row) {
+            return Ok(None);
+        }
+        let (compiled, _) = patterns.get(pattern, rows.str(2, row))?;
+        Ok(Some(compiled.regex.is_match(input)))
+    })
 }
 
 fn regexp_matches(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let regex = compile(&text(&row[1]), options_for(row, 2, false, false)?, false)?;
-        Ok(Value::boolean(regex.is_match(&text(&row[0]))))
-    })
+    matches_with(args, result, false)
 }
 
 fn regexp_full_match(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let regex = compile(&text(&row[1]), options_for(row, 2, false, false)?, true)?;
-        Ok(Value::boolean(regex.is_match(&text(&row[0]))))
-    })
+    matches_with(args, result, true)
 }
 
 /// RE2's `\1` in a rewrite string, as the `regex` crate wants it.
@@ -274,116 +541,158 @@ fn check_rewrite(replacement: &str, groups: usize) -> Result<()> {
 }
 
 fn regexp_replace(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let options = options_for(row, 3, true, false)?;
-        let regex = compile(&text(&row[1]), options, false)?;
-        let input = text(&row[0]);
-        let replacement = text(&row[2]);
-        check_rewrite(&replacement, regex.captures_len() - 1)?;
-        let replacement = rewrite(&replacement);
-        Ok(Value::varchar(if options.global {
-            regex.replace_all(&input, replacement.as_str()).into_owned()
+    let rows = Rows::new(args);
+    let mut patterns = Patterns::new(false, true, false);
+    // the rewrite of the last replacement, checked against the last pattern
+    let mut last_rewrite: Option<(Vec<u8>, usize, Vec<u8>)> = None;
+    write_strings(&rows, result, |row, out| {
+        let (Some(input), Some(pattern), Some(replacement)) = (rows.str(0, row), rows.str(1, row), rows.str(2, row))
+        else {
+            return Ok(false);
+        };
+        if rows.is_null(3, row) {
+            return Ok(false);
+        }
+        let (compiled, options) = patterns.get(pattern, rows.str(3, row))?;
+        let groups = compiled.regex.captures_len() - 1;
+        if !last_rewrite
+            .as_ref()
+            .is_some_and(|(r, g, _)| r.as_slice() == replacement && *g == groups)
+        {
+            let text = String::from_utf8_lossy(replacement);
+            check_rewrite(&text, groups)?;
+            last_rewrite = Some((replacement.to_vec(), groups, rewrite(&text).into_bytes()));
+        }
+        let rewritten = last_rewrite.as_ref().expect("set above").2.as_slice();
+        let replaced = if options.global {
+            compiled.regex.replace_all(input, rewritten)
         } else {
-            regex.replace(&input, replacement.as_str()).into_owned()
-        }))
+            compiled.regex.replace(input, rewritten)
+        };
+        compiled.check(&replaced)?;
+        out.extend_from_slice(&replaced);
+        Ok(true)
     })
 }
 
-/// The group argument: 0 without one, `None` when it is NULL.
-fn group_of(row: &[Value]) -> Option<i128> {
-    match row.get(2) {
-        None => Some(0),
-        Some(value) if value.logical_type().id() == pintail_common::types::LogicalTypeId::Varchar => Some(0),
-        Some(value) => value.as_i128(),
+/// The group argument (the third) of row `row`: 0 without one, `None` when it is NULL.
+fn group_at(rows: &Rows, row: usize) -> Option<i64> {
+    let format = rows.formats.get(2)?;
+    if format.is_valid(row) {
+        Some(i64::from(format.data::<i32>()[format.sel.get(row)]))
+    } else {
+        None
     }
 }
 
+/// Whether the third argument is the group, rather than options given in its place.
+fn has_group(args: &DataChunk) -> bool {
+    args.column_count() > 2 && args.column(2).logical_type().id() != LogicalTypeId::Varchar
+}
+
 fn regexp_extract(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
+    let rows = Rows::new(args);
+    let with_group = has_group(args);
+    let mut patterns = Patterns::new(false, false, true);
+    write_strings(&rows, result, |row, out| {
         // a NULL group is no NULL result
-        if row.iter().take(2).any(Value::is_null) {
-            return Ok(Value::null(LogicalType::VARCHAR));
-        }
-        let options = options_for(row, 3, false, true)?;
-        let regex = compile(&text(&row[1]), options, false)?;
+        let (Some(input), Some(pattern)) = (rows.str(0, row), rows.str(1, row)) else {
+            return Ok(false);
+        };
+        let (compiled, options) = patterns.get(pattern, rows.str(3, row))?;
         // `RegexExtractBind`: a NULL group never captures
-        let group = match group_of(row) {
-            Some(group) if !(0..=9).contains(&group) => {
+        let group = match with_group.then(|| group_at(&rows, row)) {
+            None => 0,
+            Some(None) => -1,
+            Some(Some(group)) if !(0..=9).contains(&group) => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "Group index must be between 0 and 9!",
                 ));
             }
-            Some(group) => group,
-            None => -1,
+            Some(Some(group)) => group,
         };
-        let input = text(&row[0]);
-        let no_match = || Value::varchar(if options.keep { input.as_str() } else { "" });
         // `ExtractCaptureGroup`: a group the pattern does not have is no match
-        if group < 0 || group as usize >= regex.captures_len() {
-            return Ok(no_match());
+        let captured = usize::try_from(group)
+            .ok()
+            .filter(|&group| group < compiled.regex.captures_len())
+            .and_then(|group| {
+                compiled
+                    .regex
+                    .captures(input)
+                    .map(|c| c.get(group).map_or(&[][..], |m| m.as_bytes()))
+            });
+        match captured {
+            Some(captured) => {
+                compiled.check(captured)?;
+                out.extend_from_slice(captured);
+            }
+            None if options.keep => out.extend_from_slice(input),
+            None => {}
         }
-        let Some(captures) = regex.captures(&input) else {
-            return Ok(no_match());
-        };
-        Ok(Value::varchar(captures.get(group as usize).map_or("", |m| m.as_str())))
+        Ok(true)
     })
 }
 
 fn regexp_extract_all(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let ty = result.logical_type().clone();
-    row_wise(args, result, |row| {
-        if row.iter().take(2).any(Value::is_null) {
-            return Ok(Value::null(ty.clone()));
-        }
-        let regex = compile(&text(&row[1]), options_for(row, 3, false, false)?, false)?;
+    let rows = Rows::new(args);
+    let with_group = has_group(args);
+    let mut patterns = Patterns::new(false, false, false);
+    write_lists(&rows, result, |row, items| {
+        let (Some(input), Some(pattern)) = (rows.str(0, row), rows.str(1, row)) else {
+            return Ok(false);
+        };
+        let (compiled, _) = patterns.get(pattern, rows.str(3, row))?;
+        let regex = &compiled.regex;
         // `GetGroupIndex`: a NULL group makes the result NULL
-        let Some(group) = group_of(row) else {
-            return Ok(Value::null(ty.clone()));
+        let group = if with_group {
+            match group_at(&rows, row) {
+                Some(group) => group,
+                None => return Ok(false),
+            }
+        } else {
+            0
         };
         // `ExtractAllMatches`: a negative group matches nothing, and one the pattern does not have
         // is an error once something matches
-        if group < 0 {
-            return Value::list(LogicalType::VARCHAR, Vec::new());
-        }
+        let Ok(group) = usize::try_from(group) else {
+            return Ok(true);
+        };
         let groups = regex.captures_len() - 1;
-        if group as usize > groups {
-            if regex.is_match(&text(&row[0])) {
+        if group > groups {
+            if regex.is_match(input) {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     format!("Pattern has {groups} groups. Cannot access group {group}"),
                 ));
             }
-            return Value::list(LogicalType::VARCHAR, Vec::new());
+            return Ok(true);
         }
-        let group = group as usize;
-        let input = text(&row[0]);
         // `ExtractAllMatches`: an empty match moves one character on, and one at the end is the last
-        let mut items = Vec::new();
         let mut start = 0;
         while start <= input.len() {
-            let Some(captures) = regex.captures_at(&input, start) else {
+            let Some(captures) = regex.captures_at(input, start) else {
                 break;
             };
             let matched = captures.get(0).expect("the whole match");
             // a group that took no part in the match is NULL
-            items.push(
-                captures
-                    .get(group)
-                    .map_or(Value::null(LogicalType::VARCHAR), |m| Value::varchar(m.as_str())),
-            );
+            let item = captures.get(group).map(|m| m.as_bytes());
+            if let Some(item) = item {
+                compiled.check(item)?;
+            }
+            items.push(item);
             start = matched.end();
             if matched.is_empty() {
-                start += input[start..].chars().next().map_or(1, char::len_utf8);
+                start += advance_one(input, start);
             }
         }
-        Value::new(ty.clone(), ValueData::List(items))
+        Ok(true)
     })
 }
 
 /// `StringSplitter::Split` with `RegexpStringSplit`: a match that is empty where the part starts
 /// splits off one character, and an empty pattern splits an empty string into nothing.
-fn split_regex<'a>(input: &'a str, pattern: &str, regex: &regex::Regex) -> Vec<&'a str> {
+fn split_regex<'a>(input: &'a [u8], pattern: &[u8], regex: &Regex) -> Vec<&'a [u8]> {
     if input.is_empty() && pattern.is_empty() {
         return Vec::new();
     }
@@ -395,32 +704,31 @@ fn split_regex<'a>(input: &'a str, pattern: &str, regex: &regex::Regex) -> Vec<&
         };
         let (mut position, size) = (found.start(), found.len());
         if size == 0 && position == start {
-            position += input[start..].chars().next().map_or(1, char::len_utf8);
-            if position == input.len() {
+            position += advance_one(input, start);
+            if position >= input.len() {
                 break;
             }
         }
         parts.push(&input[start..position]);
         start = position + size;
     }
-    parts.push(&input[start..]);
+    parts.push(&input[start.min(input.len())..]);
     parts
 }
 
 fn regexp_split(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let ty = result.logical_type().clone();
-    row_wise(args, result, |row| {
-        if row.iter().take(2).any(Value::is_null) {
-            return Ok(Value::null(ty.clone()));
+    let rows = Rows::new(args);
+    let mut patterns = Patterns::new(false, false, false);
+    write_lists(&rows, result, |row, items| {
+        let (Some(input), Some(pattern)) = (rows.str(0, row), rows.str(1, row)) else {
+            return Ok(false);
+        };
+        let (compiled, _) = patterns.get(pattern, rows.str(2, row))?;
+        for part in split_regex(input, pattern, &compiled.regex) {
+            compiled.check(part)?;
+            items.push(Some(part));
         }
-        let pattern = text(&row[1]);
-        let regex = compile(&pattern, options_for(row, 2, false, false)?, false)?;
-        let input = text(&row[0]);
-        let parts = split_regex(&input, &pattern, &regex);
-        Value::new(
-            ty.clone(),
-            ValueData::List(parts.into_iter().map(Value::varchar).collect()),
-        )
+        Ok(true)
     })
 }
 
@@ -600,9 +908,9 @@ pub(crate) fn bind_regexp_struct(
         }
         names.push(group);
     }
-    let regex = compile(&text(&pattern), options, false)
+    let compiled = compile(&text(&pattern), options, false)
         .map_err(|e| binder_error(format!("Pattern failed to parse: {}", e.message)))?;
-    let groups = regex.captures_len() - 1;
+    let groups = compiled.regex.captures_len() - 1;
     if groups < names.len() {
         return Err(binder_error(format!(
             "Not enough capturing groups ({groups}) for provided names ({})",
@@ -628,12 +936,18 @@ fn regexp_extract_struct(args: &DataChunk, result: &mut Vector) -> Result<()> {
         if row[0].is_null() || row[1].is_null() {
             return Ok(Value::null(ty.clone()));
         }
-        let regex = compile(&text(&row[1]), options_for(row, 3, false, false)?, false)?;
+        let compiled = compile(&text(&row[1]), options_for(row, 3, false, false)?, false)?;
         let input = text(&row[0]);
-        let captures = regex.captures(&input);
-        let fields = (1..=count)
-            .map(|i| Value::varchar(captures.as_ref().and_then(|c| c.get(i)).map_or("", |m| m.as_str())))
-            .collect();
+        let captures = compiled.regex.captures(input.as_bytes());
+        let mut fields = Vec::with_capacity(count);
+        for i in 1..=count {
+            let field = captures
+                .as_ref()
+                .and_then(|c| c.get(i))
+                .map_or(&[][..], |m| m.as_bytes());
+            compiled.check(field)?;
+            fields.push(Value::varchar(String::from_utf8_lossy(field)));
+        }
         Value::new(ty.clone(), ValueData::Struct(fields))
     })
 }
@@ -648,33 +962,38 @@ fn regexp_extract_all_struct(args: &DataChunk, result: &mut Vector) -> Result<()
         if row[0].is_null() || row[1].is_null() {
             return Ok(Value::null(ty.clone()));
         }
-        let regex = compile(&text(&row[1]), options_for(row, 3, false, false)?, false)?;
+        let compiled = compile(&text(&row[1]), options_for(row, 3, false, false)?, false)?;
         let input = text(&row[0]);
+        let input = input.as_bytes();
         let mut items = Vec::new();
         let mut start = 0;
         while start <= input.len() {
-            let Some(captures) = regex.captures_at(&input, start) else {
+            let Some(captures) = compiled.regex.captures_at(input, start) else {
                 break;
             };
             let matched = captures.get(0).expect("the whole match");
-            let fields = (1..=count)
-                .map(|i| match captures.get(i) {
-                    Some(m) => Value::varchar(m.as_str()),
+            let mut fields = Vec::with_capacity(count);
+            for i in 1..=count {
+                fields.push(match captures.get(i) {
+                    Some(m) => {
+                        compiled.check(m.as_bytes())?;
+                        Value::varchar(String::from_utf8_lossy(m.as_bytes()))
+                    }
                     None => Value::null(LogicalType::VARCHAR),
-                })
-                .collect();
+                });
+            }
             items.push(Value::new(element.clone(), ValueData::Struct(fields))?);
             start = matched.end();
             if matched.is_empty() {
-                start += input[start..].chars().next().map_or(1, char::len_utf8);
+                start += advance_one(input, start);
             }
         }
         Value::new(ty.clone(), ValueData::List(items))
     })
 }
 
-/// `TryParseConstantPattern` in the bind of the regex functions: a constant pattern compiles
-/// then, so a pattern that does not parse fails without rows.
+/// `RegexInitLocalState`: a constant pattern compiles before the function runs, so a pattern that does not parse
+/// fails without rows. The binder checks it, as no state is made for a function here.
 pub(crate) fn check_constant_pattern(pattern: &str, options: Option<&str>) -> Result<()> {
     let options = match options {
         Some(options) => parse_options(options)?,
@@ -684,5 +1003,38 @@ pub(crate) fn check_constant_pattern(pattern: &str, options: Option<&str>) -> Re
     match compile(pattern, options, false) {
         Err(error) if error.message.starts_with("Invalid regular expression:") => Ok(()),
         result => result.map(|_| ()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_byte_escape_outside_classes_only() {
+        assert_eq!(single_byte_pattern("a\\C").as_deref(), Some("a(?s-u:.)"));
+        assert_eq!(single_byte_pattern("\\\\C"), None);
+        assert_eq!(single_byte_pattern("[\\C]"), None);
+        assert_eq!(single_byte_pattern("[]\\C]\\C").as_deref(), Some("[]\\C](?s-u:.)"));
+        assert_eq!(single_byte_pattern("abc"), None);
+    }
+
+    #[test]
+    fn single_byte_results_are_checked() {
+        let compiled = compile("\\C", Options::default(), false).expect("compiles");
+        let found = compiled.regex.find("ä".as_bytes()).expect("a byte");
+        assert_eq!(found.len(), 1);
+        assert!(compiled.check(found.as_bytes()).is_err());
+        assert!(compiled.check("a".as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn advance_one_steps_over_a_character_or_a_byte() {
+        let input = "aäb".as_bytes();
+        assert_eq!(advance_one(input, 0), 1);
+        assert_eq!(advance_one(input, 1), 2);
+        // inside the `ä`
+        assert_eq!(advance_one(input, 2), 1);
+        assert_eq!(advance_one(input, 4), 1);
     }
 }
