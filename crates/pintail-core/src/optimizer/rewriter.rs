@@ -17,6 +17,7 @@ use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
 use pintail_parser::ast::ComparisonOp;
+use pintail_parser::ast::JoinType;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A rule changing an expression can enable another, also on the expressions below it; this many
@@ -45,6 +46,32 @@ pub fn rewrite_plan(op: &mut LogicalOperator) {
             if !split_appending(expressions) {
                 break;
             }
+        }
+    } else if let LogicalOperatorKind::Join {
+        join_type: JoinType::Inner | JoinType::Semi,
+        predicate: Some(predicate),
+        ..
+    }
+    | LogicalOperatorKind::AsOfJoin {
+        join_type: JoinType::Inner | JoinType::Semi,
+        predicate: Some(predicate),
+        ..
+    } = &mut op.kind
+    {
+        // each condition that is not a comparison is a root of its own (`ExtractJoinConditions` splits them), where
+        // `JoinDependentFilterRule` derives what one side alone must pass; the pushdown splits that off again
+        let mut conjuncts = Vec::new();
+        split_conjuncts(
+            std::mem::replace(predicate, BoundExpr::constant(Value::boolean(true))),
+            &mut conjuncts,
+        );
+        for conjunct in &mut conjuncts {
+            rewrite_with(conjunct, Root::Join, true);
+        }
+        *predicate = conjunction_of(conjuncts);
+        if let LogicalOperatorKind::AsOfJoin { left, right, .. } = &mut op.kind {
+            rewrite_expression(left, false);
+            rewrite_expression(right, false);
         }
     } else {
         for expr in op.expressions_mut() {
@@ -111,23 +138,34 @@ pub(crate) fn split_conjuncts(expr: BoundExpr, result: &mut Vec<BoundExpr>) {
 /// `ExpressionRewriter::ApplyRules`. `in_filter` says the expression is the root of a filter,
 /// where NULL has the same effect as false.
 pub(crate) fn rewrite_expression(expr: &mut BoundExpr, in_filter: bool) {
-    rewrite_with(expr, in_filter, true);
+    rewrite_with(expr, if in_filter { Root::Filter } else { Root::None }, true);
 }
 
 /// [`rewrite_expression`] for a filter after the pushdown, without `ConstantFoldingRule` and
 /// `MonotonePreimageRule`: C++ applies the rules once before it, so the auxiliary `e(b) op e(c)`
 /// filters of windows stay as the pushdown makes them.
 pub(crate) fn rewrite_pushed_filter(expr: &mut BoundExpr) {
-    rewrite_with(expr, true, false);
+    rewrite_with(expr, Root::Filter, false);
 }
 
-fn rewrite_with(expr: &mut BoundExpr, in_filter: bool, preimage: bool) {
+/// What an expression the rules see is the root of (the `is_root` and operator rules check).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    /// none: a child, or an expression of another operator
+    None,
+    /// a filter's conjunct, where NULL has the same effect as false
+    Filter,
+    /// a condition of an INNER or SEMI join, not a comparison
+    Join,
+}
+
+fn rewrite_with(expr: &mut BoundExpr, root: Root, preimage: bool) {
     for _ in 0..MAX_ROUNDS {
         for child in expr.children_mut() {
-            rewrite_with(child, false, preimage);
+            rewrite_with(child, Root::None, preimage);
         }
         let alias = expr.alias.clone();
-        if !apply_rules(expr, in_filter, preimage) {
+        if !apply_rules(expr, root, preimage) {
             return;
         }
         if !alias.is_empty() {
@@ -136,7 +174,8 @@ fn rewrite_with(expr: &mut BoundExpr, in_filter: bool, preimage: bool) {
     }
 }
 
-fn apply_rules(expr: &mut BoundExpr, in_filter: bool, preimage: bool) -> bool {
+fn apply_rules(expr: &mut BoundExpr, root: Root, preimage: bool) -> bool {
+    let in_filter = root == Root::Filter;
     (preimage && constant_folding(expr))
         || equal_or_null_simplification(expr, in_filter)
         || date_part_simplification(expr)
@@ -164,7 +203,7 @@ fn apply_rules(expr: &mut BoundExpr, in_filter: bool, preimage: bool) -> bool {
         || cast_comparison_simplification(expr)
         || not_comparison_simplification(expr)
         || not_conjunction_simplification(expr)
-        || join_dependent_filter(expr, in_filter)
+        || (root != Root::None && join_dependent_filter(expr))
         || (in_filter && predicate_factoring(expr))
         || list_comprehension_rewrite(expr)
         || contains_to_in_clause(expr)
@@ -745,10 +784,7 @@ fn conjuncts_per_table(expr: &BoundExpr, result: &mut BTreeMap<usize, Vec<BoundE
 /// `JoinDependentFilterRule`: `(a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)` needs a join to tell,
 /// but a row of `a` can only pass with `a.x = 1 OR a.x = 3`, whichever `b` it meets. Those filters
 /// go next to the original, which stays, and can then go down to the tables.
-fn join_dependent_filter(expr: &mut BoundExpr, in_filter: bool) -> bool {
-    if !in_filter {
-        return false;
-    }
+fn join_dependent_filter(expr: &mut BoundExpr) -> bool {
     let BoundExprKind::Conjunction { and: false, children } = &expr.kind else {
         return false;
     };
