@@ -115,20 +115,28 @@ struct Open {
     stream: Mutex<Weak<StreamSlot>>,
     /// the Postgres settings the client has set
     settings: Mutex<compat::Settings>,
+    /// why the server ended the session, if it did
+    ended: OnceLock<crate::audit::Ended>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
         self.server.unregister_session(&self.key);
+        let ended = match self.ended.get() {
+            Some(ended) => *ended,
+            // shutdown ends the connections left
+            None if *self.server.stopping.borrow() => crate::audit::Ended::Shutdown,
+            None => crate::audit::Ended::Client,
+        };
         tracing::info!(
             target: "pintail_server::session",
             session = self.who.session, user = %self.who.user, database = %self.who.database,
             statements = self.statements.load(Ordering::Relaxed), seconds = self.opened.elapsed().as_secs_f64(),
-            "session closed"
+            ended = ended.label(), "session closed"
         );
         if let Some(audit) = &self.who.audit {
             let statements = self.statements.load(Ordering::Relaxed);
-            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64());
+            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64(), ended);
         }
     }
 }
@@ -177,6 +185,13 @@ impl Session {
         }
     }
 
+    /// Records why the server ends the session, for its `session closed` lines, if it has opened.
+    async fn end(&self, why: crate::audit::Ended) {
+        if let Some(open) = &*self.open.lock().await {
+            let _ = open.ended.set(why);
+        }
+    }
+
     /// Where the login of a token stores whether it logged in a user `[[users]]` lacks.
     pub(crate) fn by_claim(&self) -> Arc<AtomicBool> {
         self.by_claim.clone()
@@ -198,6 +213,7 @@ impl Session {
     async fn open<C: ClientInfo>(&self, client: &C) -> PgWireResult<Arc<Open>> {
         let expires = self.token_expires.load(Ordering::Relaxed);
         if expires != 0 && crate::oidc::now_secs() > expires {
+            self.end(crate::audit::Ended::TokenExpired).await;
             // FATAL: the client is told why, and the connection closes
             return Err(encode::server_error(
                 "28000",
@@ -211,6 +227,7 @@ impl Session {
             .server
             .may_go_on(&user, &database, self.by_claim.load(Ordering::Relaxed))
         {
+            self.end(crate::audit::Ended::AccessRevoked).await;
             // FATAL, as above: `[[users]]` was reloaded without this user, or without its database
             return Err(encode::server_error(
                 "28000",
@@ -274,6 +291,7 @@ impl Session {
             key,
             stream: Mutex::default(),
             settings: Mutex::default(),
+            ended: OnceLock::new(),
         });
         *open = Some(made.clone());
         Ok(made)
