@@ -72,6 +72,7 @@ pub fn push_down_types(plan: &mut LogicalOperator) {
 pub(super) fn clone_scan(scan: &CsvScanData) -> CsvScanData {
     CsvScanData {
         function_name: scan.function_name.clone(),
+        call: scan.call.clone(),
         files: scan.files.clone(),
         options: scan.options.clone(),
         names: scan.names.clone(),
@@ -93,6 +94,7 @@ pub(super) fn clone_scan(scan: &CsvScanData) -> CsvScanData {
         column_order: scan.column_order.clone(),
         file_filters: scan.file_filters.clone(),
         total_files: scan.total_files,
+        pruned_filters: scan.pruned_filters.clone(),
     }
 }
 

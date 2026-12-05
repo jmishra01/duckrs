@@ -1060,6 +1060,9 @@ pub struct Binder<'a> {
     column_orders: std::collections::HashMap<usize, crate::execution::multi_file::ColumnOrder>,
     /// The COPY being bound is about JSON.
     copy_json: bool,
+    /// A COPY FROM is being bound: the file scan it reads through is no call the user made (`bind_info`), so
+    /// EXPLAIN (SQL) cannot call it again
+    copy_from: bool,
     /// ... and about GeoJSON: newline-delimited (`GEOJSONL`) or not
     copy_geojson: Option<bool>,
     /// Binding what a table function was given: `TableFunctionBinder` reads a name as its text.
@@ -1218,6 +1221,7 @@ impl<'a> Binder<'a> {
             next_table_index: 0,
             column_orders: std::collections::HashMap::new(),
             copy_json: false,
+            copy_from: false,
             copy_geojson: None,
             table_function_argument: false,
             defining: false,

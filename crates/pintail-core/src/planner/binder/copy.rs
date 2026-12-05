@@ -294,6 +294,8 @@ struct CsvArguments {
     user_arguments: Vec<(String, String)>,
     /// `MultiFileOptions::schema`: the columns the files are mapped onto
     schema: Option<Value>,
+    /// the arguments of the call, positional ones with an empty name (`CsvScanData::call`)
+    call: Option<Vec<(String, Value)>>,
 }
 
 impl Binder<'_> {
@@ -452,8 +454,10 @@ impl Binder<'_> {
         };
         let mut paths = None;
         let mut ignore_given = None;
+        let mut call = Vec::with_capacity(args.len());
         for argument in &args {
             let value = self.constant_argument(&argument.expr)?;
+            call.push((argument.name.clone(), value.clone()));
             if argument.name.is_empty() {
                 if paths.is_some() {
                     return Err(binder_error(format!("{name} takes one positional parameter")));
@@ -913,6 +917,7 @@ impl Binder<'_> {
             ));
         }
         result.options.auto_detect = result.auto_detect.unwrap_or(true);
+        result.call = Some(call);
         Ok(result)
     }
 
@@ -1087,6 +1092,9 @@ impl Binder<'_> {
     pub(super) fn bind_read_csv(&mut self, call: &FunctionExpr, table_ref: &TableRef) -> Result<LogicalOperator> {
         let name = call.name.name.to_lowercase();
         let mut arguments = self.csv_arguments(&name, call)?;
+        if self.copy_from {
+            arguments.call = None;
+        }
         match arguments.schema.take() {
             Some(schema) if !arguments.files.is_empty() => {
                 self.bind_csv_with_schema(&name, arguments, &schema, table_ref)
@@ -1324,6 +1332,7 @@ impl Binder<'_> {
         };
         let scan = CsvScanData {
             function_name: name.to_string(),
+            call: arguments.call.clone(),
             files,
             rejects,
             hive,
@@ -1348,6 +1357,7 @@ impl Binder<'_> {
             column_order: self.column_order(table_index),
             file_filters: String::new(),
             total_files: None,
+            pruned_filters: Vec::new(),
             virtual_columns,
         };
         Ok(LogicalOperator::new(
@@ -1385,6 +1395,7 @@ impl Binder<'_> {
         });
         let scan = CsvScanData {
             function_name: name.to_string(),
+            call: arguments.call,
             files: Vec::new(),
             options: arguments.options,
             names,
@@ -1404,6 +1415,7 @@ impl Binder<'_> {
             column_order: Default::default(),
             file_filters: String::new(),
             total_files: None,
+            pruned_filters: Vec::new(),
             virtual_columns: Vec::new(),
         };
         Ok(LogicalOperator::new(
@@ -2118,7 +2130,8 @@ impl Binder<'_> {
             &format!("SELECT * FROM {reader}({})", arguments.join(", ")),
             "Expected a single SELECT statement",
         )?;
-        self.bind_insert(&InsertStatement {
+        let copy_from = std::mem::replace(&mut self.copy_from, true);
+        let bound = self.bind_insert(&InsertStatement {
             cte_map: Default::default(),
             table: info.table.clone(),
             table_alias: None,
@@ -2127,7 +2140,9 @@ impl Binder<'_> {
             values: InsertValues::Select(Box::new(select)),
             on_conflict: None,
             returning: Vec::new(),
-        })
+        });
+        self.copy_from = copy_from;
+        bound
     }
 
     /// The query of a COPY TO, sorted by its `ORDER BY` option (`ParseOrderByColumns`), with the checks of

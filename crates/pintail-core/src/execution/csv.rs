@@ -231,6 +231,10 @@ pub struct CsvFile {
 pub struct CsvScanData {
     /// the function called (`read_csv`, `read_csv_auto`), which EXPLAIN names
     pub function_name: String,
+    /// the arguments of the call, positional ones with an empty name, as the binder evaluated them
+    /// (`LogicalGet::parameters` and `named_parameters`), which EXPLAIN (SQL) calls the function with again;
+    /// `None` of a scan no call made, as that of COPY FROM
+    pub call: Option<Vec<(String, Value)>>,
     pub files: Vec<CsvFile>,
     pub options: CsvReadOptions,
     /// the columns that come from the files
@@ -269,6 +273,10 @@ pub struct CsvScanData {
     pub file_filters: String,
     /// how many files there were before filters left some out
     pub total_files: Option<usize>,
+    /// the filters worked out for every file, that left files out and are no longer in the plan
+    /// (`file_filter_expressions`), over the scan's output columns; EXPLAIN (SQL) reads all the files again, so
+    /// it needs them
+    pub pruned_filters: Vec<crate::planner::expression::BoundExpr>,
 }
 
 /// The tables that `store_rejects` fills (`CSVRejectsTable`).
