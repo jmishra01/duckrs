@@ -24,7 +24,7 @@
 //! more arrive. It is all or nothing: in the session's transaction if it names one, else in one of its own.
 
 use crate::Server;
-use crate::audit::Login;
+use crate::audit::{Ended, Login};
 use crate::flight_catalog::{self, KeySide};
 use crate::flight_session_options as options;
 use crate::flight_sql_info;
@@ -97,6 +97,8 @@ pub(crate) struct FlightSession {
     ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
     /// whether a token's `databases_claim` logged its user in, the user not in `[[users]]`
     by_claim: bool,
+    /// why the session ended, once the server or the client ended it
+    ended: std::sync::OnceLock<Ended>,
     /// one of `limits.max_connections`, held while the session is
     _slot: OwnedSemaphorePermit,
     /// one of its database's `[tenants]` `max_connections`, if it has a quota
@@ -165,6 +167,11 @@ impl FlightSession {
         }
     }
 
+    /// Records why the session ends; the first reason given is kept.
+    pub(crate) fn end(&self, why: Ended) {
+        let _ = self.ended.set(why);
+    }
+
     /// Interrupts the query the session runs, if one.
     pub(crate) fn interrupt(&self) {
         self.interrupt.interrupt();
@@ -173,15 +180,16 @@ impl FlightSession {
 
 impl Drop for FlightSession {
     fn drop(&mut self) {
+        let ended = self.ended.get().copied().unwrap_or(Ended::Client);
         tracing::info!(
             target: "pintail_server::session",
             session = self.who.session, user = %self.who.user, database = %self.who.database,
             statements = self.statements.load(Ordering::Relaxed), seconds = self.opened.elapsed().as_secs_f64(),
-            "session closed"
+            ended = ended.label(), "session closed"
         );
         if let Some(audit) = &self.who.audit {
             let statements = self.statements.load(Ordering::Relaxed);
-            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64());
+            audit.session_closed(&self.who, statements, self.opened.elapsed().as_secs_f64(), ended);
         }
     }
 }
@@ -331,6 +339,7 @@ impl Flight {
                     // a token that has expired since ends its session
                     let verifier = self.server.oidc.as_ref().expect("jwt");
                     if let Err(reason) = verifier.user(token) {
+                        session.end(Ended::TokenExpired);
                         crate::lock(&self.server.flight_sessions).remove(&key);
                         return Err(Status::unauthenticated(format!(
                             "the bearer token is no longer valid: {reason}"
@@ -341,6 +350,7 @@ impl Flight {
                     .server
                     .may_go_on(&session.who.user, &session.who.database, session.by_claim)
                 {
+                    session.end(Ended::AccessRevoked);
                     crate::lock(&self.server.flight_sessions).remove(&key);
                     return Err(Status::unauthenticated(format!(
                         "user {:?} may no longer open database {:?}: the server's users changed",
@@ -490,6 +500,7 @@ impl Flight {
             running: Mutex::default(),
             ran: Mutex::default(),
             by_claim,
+            ended: std::sync::OnceLock::new(),
             _slot: slot,
             _tenant_slot: tenant_slot,
         });
@@ -521,7 +532,13 @@ impl Flight {
                 .map_or(u64::MAX, |flight| flight.session_idle_secs),
         );
         // a session that runs a query has another reference, which keeps it until the query ends
-        crate::lock(&self.server.flight_sessions).retain(|_, session| session.idle() < idle);
+        crate::lock(&self.server.flight_sessions).retain(|_, session| {
+            let keep = session.idle() < idle;
+            if !keep {
+                session.end(Ended::Idle);
+            }
+            keep
+        });
     }
 }
 
@@ -639,6 +656,7 @@ impl Flight {
         let session = self.session(&request).await?;
         options::CloseSessionRequest::decode(request.into_inner().body)
             .map_err(|_| Status::invalid_argument("a CloseSession that is no CloseSessionRequest"))?;
+        session.end(Ended::Client);
         crate::lock(&self.server.flight_sessions).retain(|_, other| !Arc::ptr_eq(other, &session));
         let status = if crate::lock(&session.running).is_some() {
             options::CloseStatus::Closing

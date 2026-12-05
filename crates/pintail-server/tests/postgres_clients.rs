@@ -1551,6 +1551,7 @@ async fn the_audit_log_has_logins_statements_and_sessions() {
         (&closed["event"], &closed["session"], &closed["statements"]),
         (&"session closed".into(), &session, &4.into())
     );
+    assert_eq!(closed["ended"], "client");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1922,6 +1923,11 @@ async fn a_session_ends_when_its_token_expires() {
         salted_password: String::new(),
         databases: vec!["sales".into()],
     });
+    let audit = dir.0.join("audit.jsonl");
+    config.audit = Some(pintail_server::config::Audit {
+        path: audit.clone(),
+        statements: pintail_server::config::AuditStatements::None,
+    });
     let address = start_with(config).await;
     let carol = "carol@example.com";
     let by_token = connect_as(address, carol, &jwt(&key, carol, 3), "sales").await.unwrap();
@@ -1939,6 +1945,12 @@ async fn a_session_ends_when_its_token_expires() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(by_token.is_closed());
+    let lines = audit_lines(&audit, |line| line["event"] == "session closed").await;
+    let closed = lines.iter().find(|line| line["event"] == "session closed").unwrap();
+    assert_eq!(
+        (&closed["user"], &closed["ended"]),
+        (&carol.into(), &"token expired".into())
+    );
     assert_eq!(simple_rows(&by_password, "SELECT 1").await, [[Some("1".to_string())]]);
     // a new token logs in again
     let again = connect_as(address, carol, &jwt(&key, carol, 300), "sales")
@@ -2090,4 +2102,69 @@ async fn sighup_reloads_the_users_of_the_server_binary() {
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
     assert!(log.contains("added: carol"), "{log}");
+}
+
+/// Reloads of `[[users]]` have audit lines, and a session the server ends says why in its `session closed` line.
+#[tokio::test]
+async fn audit_lines_have_user_reloads_and_why_sessions_ended() {
+    use pintail_server::config::{Audit, AuditStatements};
+    let dir = TempDir::new("audit-ended");
+    let path = dir.0.join("audit.jsonl");
+    let mut config = test_config();
+    config.users[0].databases = vec!["sales".into(), "hr".into()];
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::None,
+    });
+    let (server, address) = start_server(config.clone()).await;
+    let revoked = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();
+    let stopped = connect(address).await;
+    for client in [&revoked, &stopped] {
+        simple_rows(client, "SELECT 1").await;
+    }
+
+    let mut empty = config.clone();
+    empty.users.clear();
+    assert!(server.reload_users(&empty).is_err());
+    let mut fewer = config.clone();
+    fewer.users[0].databases = vec!["sales".into()];
+    let mut bob = fewer.users[0].clone();
+    bob.name = "bob \"b\"".into();
+    fewer.users.push(bob);
+    server.reload_users(&fewer).unwrap();
+    assert_eq!(sqlstate(&revoked.simple_query("SELECT 1").await.unwrap_err()), "28000");
+    assert!(closes(&revoked).await);
+    server.shutdown(Duration::from_millis(100)).await;
+
+    let lines = audit_lines(&path, |line| line["ended"] == "shutdown").await;
+    let reloads: Vec<_> = lines.iter().filter(|line| line["event"] == "users reloaded").collect();
+    assert_eq!(reloads.len(), 2, "{lines:?}");
+    assert_eq!(reloads[0]["outcome"], "failed");
+    assert!(
+        reloads[0]["reason"].as_str().unwrap().contains("nobody could log in"),
+        "{}",
+        reloads[0]
+    );
+    assert_eq!(
+        (
+            &reloads[1]["outcome"],
+            &reloads[1]["users"],
+            &reloads[1]["added"],
+            &reloads[1]["removed"],
+            &reloads[1]["changed"]
+        ),
+        (
+            &"ok".into(),
+            &2.into(),
+            &serde_json::json!(["bob \"b\""]),
+            &serde_json::json!([]),
+            &serde_json::json!(["alice"])
+        )
+    );
+    let ended: Vec<_> = lines
+        .iter()
+        .filter(|line| line["event"] == "session closed")
+        .map(|line| (line["database"].as_str().unwrap(), line["ended"].as_str().unwrap()))
+        .collect();
+    assert_eq!(ended, [("hr", "access revoked"), ("sales", "shutdown")]);
 }

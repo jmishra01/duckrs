@@ -214,6 +214,23 @@ impl Server {
     /// statement or call. Sessions of users still there go on, whatever their new password. The rest of `config` is
     /// not taken: it needs a restart. Says what changed; on an error the server keeps its users.
     pub fn reload_users(&self, config: &Config) -> Result<String, String> {
+        let reload = self.take_users(config);
+        if let Some(audit) = &self.audit {
+            audit.users_reloaded(reload.as_ref().map_err(String::as_str));
+        }
+        reload.map(|reload| {
+            format!(
+                "{} users; added: {}; removed: {}; changed: {}",
+                reload.users,
+                list_or_none(&reload.added),
+                list_or_none(&reload.removed),
+                list_or_none(&reload.changed)
+            )
+        })
+    }
+
+    /// [`Server::reload_users`] without its report and audit line.
+    fn take_users(&self, config: &Config) -> Result<UsersReload, String> {
         config.check()?;
         if config.users.is_empty() {
             return Err("no [[users]], so nobody could log in".into());
@@ -228,29 +245,24 @@ impl Server {
         }
         let mut users = self.users.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let named = |list: &[config::User], name: &str| list.iter().find(|user| user.name == name).cloned();
-        let mut added = Vec::new();
-        let mut changed = Vec::new();
+        let mut reload = UsersReload {
+            users: config.users.len(),
+            ..UsersReload::default()
+        };
         for user in &config.users {
             match named(&users, &user.name) {
-                None => added.push(user.name.as_str()),
-                Some(old) if old != *user => changed.push(user.name.as_str()),
+                None => reload.added.push(user.name.clone()),
+                Some(old) if old != *user => reload.changed.push(user.name.clone()),
                 Some(_) => {}
             }
         }
-        let removed: Vec<&str> = users
+        reload.removed = users
             .iter()
             .filter(|user| named(&config.users, &user.name).is_none())
-            .map(|user| user.name.as_str())
+            .map(|user| user.name.clone())
             .collect();
-        let report = format!(
-            "{} users; added: {}; removed: {}; changed: {}",
-            config.users.len(),
-            list_or_none(&added),
-            list_or_none(&removed),
-            list_or_none(&changed)
-        );
         *users = config.users.clone().into();
-        Ok(report)
+        Ok(reload)
     }
 
     /// Whether a session of user `name` on `database` may go on: its user is in `[[users]]` and may still open the
@@ -586,6 +598,9 @@ impl Server {
     /// each database file is checkpointed, so it holds every committed change without its WAL, and closed.
     pub async fn shutdown(&self, grace: Duration) -> Shutdown {
         self.stopping.send_replace(true);
+        for session in lock(&self.flight_sessions).values() {
+            session.end(audit::Ended::Shutdown);
+        }
         // Flight sessions are logins, not connections: those not running a query (which holds another reference) end
         // now, the others are interrupted with the Postgres sessions below
         lock(&self.flight_sessions).retain(|_, session| Arc::strong_count(session) > 1);
@@ -674,8 +689,18 @@ pub fn hash_password(password: &str) -> (Vec<u8>, Vec<u8>) {
     (salt, salted)
 }
 
+/// What a reload of `[[users]]` changed: how many users there are now, and the names of those added, removed and
+/// changed (a new password, or other databases).
+#[derive(Debug, Default)]
+pub(crate) struct UsersReload {
+    users: usize,
+    added: Vec<String>,
+    removed: Vec<String>,
+    changed: Vec<String>,
+}
+
 /// `names` apart by commas, or `none`.
-fn list_or_none(names: &[&str]) -> String {
+fn list_or_none(names: &[String]) -> String {
     if names.is_empty() {
         "none".into()
     } else {

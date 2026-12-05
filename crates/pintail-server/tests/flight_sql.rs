@@ -1804,6 +1804,39 @@ async fn the_audit_log_has_flight_logins_statements_and_sessions() {
     assert_eq!(lines[1]["database"], "sales");
     assert_eq!(lines[3]["rows"], 1);
     assert_eq!(lines[4]["statements"], 2);
+    assert_eq!(lines[4]["ended"], "client");
+}
+
+/// A Flight session closed for being idle, or by shutdown, says so in its audit line.
+#[tokio::test]
+async fn flight_audit_lines_say_why_a_session_ended() {
+    use pintail_server::config::{Audit, AuditStatements};
+    let path = std::env::temp_dir().join(format!("pintail-flight-ended-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut config = config();
+    config.flight.as_mut().unwrap().session_idle_secs = 1;
+    config.audit = Some(Audit {
+        path: path.clone(),
+        statements: AuditStatements::None,
+    });
+    let (server, address) = start(config).await;
+    let mut idle = logged_in(address).await;
+    assert!(query(&mut idle, "SELECT 1").await.is_ok());
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    // the next call closes the sessions idle too long
+    let mut stays = logged_in(address).await;
+    assert!(query(&mut stays, "SELECT 1").await.is_ok());
+    server.shutdown(Duration::from_millis(100)).await;
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let ended: Vec<String> = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["event"] == "session closed")
+        .map(|line| line["ended"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ended, ["idle", "shutdown"]);
 }
 
 /// A database's `[tenants]` `max_connections` refuses a Flight SQL login past it; other databases still take one, and
@@ -2252,7 +2285,10 @@ async fn a_flight_session_ends_when_its_user_is_reloaded_away() {
     assert!(client(address).await.handshake("alice", PASSWORD).await.is_err());
     // bob's session on hr ends; he may still open sales
     let error = query(&mut bob, "SELECT 1").await.unwrap_err();
-    assert!(error.contains("may no longer open database") && error.contains("hr"), "{error}");
+    assert!(
+        error.contains("may no longer open database") && error.contains("hr"),
+        "{error}"
+    );
     let mut bob = client(address).await;
     bob.handshake("bob", PASSWORD).await.unwrap();
     assert!(query(&mut bob, "SELECT 1").await.is_ok());

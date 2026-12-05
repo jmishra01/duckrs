@@ -39,6 +39,33 @@ pub(crate) struct Attempt<'a> {
     pub(crate) session: Option<i32>,
 }
 
+/// Why a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// the client closed it: its connection (Postgres) or a `CloseSession` (Flight)
+    Client,
+    /// unused past `[flight] session_idle_secs`
+    Idle,
+    /// the token it logged in with expired
+    TokenExpired,
+    /// `[[users]]` was reloaded without its user, or without its database for the user
+    AccessRevoked,
+    /// the server stopped
+    Shutdown,
+}
+
+impl Ended {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Ended::Client => "client",
+            Ended::Idle => "idle",
+            Ended::TokenExpired => "token expired",
+            Ended::AccessRevoked => "access revoked",
+            Ended::Shutdown => "shutdown",
+        }
+    }
+}
+
 /// How a login ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Login {
@@ -96,11 +123,32 @@ impl AuditLog {
         self.write(line);
     }
 
-    pub(crate) fn session_closed(&self, who: &Who, statements: u64, seconds: f64) {
+    /// A session that closed; `ended` says why (see [`Ended`]).
+    pub(crate) fn session_closed(&self, who: &Who, statements: u64, seconds: f64, ended: Ended) {
         let mut line = Line::new("session closed");
         line.who(who);
         line.number("statements", statements);
         line.number("seconds", seconds);
+        line.text("ended", ended.label());
+        self.write(line);
+    }
+
+    /// A reload of `[[users]]`: the users it took, by name, or why it took none.
+    pub(crate) fn users_reloaded(&self, reload: Result<&crate::UsersReload, &str>) {
+        let mut line = Line::new("users reloaded");
+        match reload {
+            Ok(reload) => {
+                line.text("outcome", "ok");
+                line.number("users", reload.users);
+                line.names("added", &reload.added);
+                line.names("removed", &reload.removed);
+                line.names("changed", &reload.changed);
+            }
+            Err(reason) => {
+                line.text("outcome", "failed");
+                line.text("reason", reason);
+            }
+        }
         self.write(line);
     }
 
@@ -178,6 +226,19 @@ impl Line {
     fn number(&mut self, key: &str, value: impl std::fmt::Display) {
         self.key(key);
         self.0.push_str(&value.to_string());
+    }
+
+    /// `names` as a JSON array of strings.
+    fn names(&mut self, key: &str, names: &[String]) {
+        self.key(key);
+        self.0.push('[');
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                self.0.push(',');
+            }
+            quote(&mut self.0, name);
+        }
+        self.0.push(']');
     }
 
     fn who(&mut self, who: &Who) {
