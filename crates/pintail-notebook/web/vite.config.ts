@@ -10,5 +10,6 @@ export default defineConfig({
       '/api': { target: `http://127.0.0.1:${process.env.PINTAIL_NOTEBOOK_PORT ?? 8765}`, changeOrigin: true },
     },
   },
-  build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
+  // CodeMirror and Arrow make one chunk of about 650 kB (about 200 kB gzipped), loaded once from this machine
+  build: { outDir: 'dist', emptyOutDir: true, sourcemap: false, chunkSizeWarningLimit: 1000 },
 });

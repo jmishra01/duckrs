@@ -1,6 +1,8 @@
 // The notebook server's API. The token comes once in the URL the terminal prints (`?token=`); it is kept in
 // sessionStorage, taken out of the address bar, and sent as a bearer token on every request.
 
+import { tableFromIPC, type Table } from 'apache-arrow';
+
 const KEY = 'pintail-notebook-token';
 
 function takeToken(): string | null {
@@ -34,15 +36,23 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!token) throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
-  const response = await fetch(`/api${path}`, {
-    ...init,
-    headers: { ...init.headers, Authorization: `Bearer ${token}` },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      ...init,
+      headers: { ...init.headers, Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    throw new ApiError(0, 'The notebook server is not answering. Is `pintail notebook` still running?');
+  }
+  return response;
+}
+
+async function failure(response: Response): Promise<ApiError> {
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new ApiError(response.status, body.error ?? response.statusText);
-  return body as T;
+  return new ApiError(response.status, body.error ?? response.statusText);
 }
 
 export interface Info {
@@ -51,4 +61,70 @@ export interface Info {
   version: string;
 }
 
-export const info = () => call<Info>('/info');
+export async function info(): Promise<Info> {
+  const response = await send('/info');
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
+/** An error of the SQL, with its place in the cell when the engine gave one. */
+export interface SqlError {
+  error: string;
+  kind: string;
+  message: string;
+  line?: number;
+  column?: number;
+  /** UTF-16 offset in the cell's text */
+  position?: number;
+  length?: number;
+}
+
+/** Some rows of a result. */
+export interface Page {
+  id: number;
+  table: Table;
+  done: boolean;
+  elapsedMs: number;
+}
+
+export type Outcome = { ok: true; page: Page } | { ok: false; error: SqlError };
+
+async function outcome(response: Response): Promise<Outcome> {
+  if (response.headers.get('x-sql-error') === 'true') {
+    return { ok: false, error: (await response.json()) as SqlError };
+  }
+  if (!response.ok) throw await failure(response);
+  const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
+  return {
+    ok: true,
+    page: {
+      id: Number(response.headers.get('x-result-id')),
+      table,
+      done: response.headers.get('x-done') === 'true',
+      elapsedMs: Number(response.headers.get('x-elapsed-ms') ?? 0),
+    },
+  };
+}
+
+/** Runs a cell's SQL; answers with its first `rows` rows or its error. */
+export async function run(sql: string, rows = 2000): Promise<Outcome> {
+  const response = await send('/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql, rows }),
+  });
+  return outcome(response);
+}
+
+/** The next `rows` rows of an open result. A result that another run closed is an ApiError with status 410. */
+export async function nextPage(id: number, rows = 5000): Promise<Outcome> {
+  return outcome(await send(`/results/${id}?rows=${rows}`));
+}
+
+export async function closeResult(id: number): Promise<void> {
+  await send(`/results/${id}`, { method: 'DELETE' }).catch(() => undefined);
+}
+
+export async function cancel(): Promise<void> {
+  await send('/cancel', { method: 'POST' }).catch(() => undefined);
+}

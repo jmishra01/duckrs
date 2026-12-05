@@ -2020,6 +2020,7 @@ dependencies = [
 name = "pintail-notebook"
 version = "1.0.0"
 dependencies = [
+ "arrow-ipc",
  "axum",
  "clap",
  "pintail",

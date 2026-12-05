@@ -12,7 +12,7 @@ const TOKEN: &str = "0123456789abcdef";
 async fn start() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = Arc::new(App::new(Database::open_in_memory().unwrap(), ":memory:", TOKEN));
+    let app = Arc::new(App::new(Database::open_in_memory().unwrap(), ":memory:", TOKEN).unwrap());
     tokio::spawn(serve(app, listener, std::future::pending()));
     address
 }

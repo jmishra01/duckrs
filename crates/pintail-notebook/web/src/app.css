@@ -5,7 +5,13 @@
   --mute: light-dark(#5b605e, #9aa29f);
   --line: light-dark(#e2e5e4, #262a29);
   --panel: light-dark(#f6f7f7, #121414);
+  --active: light-dark(#f2f6f4, #161a19);
+  --sel: light-dark(#cdeedb, #24443a);
   --mint: #b8f5d0;
+  --kw: light-dark(#0050c8, #7fb4ff);
+  --str: light-dark(#0a7a3b, #8be0ad);
+  --num: light-dark(#9a3b00, #ffb37a);
+  --type: light-dark(#7a2e9a, #d7a6ff);
   --err: light-dark(#b42318, #ff8a80);
   --errbg: light-dark(#fdecea, #2a1513);
   --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;

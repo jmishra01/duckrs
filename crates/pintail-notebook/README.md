@@ -48,9 +48,31 @@ cd crates/pintail-notebook/web && npm run dev
 Open `http://localhost:5173/?token=…` with the token the server printed. Set `PINTAIL_NOTEBOOK_PORT` for Vite when the
 server is on another port.
 
+## How a cell runs
+
+All cells run on one connection (the kernel, `src/kernel.rs`), on a thread of its own, so what one cell sets up
+(`SET`, `USE`, temporary tables, a transaction) the next one sees. The rows of a result stream from the engine as they
+are made, through a channel a few chunks deep: the page gets the first 2,000 rows at once and asks for more as it
+scrolls (5,000, then twice as many each time, up to 100,000), so a result of millions of rows is never all in the
+server's memory. While a result is open the connection is still inside its query, so one result is open at a time:
+running a cell closes the one before (asking it for more rows then answers 410).
+
+The page keeps the rows it has read, as Arrow; scrolling to the end of all 6,001,215 rows of four columns of TPC-H
+SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only the rows in view.
+
 ## Routes
 
 | Route | |
 |---|---|
 | `GET /api/info` | the open database, whether it is read-only, and the engine's `version()` |
+| `POST /api/run` `{"sql", "rows"}` | runs the SQL; the first `rows` rows of the last statement's result |
+| `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
+| `DELETE /api/results/{id}` | closes the result; its query stops |
+| `POST /api/cancel` | stops the running query |
 | anything else | a file of the web app; a path without an extension gets `index.html` |
+
+Rows come as an Arrow IPC stream (`application/vnd.apache.arrow.stream`), each field carrying its PintailDB type in
+the metadata key `pintail.type`, with headers `x-result-id`, `x-done`, `x-rows` and `x-elapsed-ms`. An error of the
+SQL is JSON with `x-sql-error: true`: `error`, `kind`, `message`, and where the engine placed it, `line`, `column`,
+`position` and `length` (the last two in UTF-16 units, as the editor counts). A cancelled query is such an error, of
+kind `INTERRUPT`, with status 200.

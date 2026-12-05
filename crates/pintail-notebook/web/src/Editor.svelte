@@ -1,0 +1,105 @@
+<script lang="ts">
+  // A CodeMirror 6 SQL editor. Shift+Enter and Ctrl/Cmd+Enter run the cell; `mark` underlines an error's place.
+  import { onMount } from 'svelte';
+  import { basicSetup } from 'codemirror';
+  import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
+  import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
+  import { sql, PostgreSQL } from '@codemirror/lang-sql';
+  import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+  import { tags } from '@lezer/highlight';
+
+  interface Props {
+    value: string;
+    onchange: (value: string) => void;
+    onrun: () => void;
+    mark: { from: number; to: number } | null;
+  }
+  let { value, onchange, onrun, mark }: Props = $props();
+
+  let host: HTMLDivElement;
+  let view: EditorView | undefined;
+
+  const setMark = StateEffect.define<{ from: number; to: number } | null>();
+  const markField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(marks, tr) {
+      marks = marks.map(tr.changes);
+      for (const effect of tr.effects) {
+        if (effect.is(setMark)) {
+          const m = effect.value;
+          marks = m && m.to > m.from ? Decoration.set([Decoration.mark({ class: 'cm-sql-error' }).range(m.from, m.to)]) : Decoration.none;
+        }
+      }
+      // an edit clears the mark: the error was about the text as it was
+      return tr.docChanged ? Decoration.none : marks;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+
+  const colours = HighlightStyle.define([
+    { tag: tags.keyword, color: 'var(--kw)', fontWeight: '500' },
+    { tag: [tags.string, tags.special(tags.string)], color: 'var(--str)' },
+    { tag: [tags.number, tags.bool, tags.null], color: 'var(--num)' },
+    { tag: [tags.lineComment, tags.blockComment], color: 'var(--mute)', fontStyle: 'italic' },
+    { tag: [tags.typeName, tags.standard(tags.name)], color: 'var(--type)' },
+    { tag: tags.operator, color: 'var(--ink)' },
+  ]);
+
+  const theme = EditorView.theme({
+    '&': { fontSize: '13.5px', backgroundColor: 'transparent', color: 'var(--ink)' },
+    '.cm-content': { fontFamily: 'var(--mono)', padding: '10px 0', caretColor: 'var(--ink)' },
+    '.cm-gutters': { backgroundColor: 'transparent', border: 'none', color: 'var(--mute)' },
+    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--active)' },
+    '&.cm-focused': { outline: 'none' },
+    '.cm-sql-error': { textDecoration: 'underline wavy var(--err)', textUnderlineOffset: '3px', backgroundColor: 'var(--errbg)' },
+    '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--sel) !important' },
+    '.cm-tooltip': { backgroundColor: 'var(--bg)', border: '1px solid var(--line)' },
+  });
+
+  onMount(() => {
+    view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: value,
+        extensions: [
+          Prec.highest(
+            keymap.of([
+              { key: 'Shift-Enter', run: () => (onrun(), true) },
+              { key: 'Mod-Enter', run: () => (onrun(), true) },
+            ]),
+          ),
+          basicSetup,
+          sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+          syntaxHighlighting(colours),
+          theme,
+          markField,
+          EditorView.lineWrapping,
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) onchange(u.state.doc.toString());
+          }),
+          EditorView.contentAttributes.of({ 'aria-label': 'SQL' }),
+        ],
+      }),
+    });
+    view.focus();
+    return () => view?.destroy();
+  });
+
+  $effect(() => {
+    const m = mark;
+    if (!view) return;
+    const length = view.state.doc.length;
+    const clamped = m ? { from: Math.min(m.from, length), to: Math.min(m.to, length) } : null;
+    view.dispatch({
+      effects: setMark.of(clamped),
+      selection: clamped ? { anchor: clamped.from } : undefined,
+      scrollIntoView: !!clamped,
+    });
+  });
+</script>
+
+<div class="editor" bind:this={host}></div>
+
+<style>
+  .editor { min-height: 72px; }
+</style>
