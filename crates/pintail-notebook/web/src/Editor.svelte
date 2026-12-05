@@ -1,20 +1,37 @@
+<script lang="ts" module>
+  export type RunMode = 'next' | 'stay' | 'insert';
+</script>
+
 <script lang="ts">
-  // A CodeMirror 6 SQL editor. Shift+Enter and Ctrl/Cmd+Enter run the cell; `mark` underlines an error's place.
+  // A CodeMirror 6 editor for a SQL or Markdown cell. Shift+Enter runs and moves on, Ctrl/Cmd+Enter runs and stays,
+  // Alt+Enter runs and adds a cell below, Escape leaves; `mark` underlines an error's place.
   import { onMount } from 'svelte';
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
   import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
   import { sql, PostgreSQL } from '@codemirror/lang-sql';
+  import { markdown } from '@codemirror/lang-markdown';
+  import { closeCompletion } from '@codemirror/autocomplete';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
 
   interface Props {
     value: string;
+    language?: 'sql' | 'markdown';
     onchange: (value: string) => void;
-    onrun: () => void;
-    mark: { from: number; to: number } | null;
+    onrun: (mode: RunMode) => void;
+    onescape?: () => void;
+    onfocus?: () => void;
+    mark?: { from: number; to: number } | null;
+    autofocus?: boolean;
   }
-  let { value, onchange, onrun, mark }: Props = $props();
+  let { value, language = 'sql', onchange, onrun, onescape, onfocus, mark = null, autofocus = false }: Props = $props();
+
+  export function focus(at: 'start' | 'end' = 'end') {
+    if (!view) return;
+    view.focus();
+    view.dispatch({ selection: { anchor: at === 'start' ? 0 : view.state.doc.length } });
+  }
 
   let host: HTMLDivElement;
   let view: EditorView | undefined;
@@ -64,12 +81,14 @@
         extensions: [
           Prec.highest(
             keymap.of([
-              { key: 'Shift-Enter', run: () => (onrun(), true) },
-              { key: 'Mod-Enter', run: () => (onrun(), true) },
+              { key: 'Shift-Enter', run: (v) => (closeCompletion(v), onrun('next'), true) },
+              { key: 'Mod-Enter', run: (v) => (closeCompletion(v), onrun('stay'), true) },
+              { key: 'Alt-Enter', run: (v) => (closeCompletion(v), onrun('insert'), true) },
+              { key: 'Escape', run: () => (onescape ? (onescape(), true) : false) },
             ]),
           ),
           basicSetup,
-          sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+          language === 'sql' ? sql({ dialect: PostgreSQL, upperCaseKeywords: true }) : markdown(),
           syntaxHighlighting(colours),
           theme,
           markField,
@@ -77,17 +96,23 @@
           EditorView.updateListener.of((u) => {
             if (u.docChanged) onchange(u.state.doc.toString());
           }),
-          EditorView.contentAttributes.of({ 'aria-label': 'SQL' }),
+          // a list of completions left open in a cell the cursor has left would cover the next one
+          EditorView.domEventHandlers({ blur: (_, v) => void closeCompletion(v) }),
+          EditorView.focusChangeEffect.of((_, focusing) => {
+            if (focusing) onfocus?.();
+            return null;
+          }),
+          EditorView.contentAttributes.of({ 'aria-label': language === 'sql' ? 'SQL' : 'Markdown' }),
         ],
       }),
     });
-    view.focus();
+    if (autofocus) focus();
     return () => view?.destroy();
   });
 
   $effect(() => {
     const m = mark;
-    if (!view) return;
+    if (!view || (!m && !view.state.field(markField).size)) return;
     const length = view.state.doc.length;
     const clamped = m ? { from: Math.min(m.from, length), to: Math.min(m.to, length) } : null;
     view.dispatch({

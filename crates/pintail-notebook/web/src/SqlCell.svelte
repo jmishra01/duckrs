@@ -1,15 +1,25 @@
 <script lang="ts">
-  // One SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error).
+  // A SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error). The notebook runs it
+  // through `run()` too (Run all), and moves on after a run through `onran`.
   import type { Table } from 'apache-arrow';
-  import Editor from './Editor.svelte';
+  import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, nextPage, run, type SqlError } from './api';
+  import { ApiError, cancel, nextPage, run as runSql, type SqlError } from './api';
+  import { remember } from './history';
 
   interface Props {
-    sql: string;
-    onchange: (sql: string) => void;
+    source: string;
+    notebook: string | null;
+    autofocus?: boolean;
+    /** the run number the notebook gives each run, as [n] */
+    nextCount: () => number;
+    onchange: (source: string) => void;
+    /** after a run from the keyboard: what to do next */
+    onran: (mode: RunMode) => void;
+    onfocus: () => void;
+    onrunning: (running: boolean) => void;
   }
-  let { sql, onchange }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning }: Props = $props();
 
   type CellState =
     | { kind: 'idle' }
@@ -23,8 +33,9 @@
   let loadingMore = $state(false);
   let now = $state(Date.now());
   // svelte-ignore state_referenced_locally
-  let text = $state(sql);
-  let runs = $state(0);
+  let text = $state(source);
+  let count = $state<number | null>(null);
+  let editor: Editor;
   // later pages grow, so scrolling far into millions of rows takes tens of requests, not thousands
   let pageRows = 5000;
 
@@ -40,26 +51,49 @@
     return () => clearInterval(timer);
   });
 
-  async function start() {
-    if (cell.kind === 'running') return;
+  export function focus(at: 'start' | 'end' = 'end') {
+    editor?.focus(at);
+  }
+
+  /** Runs the cell; true when it gave a result, false on an error or a stop. */
+  export async function run(): Promise<boolean> {
+    if (cell.kind === 'running') return false;
+    if (!text.trim()) {
+      cell = { kind: 'idle' };
+      return true;
+    }
     const started = Date.now();
     now = started;
     cell = { kind: 'running', started };
-    runs += 1;
+    count = nextCount();
     pageRows = 5000;
+    onrunning(true);
+    const sql = text;
     try {
-      const outcome = await run(text);
+      const outcome = await runSql(sql);
       if (outcome.ok) {
         const p = outcome.page;
         cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false };
-      } else if (outcome.error.kind === 'INTERRUPT') {
-        cell = { kind: 'cancelled', elapsedMs: Date.now() - started };
-      } else {
-        cell = { kind: 'error', error: outcome.error, elapsedMs: Date.now() - started };
+        remember({ sql, at: Date.now(), ok: true, rows: p.table.numRows, ms: p.elapsedMs, notebook });
+        return true;
       }
+      const elapsedMs = Date.now() - started;
+      cell = outcome.error.kind === 'INTERRUPT' ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs };
+      remember({ sql, at: Date.now(), ok: false, ms: elapsedMs, notebook });
+      return false;
     } catch (e) {
       cell = { kind: 'failed', message: (e as Error).message };
+      return false;
+    } finally {
+      onrunning(false);
     }
+  }
+
+  async function runFromKeys(mode: RunMode) {
+    const running = run();
+    // move on at once, as Jupyter does; the result lands in this cell when it comes
+    onran(mode);
+    await running;
   }
 
   async function more() {
@@ -88,20 +122,18 @@
   const ms = (n: number) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`);
 </script>
 
-<section class="cell" class:busy={cell.kind === 'running'}>
+<div class="sql">
   <div class="chead">
     {#if cell.kind === 'running'}
       <button class="run stop" type="button" onclick={cancel} aria-label="Stop the query" title="Stop">■</button>
     {:else}
-      <button class="run" type="button" onclick={start} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
+      <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
     {/if}
     <span class="tag">SQL</span>
-    <span>[{runs || ' '}]</span>
-    <span class="sp"></span>
-    <span class="hint">Shift+Enter to run</span>
+    <span class="count">[{count ?? ' '}]</span>
   </div>
 
-  <Editor value={sql} onchange={(v) => ((text = v), onchange(v))} onrun={start} {mark} />
+  <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} />
 
   {#if cell.kind !== 'idle'}
     <div class="result">
@@ -114,8 +146,8 @@
           {:else}
             {fmt.format(cell.table.numRows)}{cell.done ? '' : '+'} {cell.table.numRows === 1 && cell.done ? 'row' : 'rows'}
             · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'} · {ms(cell.elapsedMs)}
-            {#if loadingMore}<span class="loading">· loading more…</span>{/if}
-            {#if cell.closed}<span class="loading">· closed when another cell ran; run again for the rest</span>{/if}
+            {#if loadingMore}<span>· loading more…</span>{/if}
+            {#if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
           {/if}
         {:else if cell.kind === 'error'}
           {#if cell.error.line}Error at line {cell.error.line}, column {cell.error.column}{:else}Error{/if}
@@ -133,20 +165,17 @@
       {/if}
     </div>
   {/if}
-</section>
+</div>
 
 <style>
-  .cell { border: 1px solid var(--ink); border-radius: 10px; overflow: hidden; box-shadow: inset 3px 0 0 var(--mint); background: var(--bg); }
   .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--mute); }
-  .sp { flex: 1; }
-  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--mint); color: #0b0c0c; cursor: pointer; font-size: 12px; display: grid; place-items: center; }
+  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--mint); color: #0b0c0c; cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
   .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
   .tag { border: 1px solid var(--line); border-radius: 6px; padding: 0 7px; }
-  .hint { font-size: 12px; }
+  .count { font-variant-numeric: tabular-nums; min-width: 3ch; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
   .meta { font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .loading { color: var(--mute); }
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

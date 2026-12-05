@@ -59,6 +59,10 @@ export interface Info {
   database: string;
   read_only: boolean;
   version: string;
+  /** the folder the notebooks are listed from and saved to */
+  notebook_dir: string;
+  /** the notebook given on the command line, to show first */
+  notebook: string | null;
 }
 
 export async function info(): Promise<Info> {
@@ -127,4 +131,59 @@ export async function closeResult(id: number): Promise<void> {
 
 export async function cancel(): Promise<void> {
   await send('/cancel', { method: 'POST' }).catch(() => undefined);
+}
+
+export type CellKind = 'sql' | 'markdown';
+
+export interface NotebookCell {
+  id: string;
+  kind: CellKind;
+  source: string;
+}
+
+export interface NotebookFile {
+  format: 'pintail-notebook/1';
+  database?: string | null;
+  cells: NotebookCell[];
+}
+
+export interface Listed {
+  path: string;
+  modified: number;
+  size: number;
+}
+
+export async function listNotebooks(): Promise<Listed[]> {
+  const response = await send('/notebooks');
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).notebooks;
+}
+
+const notebookUrl = (path: string) => `/notebooks/${path.split('/').map(encodeURIComponent).join('/')}`;
+
+/** A notebook and its version; null when there is no such file yet. */
+export async function readNotebook(path: string): Promise<{ notebook: NotebookFile; version: string } | null> {
+  const response = await send(notebookUrl(path));
+  if (response.status === 404) return null;
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
+/** Thrown by saveNotebook when the file changed since `base` was read. */
+export class Conflict extends Error {
+  constructor(readonly version: string | null) {
+    super('The notebook file changed since it was opened.');
+  }
+}
+
+/** Saves a notebook if its file is still at `base` (null: if there is no file yet); answers with the new version. */
+export async function saveNotebook(path: string, notebook: NotebookFile, base: string | null): Promise<string> {
+  const response = await send(notebookUrl(path), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notebook, base_version: base }),
+  });
+  if (response.status === 409) throw new Conflict((await response.json()).version ?? null);
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).version;
 }

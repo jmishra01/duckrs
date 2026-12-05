@@ -21,12 +21,13 @@ use clap::Parser;
 use pintail::Database;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
 pub mod kernel;
 mod location;
+pub mod notebooks;
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -37,10 +38,20 @@ pub const DEFAULT_PORT: u16 = 8765;
 
 /// The command line of `pintail notebook`.
 #[derive(Parser, Debug)]
-#[command(name = "pintail notebook", version, about = "Write SQL in cells and see each result, in the browser")]
+#[command(
+    name = "pintail notebook",
+    version,
+    about = "Write SQL in cells and see each result, in the browser",
+    after_help = "FILES are a database, a notebook (.pnb), or both. A notebook alone opens the database it was saved \
+                  with. With no database, the database is in memory."
+)]
 pub struct Options {
-    /// The database file to open; an in-memory database when left out.
-    pub database: Option<PathBuf>,
+    /// The database file and/or the notebook (.pnb) to open.
+    #[arg(num_args = 0..=2, value_name = "FILES")]
+    pub files: Vec<PathBuf>,
+    /// The folder of the notebooks the page lists and saves; default: the notebook's folder, else the current one.
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
     /// The port to listen on, on 127.0.0.1.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub port: u16,
@@ -52,19 +63,109 @@ pub struct Options {
     pub read_only: bool,
 }
 
-/// What every request shares: the open database, the kernel that runs its SQL, and the token the page must send.
+/// What the command line asks to open.
+#[derive(Debug, PartialEq)]
+pub struct Startup {
+    /// `None`: in memory
+    pub database: Option<PathBuf>,
+    pub folder: PathBuf,
+    /// the notebook to show first, as a path inside the folder
+    pub notebook: Option<String>,
+}
+
+impl Options {
+    /// Sorts out the files given: which is the database, which the notebook, and the folder.
+    pub fn startup(&self) -> Result<Startup, String> {
+        let (notebooks, databases): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            self.files.iter().partition(|f| f.extension().is_some_and(|e| e == "pnb"));
+        if notebooks.len() > 1 || databases.len() > 1 {
+            return Err("give at most one database and one notebook (.pnb)".into());
+        }
+        let notebook = notebooks.first().copied();
+        let folder_path = match (&self.dir, notebook) {
+            (Some(dir), _) => dir.clone(),
+            (None, Some(file)) => match file.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            },
+            (None, None) => PathBuf::from("."),
+        };
+        let folder = notebooks::Folder::new(&folder_path).map_err(|e| format!("{}: {e}", folder_path.display()))?;
+        let opened = match notebook {
+            Some(file) => Some(folder.relative(file).ok_or_else(|| {
+                format!("{} is not inside the notebook folder {}", file.display(), folder.root().display())
+            })?),
+            None => None,
+        };
+        let database = match (databases.first(), notebook) {
+            (Some(database), _) => Some((*database).clone()),
+            // a notebook alone opens the database it was saved with
+            (None, Some(file)) => match std::fs::read(file) {
+                Ok(bytes) => {
+                    let saved = notebooks::parse(&bytes).map_err(|e| format!("{}: {e:?}", file.display()))?;
+                    match saved.database.as_deref() {
+                        None | Some(":memory:") => None,
+                        Some(name) => {
+                            let base = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(FilePath::new("."));
+                            let path = base.join(name);
+                            if !path.exists() {
+                                return Err(format!(
+                                    "{} was saved with the database {}, which isn't there; give the database too",
+                                    file.display(),
+                                    path.display()
+                                ));
+                            }
+                            Some(path)
+                        }
+                    }
+                }
+                // a notebook that doesn't exist yet is made on the first save
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", file.display())),
+            },
+            (None, None) => None,
+        };
+        Ok(Startup { database, folder: folder.root().to_path_buf(), notebook: opened })
+    }
+}
+
+/// What every request shares: the open database, the kernel that runs its SQL, the notebook folder, and the token
+/// the page must send.
 pub struct App {
     database: Arc<Database>,
     kernel: Kernel,
     /// the name the page shows: the file name, or `:memory:`
     name: String,
+    /// the database file, made absolute; `None` in memory
+    database_file: Option<PathBuf>,
     token: String,
+    folder: notebooks::Folder,
+    /// the notebook to show first
+    opened: Option<String>,
 }
 
 impl App {
+    /// An app whose notebooks are in the current folder; see [`App::with_notebooks`].
     pub fn new(database: Database, name: impl Into<String>, token: impl Into<String>) -> pintail::Result<Self> {
         let kernel = Kernel::start(&database)?;
-        Ok(App { database: Arc::new(database), kernel, name: name.into(), token: token.into() })
+        let folder = notebooks::Folder::new(".").map_err(|e| pintail::Error::new(pintail::ErrorKind::Io, e.to_string()))?;
+        let database_file = database.path().and_then(|p| std::fs::canonicalize(p).ok());
+        Ok(App {
+            database: Arc::new(database),
+            kernel,
+            name: name.into(),
+            database_file,
+            token: token.into(),
+            folder,
+            opened: None,
+        })
+    }
+
+    /// Keeps the notebooks in `folder`, and shows `opened` first.
+    pub fn with_notebooks(mut self, folder: &FilePath, opened: Option<String>) -> std::io::Result<Self> {
+        self.folder = notebooks::Folder::new(folder)?;
+        self.opened = opened;
+        Ok(self)
     }
 }
 
@@ -78,7 +179,14 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return code;
         }
     };
-    let (database, name) = match &options.database {
+    let startup = match options.startup() {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("pintail notebook: {error}");
+            return 1;
+        }
+    };
+    let (database, name) = match &startup.database {
         Some(path) => match Database::open(path, options.read_only) {
             Ok(database) => (database, path.display().to_string()),
             Err(error) => {
@@ -108,7 +216,9 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     };
-    let app = match App::new(database, name, token) {
+    let app = match App::new(database, name, token).map_err(|e| e.to_string()).and_then(|app| {
+        app.with_notebooks(&startup.folder, startup.notebook.clone()).map_err(|e| e.to_string())
+    }) {
         Ok(app) => Arc::new(app),
         Err(error) => {
             eprintln!("pintail notebook: {error}");
@@ -162,13 +272,93 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/results/{id}", get(next_page))
         .route("/results/{id}", delete(close_result))
         .route("/cancel", post(cancel))
+        .route("/notebooks", get(list_notebooks))
+        .route("/notebooks/{*path}", get(read_notebook).put(write_notebook))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
         .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
     Router::new()
         .nest("/api", api)
         .fallback(asset)
         .layer(middleware::from_fn_with_state(Arc::new(allowed_hosts(address)), check_host))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
         .with_state(app)
+}
+
+/// The largest notebook a save may send.
+const MAX_NOTEBOOK_BYTES: usize = 16 * 1024 * 1024;
+
+/// `GET /api/notebooks`: the notebooks in the folder, newest first.
+async fn list_notebooks(State(app): State<Arc<App>>) -> Response {
+    let worker = app.clone();
+    match tokio::task::spawn_blocking(move || worker.folder.list()).await {
+        Ok(list) => Json(serde_json::json!({ "dir": app.folder.root().display().to_string(), "notebooks": list }))
+            .into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "listing the notebooks failed"),
+    }
+}
+
+/// `GET /api/notebooks/{path}`: a notebook and its version.
+async fn read_notebook(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
+    let read = tokio::task::spawn_blocking(move || app.folder.read(&path)).await;
+    match read {
+        Ok(Ok((notebook, version))) => Json(serde_json::json!({ "notebook": notebook, "version": version })).into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "reading the notebook failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveRequest {
+    notebook: notebooks::Notebook,
+    /// the version the page read; `null` to make a new file
+    base_version: Option<String>,
+}
+
+/// `PUT /api/notebooks/{path}` with `{"notebook", "base_version"}`: saves it if the file is still at that version;
+/// answers with the new version. The notebook records the open database, as a path from its own folder when it can.
+async fn write_notebook(State(app): State<Arc<App>>, Path(path): Path<String>, Json(request): Json<SaveRequest>) -> Response {
+    let mut notebook = request.notebook;
+    if notebook.format != notebooks::FORMAT {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, &format!("this version writes {}", notebooks::FORMAT));
+    }
+    let written = tokio::task::spawn_blocking(move || {
+        notebook.database = Some(database_from(&app, &path));
+        app.folder.write(&path, &notebook, request.base_version.as_deref())
+    })
+    .await;
+    match written {
+        Ok(Ok(version)) => Json(serde_json::json!({ "version": version })).into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "saving the notebook failed"),
+    }
+}
+
+/// The open database as notebook `path` records it: from the notebook's folder when it is under it, else absolute.
+fn database_from(app: &App, path: &str) -> String {
+    let Some(file) = &app.database_file else { return ":memory:".into() };
+    let notebook_dir = app.folder.root().join(path).parent().map(FilePath::to_path_buf);
+    match notebook_dir.and_then(|dir| file.strip_prefix(dir).ok().map(FilePath::to_path_buf)) {
+        Some(inside) => inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+        None => file.display().to_string(),
+    }
+}
+
+fn refused(refusal: notebooks::Refusal) -> Response {
+    use notebooks::Refusal;
+    match refusal {
+        Refusal::BadPath(message) => error(StatusCode::BAD_REQUEST, &message),
+        Refusal::Missing => error(StatusCode::NOT_FOUND, "no such notebook"),
+        Refusal::Changed { version } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "the notebook file changed since it was opened",
+                "version": version,
+            })),
+        )
+            .into_response(),
+        Refusal::Invalid(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        Refusal::Io(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// The `Host` values a browser on this machine sends for `address`.
@@ -221,6 +411,8 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "database": app.name,
             "read_only": app.database.is_read_only(),
             "version": version,
+            "notebook_dir": app.folder.root().display().to_string(),
+            "notebook": app.opened,
         }))
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),

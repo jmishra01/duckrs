@@ -3,7 +3,10 @@
 PintailDB Notebook: write SQL in cells in the browser and see each result under its cell.
 
 ```bash
-pintail notebook tpch-sf1.pintail     # or no file for an in-memory database
+pintail notebook tpch-sf1.pintail              # a database; notebooks from the current folder
+pintail notebook checks.pnb                    # a notebook, with the database it was saved with
+pintail notebook tpch-sf1.pintail checks.pnb   # both
+pintail notebook                               # an in-memory database
 ```
 
 It opens the database, serves the web app on `127.0.0.1` (port 8765, or a free one if that is taken) and opens the
@@ -15,6 +18,35 @@ write `pintail ./notebook`.
 | `--port N` | listen on port N |
 | `--no-browser` | print the URL only |
 | `--read-only` | open the database read-only |
+| `--dir DIR` | the folder of notebooks the page lists and saves to (default: the notebook's folder, else the current one) |
+
+## Notebooks
+
+A notebook is a `.pnb` file: JSON with its cells (SQL or Markdown) and the database it was saved with, as a path
+from the notebook's folder when the database is under it, else absolute. Results are not saved.
+
+```json
+{
+  "format": "pintail-notebook/1",
+  "database": "data/tpch-sf1.pintail",
+  "cells": [
+    { "id": "k3f0a9", "kind": "markdown", "source": "## Pricing summary" },
+    { "id": "p2x7c1", "kind": "sql", "source": "SELECT ..." }
+  ]
+}
+```
+
+The page saves a second after each edit. A save says which version of the file it was made from (its SHA-256), and
+the server refuses it if the file has changed since, for example in an editor: the page then offers to reload the
+file or keep its own cells. A notebook not saved to a file yet (Untitled) is kept in the browser until Save as.
+
+Keys: Shift+Enter runs a cell and goes to the next, Ctrl/⌘+Enter runs it and stays, Alt+Enter runs it and adds a
+cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the header lists them. Run all stops at the
+first cell that fails. The sidebar lists the folder's notebooks and the queries run in this browser (kept in its
+localStorage); a query from the list goes into a new cell.
+
+Markdown cells are rendered with markdown-it with HTML turned off, so HTML in a notebook from someone else shows as
+text and never runs.
 
 ## Security
 
@@ -64,7 +96,10 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 
 | Route | |
 |---|---|
-| `GET /api/info` | the open database, whether it is read-only, and the engine's `version()` |
+| `GET /api/info` | the open database, whether it is read-only, the engine's `version()`, the notebook folder and the notebook to show first |
+| `GET /api/notebooks` | the notebooks in the folder, newest first |
+| `GET /api/notebooks/{path}` | a notebook and its version |
+| `PUT /api/notebooks/{path}` `{"notebook", "base_version"}` | saves it if the file is at `base_version` (`null`: a new file); 409 with the file's version if not |
 | `POST /api/run` `{"sql", "rows"}` | runs the SQL; the first `rows` rows of the last statement's result |
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
