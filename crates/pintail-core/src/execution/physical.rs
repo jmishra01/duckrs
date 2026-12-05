@@ -907,6 +907,10 @@ struct FilterConjunct<'a> {
 /// the group rather than all of it, and the filters' work per pass is spread over enough rows.
 const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 
+/// Of how many rows of a window of a filtered scan fewer than one have to be kept for the chunks of the window to
+/// get their values as their own ([`PhysicalTableScan::filter_part`]).
+const OWN_ROWS_FRACTION: usize = 8;
+
 /// The positions in `column_ids` that an expression reads.
 fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
     let mut positions = Vec::new();
@@ -1237,11 +1241,28 @@ impl PhysicalTableScan {
                 fetched[position] = Some(fetch(position, &selection)?);
             }
         }
+        // rows that are few of a part of more than a vector (a window): the chunks get their values as their own, not
+        // as slices of the part's vectors, each of which keeps all of the part's rows for as long as anything holds
+        // the chunk, as a join build does (C++ scans a vector at a time, so a slice of it keeps 2048 rows). Of more
+        // rows, the copies would cost more than the part's vectors they let go.
+        let own = part.len() > STANDARD_VECTOR_SIZE && selection.len() * OWN_ROWS_FRACTION < part.len();
         for start in (0..selection.len()).step_by(STANDARD_VECTOR_SIZE) {
             let count = STANDARD_VECTOR_SIZE.min(selection.len() - start);
             let columns = output
                 .iter()
-                .map(|&position| fetched[position].as_ref().expect("fetched above").range(start, count))
+                .map(|&position| {
+                    let mut column = fetched[position].as_ref().expect("fetched above").range(start, count);
+                    // a dictionary of a window's flat vector; one of row ids selects from a sequence, which holds
+                    // nothing
+                    if own
+                        && column
+                            .dictionary()
+                            .is_some_and(|(_, child)| child.vector_type() == pintail_common::vector::VectorType::Flat)
+                    {
+                        column.flatten(count);
+                    }
+                    column
+                })
                 .collect();
             let chunk = self.extract_fields(&output, DataChunk::from_columns(columns, count), &fields)?;
             emit(self.mark_shredded(&output, chunk, Some((source, group))))?;
